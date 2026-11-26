@@ -96,7 +96,7 @@ func (h *InstallHandler) PrepareEffectiveInputs(
 
 	// Apply namespace=orbit convention. The key lookup below needs it to find the
 	// node's live ConsensusCapsule.
-	custom.OrbitName = custom.Namespace
+	custom.OrbitName = models.ConsensusOrbitName(custom.Namespace)
 
 	// Find the key secrets the operator did not name, by their labels.
 	ctx, cancel := lookupContext()

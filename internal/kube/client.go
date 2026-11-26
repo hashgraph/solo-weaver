@@ -484,11 +484,26 @@ func (c *Client) DeletePV(ctx context.Context, name string) error {
 // DeletePVC deletes a PersistentVolumeClaim by name and namespace.
 // Returns nil if the PVC doesn't exist.
 func (c *Client) DeletePVC(ctx context.Context, namespace, name string) error {
+	return c.DeletePVCWithUID(ctx, namespace, name, "")
+}
+
+// ErrPVCReplaced is returned when the PVC to delete has a different UID: it was created again.
+var ErrPVCReplaced = errorx.IllegalState.NewSubtype("pvc_replaced")
+
+// DeletePVCWithUID deletes a PVC only if its UID is uid; an empty uid skips the check.
+// A missing PVC is not an error. A PVC with a different UID is kept and returns an error.
+func (c *Client) DeletePVCWithUID(ctx context.Context, namespace, name, uid string) error {
 	gvr := schema.GroupVersionResource{Group: "", Version: "v1", Resource: "persistentvolumeclaims"}
 	policy := metav1.DeletePropagationBackground
-	err := c.Dyn.Resource(gvr).Namespace(namespace).Delete(ctx, name, metav1.DeleteOptions{
-		PropagationPolicy: &policy,
-	})
+	opts := metav1.DeleteOptions{PropagationPolicy: &policy}
+	if uid != "" {
+		u := types.UID(uid)
+		opts.Preconditions = &metav1.Preconditions{UID: &u}
+	}
+	err := c.Dyn.Resource(gvr).Namespace(namespace).Delete(ctx, name, opts)
+	if kerrors.IsConflict(err) {
+		return ErrPVCReplaced.Wrap(err, "PVC %s/%s is not the checked PVC (its UID changed), so it is kept", namespace, name)
+	}
 	if err != nil && !kerrors.IsNotFound(err) {
 		return errorx.InternalError.Wrap(err, "failed to delete PVC %s/%s", namespace, name)
 	}

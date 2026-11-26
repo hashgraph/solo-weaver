@@ -3,9 +3,13 @@
 package consensus
 
 import (
+	"context"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/hashgraph/solo-weaver/internal/bll"
+	"github.com/hashgraph/solo-weaver/internal/rsl"
 	"github.com/hashgraph/solo-weaver/pkg/models"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -75,5 +79,40 @@ func TestValidateConsensusNetworkIdentity(t *testing.T) {
 			require.Error(t, err)
 			assert.Contains(t, err.Error(), tt.wantErr)
 		})
+	}
+}
+
+// capsuleNameRecorder records the capsule names that the key lookup reads.
+type capsuleNameRecorder struct {
+	*fakeKeyClient
+	names []string
+}
+
+func (r *capsuleNameRecorder) GetResourceNestedString(ctx context.Context, apiVersion, kind, ns, name string, fields ...string) (string, error) {
+	r.names = append(r.names, name)
+	return r.fakeKeyClient.GetResourceNestedString(ctx, apiVersion, kind, ns, name, fields...)
+}
+
+// #1473: the install handler and the CLI PVC prompts use the same OrbitName.
+func TestInstall_PrepareEffectiveInputs_UsesSharedOrbitName(t *testing.T) {
+	rec := &capsuleNameRecorder{fakeKeyClient: newFakeKeyClient()}
+	orig := newKeyCluster
+	newKeyCluster = func() (keyCluster, error) { return rec, nil }
+	t.Cleanup(func() { newKeyCluster = orig })
+
+	r, err := rsl.NewConsensusNodeRuntimeResolver(models.Config{}, nil, nil, time.Minute)
+	require.NoError(t, err)
+	h, err := NewInstallHandler(bll.BaseHandler[models.ConsensusNodeInputs]{}, r.(*rsl.ConsensusNodeRuntimeResolver))
+	require.NoError(t, err)
+
+	in := models.UserInputs[models.ConsensusNodeInputs]{
+		Custom: models.ConsensusNodeInputs{Namespace: "orbit-ns", NodeId: 3},
+	}
+	_, _ = h.PrepareEffectiveInputs(models.Intent{}, in) // only the capsule lookup matters
+
+	require.NotEmpty(t, rec.names)
+	want := models.ConsensusCapsuleName(models.ConsensusOrbitName("orbit-ns"), 3)
+	for _, n := range rec.names {
+		assert.Equal(t, want, n)
 	}
 }

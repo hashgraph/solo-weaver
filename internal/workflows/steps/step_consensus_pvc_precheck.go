@@ -35,7 +35,7 @@ type ConsensusPVCClient interface {
 	List(ctx context.Context, kind kube.ResourceKind, namespace string, opts kube.WaitOptions) (*unstructured.UnstructuredList, error)
 	GetResourceNestedBool(ctx context.Context, apiVersion, kind, namespace, name string, fields ...string) (bool, bool, error)
 	ResizePVC(ctx context.Context, namespace, name, size string) error
-	DeletePVC(ctx context.Context, namespace, name string) error
+	DeletePVCWithUID(ctx context.Context, namespace, name, uid string) error
 	WaitForResource(ctx context.Context, kind kube.ResourceKind, namespace, name string, checkFn kube.CheckFunc, timeout time.Duration) error
 }
 
@@ -50,6 +50,7 @@ func DefaultConsensusPVCProvider(context.Context) (ConsensusPVCClient, error) {
 // existingPVC is the part of a live PVC that the install request is compared with.
 type existingPVC struct {
 	name         string
+	uid          string
 	size         string
 	storageClass string
 	accessModes  []string
@@ -123,33 +124,54 @@ func planPVCs(drifts []pvcDrift, stranded []pvcStranded, expand, recreate bool) 
 	return p
 }
 
-// UnmountedConsensusPVCs returns one line for each kept PVC that this install will not
-// mount, and the --volume flags that keep their data. It returns none when the
-// precheck stops on a changed PVC first. It changes nothing.
-func UnmountedConsensusPVCs(ctx context.Context, inputs models.ConsensusNodeInputs, provider ConsensusPVCProvider) ([]string, string, error) {
-	_, plan, err := loadPVCPlan(ctx, inputs, provider)
-	if err != nil {
-		return nil, "", err
-	}
-	if len(plan.drifts) > 0 || len(plan.stranded) == 0 {
-		return nil, "", nil
-	}
-	lines, keep := describeStranded(plan.stranded)
-	return lines, strings.Join(keep, " "), nil
+// ConsensusPVCPreview is what the install prompts show, from one PVC lookup.
+type ConsensusPVCPreview struct {
+	// Remove are the PVCs that --recreate-pvcs deletes; RemoveLines name them with their size.
+	Remove      []models.ConsensusPVCRef
+	RemoveLines []string
+	// Unmounted are the kept PVCs that this install will not mount; Keep has the
+	// --volume flags that keep their data.
+	Unmounted      []models.ConsensusPVCRef
+	UnmountedLines []string
+	Keep           string
 }
 
-// RecreatedConsensusPVCs returns one line for each kept PVC that --recreate-pvcs deletes.
-// It changes nothing.
-func RecreatedConsensusPVCs(ctx context.Context, inputs models.ConsensusNodeInputs, provider ConsensusPVCProvider) ([]string, error) {
-	_, plan, err := loadPVCPlan(ctx, inputs, provider)
+// PreviewConsensusPVCs plans the PVC actions for the install prompts. It returns the
+// precheck error when the plan cannot run, so no prompt asks about it. It changes nothing.
+func PreviewConsensusPVCs(ctx context.Context, inputs models.ConsensusNodeInputs, provider ConsensusPVCProvider) (ConsensusPVCPreview, error) {
+	var p ConsensusPVCPreview
+	kc, plan, err := loadPVCPlan(ctx, inputs, provider)
 	if err != nil {
-		return nil, err
+		return p, err
 	}
-	lines := make([]string, 0, len(plan.remove))
+	if err := checkPVCPlanCanRun(ctx, kc, inputs, plan); err != nil {
+		return p, err
+	}
 	for _, r := range plan.remove {
-		lines = append(lines, fmt.Sprintf("%s (%s)", r.pvc.name, orNone(r.pvc.size)))
+		p.Remove = append(p.Remove, r.pvc.ref())
+		p.RemoveLines = append(p.RemoveLines, fmt.Sprintf("%s (%s)", r.pvc.name, orNone(r.pvc.size)))
 	}
-	return lines, nil
+	// A changed PVC stops the precheck first, so there is no unmounted prompt.
+	if len(plan.drifts) == 0 && len(plan.stranded) > 0 {
+		for _, st := range plan.stranded {
+			p.Unmounted = append(p.Unmounted, st.pvc.ref())
+		}
+		var keep []string
+		p.UnmountedLines, keep = describeStranded(plan.stranded)
+		p.Keep = strings.Join(keep, " ")
+	}
+	return p, nil
+}
+
+// unacceptedStranded returns the stranded PVCs that the unmounted prompt did not name.
+func unacceptedStranded(inputs models.ConsensusNodeInputs, stranded []pvcStranded) []pvcStranded {
+	var out []pvcStranded
+	for _, st := range stranded {
+		if !confirmedRef(inputs.AcceptedUnmountedPVCs, st.pvc) {
+			out = append(out, st)
+		}
+	}
+	return out
 }
 
 // PrecheckConsensusPVCs stops an install that would silently reuse (drift: --force
@@ -167,8 +189,10 @@ func PrecheckConsensusPVCs(inputs models.ConsensusNodeInputs, force, nonInteract
 			if len(plan.drifts) > 0 && !force {
 				return automa.StepFailureReport(stp.Id(), automa.WithError(pvcDriftError(inputs, plan.drifts)))
 			}
-			if len(plan.stranded) > 0 && !force && !nonInteractive && !inputs.AcceptUnmountedPVCs {
-				return automa.StepFailureReport(stp.Id(), automa.WithError(pvcStrandedError(inputs, plan.stranded)))
+			if !force && !nonInteractive {
+				if unaccepted := unacceptedStranded(inputs, plan.stranded); len(unaccepted) > 0 {
+					return automa.StepFailureReport(stp.Id(), automa.WithError(pvcStrandedError(inputs, unaccepted)))
+				}
 			}
 			if err := validatePVCPlan(ctx, kc, inputs, plan, force); err != nil {
 				return automa.StepFailureReport(stp.Id(), automa.WithError(err))
@@ -282,8 +306,13 @@ func reconcileConsensusPVCs(inputs models.ConsensusNodeInputs, force bool, provi
 			}
 
 			for i, r := range plan.remove {
-				if requested, err := deletePVCAndWait(ctx, kc, inputs.Namespace, r.pvc.name); err != nil {
+				if requested, err := deletePVCAndWait(ctx, kc, inputs.Namespace, r.pvc); err != nil {
 					done = append(done, unfinishedDeleteLines(r, requested, plan.remove[i+1:])...)
+					if errorx.IsOfType(err, kube.ErrPVCReplaced) {
+						return fail(errx.Decorate(err, reasons.PreconditionNotMet,
+							fmt.Sprintf("Check the PVC: kubectl -n %s get pvc %s", inputs.Namespace, r.pvc.name),
+							"The PVCs changed after the prompt. Run install again to confirm the current list"))
+					}
 					return fail(errx.Decorate(err,
 						reasons.K8sAPIFailed,
 						fmt.Sprintf("See what still uses the PVC (Used By): kubectl -n %s describe pvc %s", inputs.Namespace, r.pvc.name),
@@ -348,9 +377,17 @@ func loadPVCPlan(ctx context.Context, inputs models.ConsensusNodeInputs, provide
 	return kc, planPVCs(drifts, stranded, inputs.ExpandPVCs, inputs.RecreatePVCs), nil
 }
 
-// validatePVCPlan checks that each planned action can run and that a delete has
-// consent (--force or a confirmed prompt). A failed expand never falls back to a delete.
+// validatePVCPlan checks that each planned action can run and that each delete has consent.
 func validatePVCPlan(ctx context.Context, kc ConsensusPVCClient, inputs models.ConsensusNodeInputs, plan pvcPlan, force bool) error {
+	if err := checkPVCPlanCanRun(ctx, kc, inputs, plan); err != nil {
+		return err
+	}
+	return checkPVCRemovalConsent(inputs, plan.remove, force)
+}
+
+// checkPVCPlanCanRun checks that each planned action can run. A failed expand never falls
+// back to a delete. The install prompts run it too, so they never ask about a plan that cannot run.
+func checkPVCPlanCanRun(ctx context.Context, kc ConsensusPVCClient, inputs models.ConsensusNodeInputs, plan pvcPlan) error {
 	var problems, keep []string
 	for _, d := range plan.expand {
 		reason, err := pvcExpandBlocker(ctx, kc, d.pvc)
@@ -389,20 +426,56 @@ func validatePVCPlan(ctx context.Context, kc ConsensusPVCClient, inputs models.C
 				fmt.Sprintf("Uninstall the node first: sudo solo-provisioner consensus node uninstall --experimental --namespace %s --node-id %d", inputs.Namespace, inputs.NodeId),
 				"Then run install again with --recreate-pvcs")
 		}
-		if !force && !inputs.ConfirmRecreatePVCs {
-			return pvcRemovalNotConfirmedError(inputs, plan.remove)
-		}
 	}
 	return nil
 }
 
-func pvcRemovalNotConfirmedError(inputs models.ConsensusNodeInputs, remove []pvcRemoval) error {
+// checkPVCRemovalConsent allows a delete only with --force or a confirmed prompt that
+// named that exact PVC (same name and UID).
+func checkPVCRemovalConsent(inputs models.ConsensusNodeInputs, remove []pvcRemoval, force bool) error {
+	if len(remove) == 0 || force {
+		return nil
+	}
+	if len(inputs.ConfirmedPVCRemovals) == 0 {
+		return pvcRemovalNotConfirmedError(inputs, remove)
+	}
+	var unconfirmed []pvcRemoval
+	for _, r := range remove {
+		if !confirmedRef(inputs.ConfirmedPVCRemovals, r.pvc) {
+			unconfirmed = append(unconfirmed, r)
+		}
+	}
+	if len(unconfirmed) > 0 {
+		return pvcRemovalChangedError(inputs, unconfirmed)
+	}
+	return nil
+}
+
+// removalLines returns "name (size)" and the name of each PVC.
+func removalLines(remove []pvcRemoval) ([]string, []string) {
 	lines := make([]string, 0, len(remove))
 	names := make([]string, 0, len(remove))
 	for _, r := range remove {
 		lines = append(lines, fmt.Sprintf("%s (%s)", r.pvc.name, orNone(r.pvc.size)))
 		names = append(names, r.pvc.name)
 	}
+	return lines, names
+}
+
+// pvcRemovalChangedError: the PVCs changed after the prompt, so the consent does not cover them.
+func pvcRemovalChangedError(inputs models.ConsensusNodeInputs, unconfirmed []pvcRemoval) error {
+	lines, names := removalLines(unconfirmed)
+	return errx.Decorate(
+		errorx.IllegalState.New(
+			"consensus node %d: these PVCs are not in the list you confirmed for --recreate-pvcs, so no PVC is changed: %s",
+			inputs.NodeId, strings.Join(lines, ", ")),
+		reasons.PreconditionNotMet,
+		fmt.Sprintf("Check the PVCs: kubectl -n %s get pvc %s", inputs.Namespace, strings.Join(names, " ")),
+		"The PVCs changed after the prompt. Run install again to confirm the current list")
+}
+
+func pvcRemovalNotConfirmedError(inputs models.ConsensusNodeInputs, remove []pvcRemoval) error {
+	lines, names := removalLines(remove)
 	return errx.Decorate(
 		errorx.RejectedOperation.New(
 			"consensus node %d: --recreate-pvcs was not confirmed, so these PVCs and their data are kept: %s",
@@ -438,14 +511,17 @@ func pvcExpandBlocker(ctx context.Context, kc ConsensusPVCClient, pvc existingPV
 	return "", nil
 }
 
-// deletePVCAndWait deletes a PVC and waits until it is gone. requested is true when
-// the API server accepted the delete, even if the wait then failed.
-func deletePVCAndWait(ctx context.Context, kc ConsensusPVCClient, namespace, name string) (requested bool, err error) {
-	if err := kc.DeletePVC(ctx, namespace, name); err != nil {
-		return false, errorx.ExternalError.Wrap(err, "failed to delete PVC %s/%s", namespace, name)
+// deletePVCAndWait deletes the checked PVC (by UID) and waits until it is gone. requested
+// is true when the API server accepted the delete, even if the wait then failed.
+func deletePVCAndWait(ctx context.Context, kc ConsensusPVCClient, namespace string, pvc existingPVC) (requested bool, err error) {
+	if err := kc.DeletePVCWithUID(ctx, namespace, pvc.name, pvc.uid); err != nil {
+		if errorx.IsOfType(err, kube.ErrPVCReplaced) {
+			return false, err // its message says why; the caller gives its own hints
+		}
+		return false, errorx.ExternalError.Wrap(err, "failed to delete PVC %s/%s", namespace, pvc.name)
 	}
-	if err := kc.WaitForResource(ctx, kube.KindPVC, namespace, name, kube.IsDeleted, pvcDeleteTimeout); err != nil {
-		return true, errorx.ExternalError.Wrap(err, "PVC %s/%s is not gone after %s", namespace, name, pvcDeleteTimeout)
+	if err := kc.WaitForResource(ctx, kube.KindPVC, namespace, pvc.name, kube.IsDeleted, pvcDeleteTimeout); err != nil {
+		return true, errorx.ExternalError.Wrap(err, "PVC %s/%s is not gone after %s", namespace, pvc.name, pvcDeleteTimeout)
 	}
 	return true, nil
 }
@@ -506,8 +582,17 @@ func comparePVCs(inputs models.ConsensusNodeInputs, items []unstructured.Unstruc
 	return drifts, stranded, nil
 }
 
+func (p existingPVC) ref() models.ConsensusPVCRef {
+	return models.ConsensusPVCRef{Name: p.name, UID: p.uid}
+}
+
+// confirmedRef reports whether refs has this exact PVC (same name and UID).
+func confirmedRef(refs []models.ConsensusPVCRef, p existingPVC) bool {
+	return slices.Contains(refs, p.ref())
+}
+
 func readExistingPVC(obj *unstructured.Unstructured) existingPVC {
-	pvc := existingPVC{name: obj.GetName()}
+	pvc := existingPVC{name: obj.GetName(), uid: string(obj.GetUID())}
 	pvc.size, _, _ = unstructured.NestedString(obj.Object, "spec", "resources", "requests", "storage")
 	pvc.storageClass, _, _ = unstructured.NestedString(obj.Object, "spec", "storageClassName")
 	pvc.accessModes, _, _ = unstructured.NestedStringSlice(obj.Object, "spec", "accessModes")

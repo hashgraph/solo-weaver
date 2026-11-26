@@ -19,6 +19,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/types"
 )
 
 // fakePVCClient is an in-memory ConsensusPVCClient. `expandable` maps a
@@ -33,6 +34,8 @@ type fakePVCClient struct {
 	waitErr       error
 	waitErrOn     string // when set, only the wait for this PVC fails
 	deleteErrOn   string // when set, the delete request for this PVC fails
+	deleteErr     error  // the error for deleteErrOn; nil means a connection error
+	deletedUIDs   []string
 }
 
 func (f *fakePVCClient) ResourceExists(_ context.Context, _, kind, _, name string) (bool, error) {
@@ -57,9 +60,13 @@ func (f *fakePVCClient) ResizePVC(_ context.Context, _, name, size string) error
 	return nil
 }
 
-func (f *fakePVCClient) DeletePVC(_ context.Context, _, name string) error {
+func (f *fakePVCClient) DeletePVCWithUID(_ context.Context, _, name, uid string) error {
 	f.calls = append(f.calls, "delete:"+name)
+	f.deletedUIDs = append(f.deletedUIDs, uid)
 	if name == f.deleteErrOn {
+		if f.deleteErr != nil {
+			return f.deleteErr
+		}
 		return errors.New("connection refused")
 	}
 	return nil
@@ -99,6 +106,21 @@ func pvcObj(volume, size, storageClass string, accessModes ...string) unstructur
 		"spec":       spec,
 		"status":     map[string]interface{}{"phase": "Bound"},
 	}}
+}
+
+// withUID sets the PVC UID, which a prompt confirmation is bound to.
+func withUID(obj unstructured.Unstructured, uid string) unstructured.Unstructured {
+	obj.SetUID(types.UID(uid))
+	return obj
+}
+
+// refs returns the confirmation refs of the given PVCs.
+func refs(objs ...unstructured.Unstructured) []models.ConsensusPVCRef {
+	out := make([]models.ConsensusPVCRef, 0, len(objs))
+	for _, o := range objs {
+		out = append(out, models.ConsensusPVCRef{Name: o.GetName(), UID: string(o.GetUID())})
+	}
+	return out
 }
 
 func savedPVCObj(size, storageClass string) unstructured.Unstructured {
@@ -248,42 +270,59 @@ func TestPrecheckConsensusPVCs_StrandedWithForceOrNonInteractivePasses(t *testin
 }
 
 func TestPrecheckConsensusPVCs_StrandedAcceptedAtPromptPasses(t *testing.T) {
+	pvc := savedPVCObj("500Gi", "standard")
 	in := emptyDirInputs()
-	in.AcceptUnmountedPVCs = true
-	rpt := runPVCPrecheck(t, in, false, false, savedPVCObj("500Gi", "standard"))
+	in.AcceptedUnmountedPVCs = refs(pvc)
+	rpt := runPVCPrecheck(t, in, false, false, pvc)
 	require.Equal(t, automa.StatusSuccess, rpt.Status)
 	assert.Contains(t, rpt.Metadata[models.ReportMetaWarning], "has data but is not mounted", "the warning still shows")
 }
 
 func TestPrecheckConsensusPVCs_AcceptUnmountedDoesNotSkipDrift(t *testing.T) {
+	pvc := savedPVCObj("500Gi", "standard")
 	in := pvcInputs("1Ti", "", "")
-	in.AcceptUnmountedPVCs = true
-	rpt := runPVCPrecheck(t, in, false, false, savedPVCObj("500Gi", "standard"))
+	in.AcceptedUnmountedPVCs = refs(pvc)
+	rpt := runPVCPrecheck(t, in, false, false, pvc)
 	assert.Equal(t, automa.StatusFailed, rpt.Status, "only --force reuses a changed PVC")
 }
 
-func TestUnmountedConsensusPVCs(t *testing.T) {
+// #1473: an unmounted PVC that appears after the prompt was not accepted.
+func TestPrecheckConsensusPVCs_StrandedNotInAcceptedListStops(t *testing.T) {
+	saved := savedPVCObj("500Gi", "standard")
 	stats := pvcObj(models.ConsensusVolumeStats, "1Gi", "standard", "ReadWriteOnce")
-	find := func(in models.ConsensusNodeInputs, pvcs ...unstructured.Unstructured) ([]string, string) {
-		lines, keep, err := UnmountedConsensusPVCs(context.Background(), in, (&fakePVCClient{pvcs: pvcs}).provider())
+	in := emptyDirInputs()
+	in.AcceptedUnmountedPVCs = refs(saved)
+
+	rpt := runPVCPrecheck(t, in, false, false, saved, stats)
+	require.Equal(t, automa.StatusFailed, rpt.Status)
+	assert.Contains(t, rpt.Error.Error(), "stats is emptydir, but PVC orbit-consensus-0-stats exists")
+	assert.NotContains(t, rpt.Error.Error(), savedPVC, "the accepted PVC is not named")
+}
+
+func TestPreviewConsensusPVCs_Unmounted(t *testing.T) {
+	stats := pvcObj(models.ConsensusVolumeStats, "1Gi", "standard", "ReadWriteOnce")
+	preview := func(in models.ConsensusNodeInputs, pvcs ...unstructured.Unstructured) ConsensusPVCPreview {
+		p, err := PreviewConsensusPVCs(context.Background(), in, (&fakePVCClient{pvcs: pvcs}).provider())
 		require.NoError(t, err)
-		return lines, keep
+		return p
 	}
 
-	lines, keep := find(emptyDirInputs(), savedPVCObj("500Gi", "standard"))
-	assert.Equal(t, []string{"saved is emptydir, but PVC " + savedPVC + " exists"}, lines)
-	assert.Equal(t, "--volume name=saved,type=pvc,size=500Gi,storageClass=standard,accessMode=ReadWriteOnce", keep)
+	saved := withUID(savedPVCObj("500Gi", "standard"), "uid-saved")
+	p := preview(emptyDirInputs(), saved)
+	assert.Equal(t, []string{"saved is emptydir, but PVC " + savedPVC + " exists"}, p.UnmountedLines)
+	assert.Equal(t, refs(saved), p.Unmounted, "the accepted PVC is bound to its UID")
+	assert.Equal(t, "--volume name=saved,type=pvc,size=500Gi,storageClass=standard,accessMode=ReadWriteOnce", p.Keep)
 
-	lines, _ = find(pvcInputs("500Gi", "standard", "ReadWriteOnce"), savedPVCObj("500Gi", "standard"))
-	assert.Empty(t, lines, "a mounted PVC is not reported")
+	p = preview(pvcInputs("500Gi", "standard", "ReadWriteOnce"), savedPVCObj("500Gi", "standard"))
+	assert.Empty(t, p.Unmounted, "a mounted PVC is not reported")
 
-	lines, _ = find(pvcInputs("1Ti", "", ""), savedPVCObj("500Gi", "standard"), stats)
-	assert.Empty(t, lines, "no prompt when the precheck stops on a changed PVC first")
+	p = preview(pvcInputs("1Ti", "", ""), savedPVCObj("500Gi", "standard"), stats)
+	assert.Empty(t, p.Unmounted, "no prompt when the precheck stops on a changed PVC first")
 
 	in := emptyDirInputs()
 	in.RecreatePVCs = true
-	lines, _ = find(in, savedPVCObj("500Gi", "standard"))
-	assert.Empty(t, lines, "--recreate-pvcs deletes the PVC; its own prompt covers it")
+	p = preview(in, savedPVCObj("500Gi", "standard"))
+	assert.Empty(t, p.Unmounted, "--recreate-pvcs deletes the PVC; its own prompt covers it")
 }
 
 func TestPrecheckConsensusPVCs_IgnoresUnmanagedPVCs(t *testing.T) {
@@ -415,8 +454,9 @@ func TestReconcileConsensusPVCs_ExpandRevalidates(t *testing.T) {
 func TestPrecheckConsensusPVCs_RecreatePasses(t *testing.T) {
 	in := pvcInputs("500Gi", "fast-ssd", "")
 	in.RecreatePVCs = true
-	in.ConfirmRecreatePVCs = true
-	fake := &fakePVCClient{pvcs: []unstructured.Unstructured{savedPVCObj("500Gi", "standard")}}
+	pvc := savedPVCObj("500Gi", "standard")
+	in.ConfirmedPVCRemovals = refs(pvc)
+	fake := &fakePVCClient{pvcs: []unstructured.Unstructured{pvc}}
 	rpt := runPrecheck(t, fake, in, false, false)
 	assert.Equal(t, automa.StatusSuccess, rpt.Status)
 	assert.Empty(t, fake.calls, "the precheck changes nothing")
@@ -477,38 +517,136 @@ func TestReconcileConsensusPVCs_RecreateWithoutConsentDeletesNothing(t *testing.
 	assert.Empty(t, fake.calls)
 }
 
-func TestRecreatedConsensusPVCs(t *testing.T) {
+func TestPreviewConsensusPVCs_Remove(t *testing.T) {
 	cfg := models.ConsensusVolumeConfig{}
 	cfg.SetVolume(models.ConsensusVolumeSaved, models.ConsensusVolumeSpec{Type: models.VolumeBackingPVC, Size: "1Ti"})
 	cfg.SetVolume(models.ConsensusVolumeState, models.ConsensusVolumeSpec{Type: models.VolumeBackingPVC, Size: "100Gi"})
 	in := models.ConsensusNodeInputs{Namespace: "ns", OrbitName: "orbit", NodeId: 0, Volumes: cfg, RecreatePVCs: true}
 
+	saved := withUID(savedPVCObj("500Gi", "standard"), "uid-saved")
+	logs := withUID(pvcObj(models.ConsensusVolumeLogs, "5Gi", "standard", "ReadWriteOnce"), "uid-logs")
 	fake := &fakePVCClient{pvcs: []unstructured.Unstructured{
-		savedPVCObj("500Gi", "standard"),
-		pvcObj(models.ConsensusVolumeState, "100Gi", "standard", "ReadWriteOnce"),
-		pvcObj(models.ConsensusVolumeLogs, "5Gi", "standard", "ReadWriteOnce"),
+		saved, pvcObj(models.ConsensusVolumeState, "100Gi", "standard", "ReadWriteOnce"), logs,
 	}}
-	lines, err := RecreatedConsensusPVCs(context.Background(), in, fake.provider())
+	p, err := PreviewConsensusPVCs(context.Background(), in, fake.provider())
 	require.NoError(t, err)
-	assert.Equal(t, []string{savedPVC + " (500Gi)", "orbit-consensus-0-logs (5Gi)"}, lines, "a matching PVC is not listed")
+	assert.Equal(t, []string{savedPVC + " (500Gi)", "orbit-consensus-0-logs (5Gi)"}, p.RemoveLines, "a matching PVC is not listed")
+	assert.Equal(t, refs(saved, logs), p.Remove)
 	assert.Empty(t, fake.calls, "the lookup changes nothing")
 
 	in.RecreatePVCs = false
-	lines, err = RecreatedConsensusPVCs(context.Background(), in, fake.provider())
+	p, err = PreviewConsensusPVCs(context.Background(), in, fake.provider())
 	require.NoError(t, err)
-	assert.Empty(t, lines)
+	assert.Empty(t, p.Remove)
+}
+
+// #1473: the prompt never asks about a delete that cannot run.
+func TestPreviewConsensusPVCs_PlanThatCannotRunFails(t *testing.T) {
+	recreate := emptyDirInputs()
+	recreate.RecreatePVCs = true
+	both := expandInputs()
+	both.RecreatePVCs = true
+
+	for _, tc := range []struct {
+		name string
+		in   models.ConsensusNodeInputs
+		fake *fakePVCClient
+		want string
+	}{
+		{"capsule exists", recreate, &fakePVCClient{pvcs: []unstructured.Unstructured{savedPVCObj("500Gi", "standard")}, capsuleExists: true}, "while ConsensusCapsule"},
+		{"expand blocked", both, &fakePVCClient{pvcs: []unstructured.Unstructured{savedPVCObj("500Gi", "standard")}, expandable: map[string]bool{"standard": false}}, "--expand-pvcs cannot grow"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := PreviewConsensusPVCs(context.Background(), tc.in, tc.fake.provider())
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), tc.want)
+			reason, _ := errx.ReasonOf(err)
+			assert.Equal(t, reasons.PreconditionNotMet, reason)
+		})
+	}
+}
+
+// --- #1473: only the PVCs that the user confirmed are deleted ---
+
+func confirmedRecreateInputs(confirmed ...unstructured.Unstructured) models.ConsensusNodeInputs {
+	in := emptyDirInputs()
+	in.RecreatePVCs = true
+	in.ConfirmedPVCRemovals = refs(confirmed...)
+	return in
+}
+
+func TestReconcileConsensusPVCs_PVCAddedAfterPromptDeletesNothing(t *testing.T) {
+	saved := withUID(savedPVCObj("500Gi", "standard"), "uid-saved")
+	logs := withUID(pvcObj(models.ConsensusVolumeLogs, "5Gi", "standard", "ReadWriteOnce"), "uid-logs")
+	fake := &fakePVCClient{pvcs: []unstructured.Unstructured{saved, logs}}
+
+	rpt := runReconcile(t, fake, confirmedRecreateInputs(saved), false)
+	require.Equal(t, automa.StatusFailed, rpt.Status)
+	assert.True(t, errorx.IsOfType(rpt.Error, errorx.IllegalState))
+	assert.Contains(t, rpt.Error.Error(), "not in the list you confirmed for --recreate-pvcs, so no PVC is changed: orbit-consensus-0-logs (5Gi)")
+	assert.NotContains(t, rpt.Error.Error(), savedPVC, "the confirmed PVC is not named")
+	assert.Contains(t, hintsOf(rpt.Error), "The PVCs changed after the prompt. Run install again to confirm the current list")
+	assert.Empty(t, fake.calls, "no PVC is deleted, also not the confirmed one")
+}
+
+func TestReconcileConsensusPVCs_PVCCreatedAgainAfterPromptDeletesNothing(t *testing.T) {
+	confirmed := withUID(savedPVCObj("500Gi", "standard"), "uid-old")
+	fake := &fakePVCClient{pvcs: []unstructured.Unstructured{withUID(savedPVCObj("500Gi", "standard"), "uid-new")}}
+
+	rpt := runReconcile(t, fake, confirmedRecreateInputs(confirmed), false)
+	require.Equal(t, automa.StatusFailed, rpt.Status, "the same name and size with a new UID is a different PVC")
+	assert.Empty(t, fake.calls)
+}
+
+// The PVC is created again between the reconcile read and the delete: the UID precondition keeps it.
+func TestReconcileConsensusPVCs_PVCReplacedAtDeleteIsKept(t *testing.T) {
+	saved := withUID(savedPVCObj("500Gi", "standard"), "uid-saved")
+	fake := &fakePVCClient{
+		pvcs:        []unstructured.Unstructured{saved},
+		deleteErrOn: savedPVC,
+		deleteErr:   kube.ErrPVCReplaced.New("PVC ns/%s is not the checked PVC (its UID changed), so it is kept", savedPVC),
+	}
+	rpt := runReconcile(t, fake, confirmedRecreateInputs(saved), false)
+	require.Equal(t, automa.StatusFailed, rpt.Status)
+	assert.True(t, errorx.IsOfType(rpt.Error, kube.ErrPVCReplaced))
+	assert.Contains(t, hintsOf(rpt.Error), "The PVCs changed after the prompt. Run install again to confirm the current list")
+	assert.NotContains(t, hintsOf(rpt.Error), "Re-run install once the PVC is gone")
+	assert.Equal(t, []string{"delete:" + savedPVC}, fake.calls, "no wait after a rejected delete")
+	assert.Equal(t, "PVC "+savedPVC+" (500Gi) and its data kept; the delete request failed", rpt.Metadata[models.ReportMetaWarning])
+}
+
+func TestPrecheckConsensusPVCs_PVCAddedAfterPromptStops(t *testing.T) {
+	saved := withUID(savedPVCObj("500Gi", "standard"), "uid-saved")
+	logs := withUID(pvcObj(models.ConsensusVolumeLogs, "5Gi", "standard", "ReadWriteOnce"), "uid-logs")
+	rpt := runPVCPrecheck(t, confirmedRecreateInputs(saved), false, false, saved, logs)
+	require.Equal(t, automa.StatusFailed, rpt.Status)
+	assert.Contains(t, rpt.Error.Error(), "not in the list you confirmed")
+}
+
+func TestReconcileConsensusPVCs_FewerPVCsThanConfirmedDeletes(t *testing.T) {
+	saved := withUID(savedPVCObj("500Gi", "standard"), "uid-saved")
+	logs := withUID(pvcObj(models.ConsensusVolumeLogs, "5Gi", "standard", "ReadWriteOnce"), "uid-logs")
+	fake := &fakePVCClient{pvcs: []unstructured.Unstructured{saved}}
+
+	rpt := runReconcile(t, fake, confirmedRecreateInputs(saved, logs), false)
+	require.Equal(t, automa.StatusSuccess, rpt.Status, rpt.Error)
+	assert.Equal(t, []string{"delete:" + savedPVC, "wait:" + savedPVC}, fake.calls)
+	assert.Equal(t, []string{"uid-saved"}, fake.deletedUIDs, "the delete is bound to the checked UID")
 }
 
 func TestReconcileConsensusPVCs_RecreateDeletesOnlyPlannedPVCs(t *testing.T) {
 	cfg := models.ConsensusVolumeConfig{}
 	cfg.SetVolume(models.ConsensusVolumeSaved, models.ConsensusVolumeSpec{Type: models.VolumeBackingPVC, Size: "1Ti"})
 	cfg.SetVolume(models.ConsensusVolumeState, models.ConsensusVolumeSpec{Type: models.VolumeBackingPVC, Size: "100Gi"})
-	in := models.ConsensusNodeInputs{Namespace: "ns", OrbitName: "orbit", NodeId: 0, Volumes: cfg, RecreatePVCs: true, ConfirmRecreatePVCs: true}
+	saved := savedPVCObj("500Gi", "standard")                                      // differs: deleted
+	logs := pvcObj(models.ConsensusVolumeLogs, "5Gi", "standard", "ReadWriteOnce") // stranded: deleted
+	in := models.ConsensusNodeInputs{Namespace: "ns", OrbitName: "orbit", NodeId: 0, Volumes: cfg, RecreatePVCs: true,
+		ConfirmedPVCRemovals: refs(saved, logs)}
 
 	fake := &fakePVCClient{pvcs: []unstructured.Unstructured{
-		savedPVCObj("500Gi", "standard"),                                          // differs: deleted
+		saved,
 		pvcObj(models.ConsensusVolumeState, "100Gi", "standard", "ReadWriteOnce"), // matches: kept
-		pvcObj(models.ConsensusVolumeLogs, "5Gi", "standard", "ReadWriteOnce"),    // stranded: deleted
+		logs,
 	}}
 	rpt := runReconcile(t, fake, in, false)
 	require.Equal(t, automa.StatusSuccess, rpt.Status)

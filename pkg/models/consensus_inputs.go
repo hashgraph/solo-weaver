@@ -279,10 +279,11 @@ type ConsensusNodeInputs struct {
 	ExpandPVCs bool `json:"-"`
 	// RecreatePVCs deletes a kept PVC that differs or will not be mounted (--recreate-pvcs).
 	RecreatePVCs bool `json:"-"`
-	// ConfirmRecreatePVCs is set when the user confirms the --recreate-pvcs prompt.
-	ConfirmRecreatePVCs bool `json:"-"`
-	// AcceptUnmountedPVCs is set when the user confirms an install that does not mount kept PVCs.
-	AcceptUnmountedPVCs bool `json:"-"`
+	// ConfirmedPVCRemovals are the PVCs the user confirmed at the --recreate-pvcs prompt.
+	// A planned delete that is not in this list stops the install.
+	ConfirmedPVCRemovals []ConsensusPVCRef `json:"-"`
+	// AcceptedUnmountedPVCs are the kept PVCs the user accepted to leave unmounted.
+	AcceptedUnmountedPVCs []ConsensusPVCRef `json:"-"`
 
 	// HostPathUID/HostPathGID own the hostPath directories created for hostpath-backed
 	// volumes. Non-positive values fall back to the canonical hedera user/group
@@ -437,6 +438,18 @@ func ValidateConsensusAccountId(s string) error {
 // name; it never appears on any Kubernetes object.
 func ConsensusNodeStateKey(namespace string, nodeId int64) string {
 	return fmt.Sprintf("%s/%s", namespace, ConsensusNodeScope(nodeId))
+}
+
+// ConsensusOrbitName returns the Orbit name of a consensus node. The Orbit is named after its namespace.
+func ConsensusOrbitName(namespace string) string {
+	return namespace
+}
+
+// ConsensusPVCRef identifies one exact PVC that the user confirmed at a prompt.
+// The UID makes sure that a PVC created again with the same name is not covered.
+type ConsensusPVCRef struct {
+	Name string
+	UID  string
 }
 
 // ConsensusCapsuleName returns the CR name for a ConsensusCapsule (e.g. "myorbit-consensus-0").
