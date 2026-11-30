@@ -44,12 +44,17 @@ Watch out for:
   [Changing remotes](commands/alloy.md#changing-remotes).
 - Passwords come from the `grafana-alloy-secrets` Secret. See
   [Secret key naming](commands/alloy.md#secret-key-naming).
-- If the host firewall is on, it drops new connections from pods to node-exporter on port
-  9100, so that target's `up` goes to 0. Open the port to the cluster:
+- If the host firewall is on, port 9100 must be in its in-cluster ports, or node-exporter's
+  `up` goes to 0. 9100 is a default, so a new firewall opens it. The first root command after
+  an upgrade adds it to an existing firewall whose list still has the other defaults. A list
+  you narrowed is left alone, with a warning. Open the port yourself:
 
   ```bash
   sudo solo-provisioner network firewall add --in-cluster-port 9100
   ```
+
+  A `host.inClusterPorts` list in your config file without 9100 closes it again on the next
+  `reconfigure`. See [Host firewall](commands/block-node.md#host-firewall---firewall-enabled).
 
 ## Check that the signals arrive
 
@@ -76,7 +81,7 @@ Expect `1` for each.
 | Daemon lines, but no tick lines | Traffic shaping is off on the host, or the daemon predates the tick line |
 | Lines with colour codes such as `[90m` and `INF` | The daemon predates JSON logging; upgrade it |
 | No block node `up` series | `--monitor-block-node` missing, or only one remote type given |
-| node-exporter `up` is `0` | The host firewall blocks port 9100 (above) |
+| node-exporter `up` is `0` | 9100 is missing from the in-cluster ports (above). Check with `sudo nft list set inet weaver-host-firewall in_cluster_ports` |
 
 ## Labels
 
