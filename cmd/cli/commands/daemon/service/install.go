@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 
+	"github.com/automa-saga/errx"
 	"github.com/automa-saga/logx"
 	"github.com/hashgraph/solo-weaver/cmd/cli/commands/common"
 	daemon "github.com/hashgraph/solo-weaver/internal/daemon"
@@ -17,6 +18,7 @@ import (
 	workflowsteps "github.com/hashgraph/solo-weaver/internal/workflows/steps"
 	"github.com/hashgraph/solo-weaver/pkg/models"
 	pkgos "github.com/hashgraph/solo-weaver/pkg/os"
+	"github.com/hashgraph/solo-weaver/pkg/reasons"
 	"github.com/joomcode/errorx"
 	"github.com/spf13/cobra"
 )
@@ -55,7 +57,16 @@ var installCmd = &cobra.Command{
 		// executable, but we also refuse to touch daemon.yaml while the service is
 		// running to avoid leaving a partial-update state (config changed on disk,
 		// service still running with old in-memory config).
-		if running, _ := pkgos.IsServiceRunning(cmd.Context(), "solo-provisioner-daemon"); running {
+		running, err := pkgos.IsServiceRunning(cmd.Context(), daemonServiceName)
+		if err != nil {
+			return errx.Decorate(
+				errorx.ExternalError.Wrap(err, "could not determine whether %s is running", daemonServiceName),
+				reasons.ServiceOperationFailed,
+				"Check the daemon: sudo systemctl is-active "+daemonServiceName,
+				"Check for a job still queued: sudo systemctl list-jobs",
+			)
+		}
+		if running {
 			return errorx.IllegalState.New(
 				"daemon service 'solo-provisioner-daemon' is already running — stop it before installing").
 				WithProperty(models.ErrPropertyResolution, []string{
