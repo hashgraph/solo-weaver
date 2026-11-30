@@ -39,4 +39,7 @@ const (
 	// StateOperationFailed - reading, writing, refreshing or migrating the application
 	// state failed.
 	StateOperationFailed errx.Reason = "StateOperationFailed"
+
+	// ServiceOperationFailed - a systemd unit operation failed, or a unit is in the wrong state.
+	ServiceOperationFailed errx.Reason = "ServiceOperationFailed"
 )
