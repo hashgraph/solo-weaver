@@ -3,6 +3,7 @@
 package prompt
 
 import (
+	"slices"
 	"strings"
 
 	"github.com/joomcode/errorx"
@@ -63,11 +64,40 @@ func (cs ComponentSet) String() string {
 	return strings.Join(parts, ",")
 }
 
+// KnownComponents returns every component install can provision.
+func KnownComponents() ComponentSet {
+	cs := make(ComponentSet, len(knownComponents))
+	for _, kc := range knownComponents {
+		cs[kc.name] = struct{}{}
+	}
+	return cs
+}
+
+// Unknown returns the names in cs that are not known components, sorted.
+func (cs ComponentSet) Unknown() []string {
+	var unknown []string
+	for name := range cs {
+		if !isKnownComponent(name) {
+			unknown = append(unknown, name)
+		}
+	}
+	slices.Sort(unknown)
+	return unknown
+}
+
+func isKnownComponent(name string) bool {
+	for _, kc := range knownComponents {
+		if kc.name == name {
+			return true
+		}
+	}
+	return false
+}
+
 // ── Component parsing and prompting ──────────────────────────────────────────
 
 // ParseComponentsFlag splits a comma-separated --components value into a
-// ComponentSet. Unknown names are silently ignored so a newer daemon.yaml
-// opened by an older CLI does not error.
+// ComponentSet. Unknown names are kept; ComponentSet.Unknown lists them.
 func ParseComponentsFlag(raw string) ComponentSet {
 	cs := make(ComponentSet)
 	for _, part := range strings.Split(raw, ",") {
