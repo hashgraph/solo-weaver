@@ -20,7 +20,8 @@ Lock files, logs, reports and the host firewall's own config file are not state.
 
 An action is recorded once its workflow has started, however it ends, because by then it may
 have changed the host. A command that stops earlier (bad input, a lock another command holds,
-state it cannot read, the drift guard) changed nothing and records nothing.
+state it cannot read, the drift guard, a cluster reset that cannot run) changed nothing and
+records nothing.
 
 State files are written first and the entry second. A crash between the two, or an append
 that fails after the state landed, leaves state with no entry. By then the action has run, so

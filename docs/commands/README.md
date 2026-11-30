@@ -288,7 +288,6 @@ downloads cache.
 
 ```bash
 sudo solo-provisioner kube cluster uninstall
-sudo solo-provisioner kube cluster uninstall --continue-on-error
 ```
 
 > **Every running workload stops.** This includes the block node.
@@ -298,9 +297,23 @@ It also deletes everything under `/opt/solo/weaver/state/` except `action_histor
 once with `<record> is being modified (held by pid N)`, before tearing anything down. Re-run it
 once that command finishes.
 
+It resets the cluster with `kubeadm reset` before anything else, and refuses before tearing anything
+down when that reset cannot run: kubeadm fails verification or cannot be verified, or kubeadm is
+missing from `/opt/solo/weaver/sandbox/bin` or CRI-O is not running while a control plane is still
+on the host (`admin.conf` or a control-plane static pod manifest under `/etc/kubernetes` or its
+sandbox copy `/opt/solo/weaver/sandbox/etc/kubernetes`), or those directories cannot be checked. The
+refusal holds with `--force` and with `--continue-on-error`, so no flag tears down a cluster whose
+reset cannot run. The error names the files it found and how to fix it (put kubeadm back, or start
+CRI-O); do that, then re-run the uninstall. When kubeadm is missing and no control plane is left,
+the reset is skipped and the teardown goes on. A `kubeadm reset` that runs and fails also stops the
+uninstall before the teardown, in every error mode, and is recorded as a failed uninstall. kubeadm
+may already have deleted etcd's data by then; its output is in
+`/opt/solo/weaver/logs/kubeadm-reset.log`. Fix what it reports, then re-run the uninstall.
+
 The action history survives the uninstall and gains one `uninstall` / `cluster` entry naming
-every state file it removed, even when the uninstall fails. A later `kube cluster install` on
-the host appends to the same history. See [Action history](../dev/action-history.md).
+every state file it removed, even when the uninstall fails. An uninstall refused before the
+teardown starts, by a held lock or a reset that cannot run, changed nothing and records
+nothing. A later `kube cluster install` on the host appends to the same history. See [Action history](../dev/action-history.md).
 
 ---
 

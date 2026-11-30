@@ -61,8 +61,11 @@ Flags on this page work on every `solo-provisioner` command.
   `kubectl -o json` and `terraform -json`.
 - Human-facing error panels also go to **stderr**, so the stdout JSON stays clean.
 
-Either way, the workflow report file (`setup_report_<timestamp>.yaml`) is written. Its path
-shows up in the `report_path=…` log field and in the JSON summary object.
+A command whose workflow runs writes the workflow report file (`setup_report_<timestamp>.yaml`)
+either way; its path shows up in the `report_path=…` log field and in the JSON summary object.
+A command that stops before its workflow starts — bad input, a lock another command holds, the
+drift guard, an uninstall whose reset cannot run — writes neither: the error panel goes to
+stderr and the exit code is non-zero.
 
 ## Error-handling flags
 

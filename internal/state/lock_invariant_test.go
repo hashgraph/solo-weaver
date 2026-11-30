@@ -150,10 +150,13 @@ var stateWriters = map[string]writerRow{
 
 	// kube cluster uninstall: it holds every state lock, and records one entry
 	// around its workflow, which empties the state dir but keeps the history.
-	"cmd/cli/commands/kube/cluster/uninstall.go:uninstallCmd": {
-		lock: "lockAllState: TestLockAllState_FailsFastOnEveryStateLock",
-		history: "no unit test runs uninstallCmd: it records one uninstall/cluster entry around its workflow " +
-			"(TestRecordAround_RecordsWhatTheActionRemoved); shown by the manual UAT's kube cluster uninstall step",
+	"cmd/cli/commands/kube/cluster/uninstall.go:uninstallCluster": {
+		lock: "lockAllState: TestLockAllState_FailsFastOnEveryStateLock; the reset check runs under it: " +
+			"TestUninstallCluster_RefusesBeforeTheTeardownUnderContinueOnError",
+		history: "it records one uninstall/cluster entry around its workflow (TestRecordAround_RecordsWhatTheActionRemoved), " +
+			"none when the reset check refuses (TestUninstallCluster_RefusesBeforeTheTeardownUnderContinueOnError); " +
+			"lock and build failures return before RecordAround; the recorded entry is shown by the manual UAT's " +
+			"kube cluster uninstall step",
 	},
 	"internal/workflows/steps/step_cluster_uninstall.go:cleanupWeaverHome": {
 		lock:    "kube cluster uninstall holds every state lock: TestLockAllState_FailsFastOnEveryStateLock",
