@@ -9,8 +9,11 @@ import (
 	"testing"
 	"time"
 
+	"github.com/automa-saga/errx"
 	"github.com/hashgraph/solo-weaver/internal/network/policy"
 	"github.com/hashgraph/solo-weaver/internal/network/shape"
+	"github.com/hashgraph/solo-weaver/pkg/reasons"
+	"github.com/joomcode/errorx"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -446,6 +449,25 @@ func TestReassert_RepairFailureIsReportedNotSwallowed(t *testing.T) {
 	assert.False(t, a.Recovered)
 	assert.Contains(t, a.Detail, "unit is masked")
 	assert.NotEmpty(t, r.Unhealthy())
+}
+
+// Detail is shown to operators (the CLI table, JSON and the daemon's status), so
+// a restart error's reason code is left out of it.
+func TestReassert_RepairFailureDetailOmitsTheReasonCode(t *testing.T) {
+	restartErr := errx.Decorate(
+		errorx.IllegalState.New("timed out waiting for systemd to restart %s", policy.NetworkNftService),
+		reasons.ServiceOperationFailed,
+		"Check for a job still queued: sudo systemctl list-jobs",
+	)
+	k := &fakeKernel{qdiscPresent: true, nftRestartErr: restartErr}
+	r := newTestReasserter(k, allProvisioned()).Reassert(context.Background())
+
+	for _, id := range []string{ArtifactHostFirewall, ArtifactWorkloadPolicy} {
+		a := artifact(t, r, id)
+		assert.Contains(t, a.Detail, "restarting "+policy.NetworkNftService+" failed: ", "%s", id)
+		assert.Contains(t, a.Detail, "timed out waiting for systemd to restart", "%s", id)
+		assert.NotContains(t, a.Detail, "{reason:", "%s", id)
+	}
 }
 
 func TestReassert_RestartThatDoesNotRestoreIsReportedUnrecovered(t *testing.T) {
