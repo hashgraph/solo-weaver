@@ -4,6 +4,11 @@ package steps
 
 import (
 	"context"
+	"net"
+	"os"
+	"path/filepath"
+	"runtime"
+	"sort"
 	"strings"
 	"testing"
 
@@ -65,6 +70,9 @@ func TestResetCluster_FailsWhenKubeadmVerificationFails(t *testing.T) {
 	stubVerifyExecutables(t, func(string) error {
 		return software.NewChecksumError("/opt/solo/weaver/sandbox/bin/kubeadm", "sha512", "expected", "actual")
 	})
+	stubRecordedKubeadm(t, "")
+	noControlPlane(t)
+	scripts := stubKubeadm(t, nil)
 
 	step, err := ResetCluster().Build()
 	require.NoError(t, err)
@@ -72,6 +80,7 @@ func TestResetCluster_FailsWhenKubeadmVerificationFails(t *testing.T) {
 	report := step.Execute(context.Background())
 	require.Error(t, report.Error)
 	assert.Equal(t, automa.StatusFailed, report.Status)
+	assert.Empty(t, *scripts, "kubeadm must not run")
 	assert.True(t, errorx.IsOfType(report.Error, software.ChecksumError), "the checksum failure must stay visible: %v", report.Error)
 	assert.Contains(t, report.Error.Error(), "Kubernetes reset was not run")
 
@@ -81,6 +90,7 @@ func TestResetCluster_FailsWhenKubeadmVerificationFails(t *testing.T) {
 	hints, ok := errx.Hints(report.Error)
 	require.True(t, ok)
 	assert.NotEmpty(t, hints)
+	assertCheckRefusesLikeTheStep(t, report.Error)
 }
 
 func TestResetCluster_FailsWhenKubeadmCannotBeRead(t *testing.T) {
@@ -96,10 +106,107 @@ func TestResetCluster_FailsWhenKubeadmCannotBeRead(t *testing.T) {
 	report := step.Execute(context.Background())
 	require.Error(t, report.Error)
 	assert.Equal(t, automa.StatusFailed, report.Status)
+	// Not a checksum mismatch, so it must not be reported as one.
+	assert.Contains(t, report.Error.Error(), "kubeadm could not be verified, so the Kubernetes reset was not run")
+	assert.NotContains(t, report.Error.Error(), "does not match a known kubeadm release")
+
+	reason, ok := errx.ReasonOf(report.Error)
+	require.True(t, ok)
+	assert.Equal(t, reasons.PreconditionNotMet, reason)
+	hints, ok := errx.Hints(report.Error)
+	require.True(t, ok)
+	assert.Equal(t, []string{
+		"Check that /opt/solo/weaver/sandbox/bin/kubeadm and /opt/solo/weaver/state/system.yaml are readable, " +
+			"then re-run 'solo-provisioner kube cluster uninstall'",
+	}, hints)
+	assertCheckRefusesLikeTheStep(t, report.Error)
 }
 
-func TestResetCluster_SkipsResetWhenKubeadmIsAbsent(t *testing.T) {
-	// An already-removed kubeadm leaves nothing to reset with; teardown goes on.
+func TestResetCluster_RefusesWhenKubeadmIsAbsentButAControlPlaneIsOnHost(t *testing.T) {
+	// Without kubeadm the reset cannot run; a control plane still on the host
+	// means there is a cluster to reset, so the teardown must not go on.
+	dir := leftoverControlPlane(t, "", "admin.conf", "manifests/etcd.yaml")
+	stubVerifyExecutables(t, func(string) error {
+		return software.NewFileNotFoundError("/opt/solo/weaver/sandbox/bin/kubeadm")
+	})
+	stubRecordedKubeadm(t, "")
+	scripts := stubKubeadm(t, nil)
+
+	step, err := ResetCluster().Build()
+	require.NoError(t, err)
+
+	report := step.Execute(context.Background())
+	require.Error(t, report.Error)
+	assert.Equal(t, automa.StatusFailed, report.Status)
+	assert.Empty(t, *scripts, "kubeadm must not run")
+	assert.True(t, errorx.IsOfType(report.Error, software.FileNotFoundError), "the missing kubeadm must stay visible: %v", report.Error)
+	assert.Contains(t, report.Error.Error(), "Kubernetes reset was not run")
+	assert.Contains(t, report.Error.Error(), filepath.Join(dir, "admin.conf"))
+	assert.Contains(t, report.Error.Error(), filepath.Join(dir, "manifests/etcd.yaml"))
+
+	reason, ok := errx.ReasonOf(report.Error)
+	require.True(t, ok)
+	assert.Equal(t, reasons.PreconditionNotMet, reason)
+	assertCheckRefusesLikeTheStep(t, report.Error)
+}
+
+func TestResetCluster_RefusalSaysHowToRestoreKubeadm(t *testing.T) {
+	listed := listedKubeadmVersions(t)[0]
+	stubRecordedKubeadm(t, "")
+
+	tests := []struct {
+		name        string
+		version     string
+		restoreHint string
+	}{
+		{
+			name:    "control plane version in the catalog",
+			version: listed,
+			restoreHint: "Restore kubeadm " + listed + " with 'sudo curl -fL --create-dirs -o /opt/solo/weaver/sandbox/bin/kubeadm " +
+				"https://dl.k8s.io/release/v" + listed + "/bin/linux/" + runtime.GOARCH + "/kubeadm && " +
+				"sudo chmod 0755 /opt/solo/weaver/sandbox/bin/kubeadm', then re-run 'solo-provisioner kube cluster uninstall'",
+		},
+		{
+			// Any kubeadm of a version this catalog does not list fails verification.
+			name:    "control plane version not in the catalog",
+			version: "9.99.0",
+			restoreHint: "Re-run 'solo-provisioner kube cluster uninstall' with a solo-provisioner release whose catalog " +
+				"lists kubeadm 9.99.0 (the one that installed it, or a later one)",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			dir := leftoverControlPlane(t, tt.version, "admin.conf", "manifests/kube-apiserver.yaml")
+			stubVerifyExecutables(t, func(string) error {
+				return software.NewFileNotFoundError("/opt/solo/weaver/sandbox/bin/kubeadm")
+			})
+
+			step, err := ResetCluster().Build()
+			require.NoError(t, err)
+
+			report := step.Execute(context.Background())
+			require.Error(t, report.Error)
+			hints, ok := errx.Hints(report.Error)
+			require.True(t, ok)
+			assert.Equal(t, []string{
+				tt.restoreHint,
+				"If the cluster is already gone ('sudo kubectl --kubeconfig /etc/kubernetes/admin.conf get --raw /readyz' fails " +
+					"and 'sudo systemctl is-active kubelet crio' reports both inactive), remove " +
+					filepath.Join(dir, "admin.conf") + ", " + filepath.Join(dir, "manifests/kube-apiserver.yaml") +
+					", then re-run 'solo-provisioner kube cluster uninstall'",
+			}, hints)
+		})
+	}
+}
+
+func TestResetCluster_RefusesWhenTheControlPlaneCannotBeChecked(t *testing.T) {
+	// A Kubernetes config dir that cannot be read is not proof that no cluster
+	// is left, so a missing kubeadm must not be skipped past it.
+	notADir := filepath.Join(t.TempDir(), "kubernetes")
+	require.NoError(t, os.WriteFile(notADir, []byte("not a directory"), 0o600))
+	orig := kubernetesConfigDirs
+	kubernetesConfigDirs = func() []string { return []string{notADir} }
+	t.Cleanup(func() { kubernetesConfigDirs = orig })
 	stubVerifyExecutables(t, func(string) error {
 		return software.NewFileNotFoundError("/opt/solo/weaver/sandbox/bin/kubeadm")
 	})
@@ -108,8 +215,99 @@ func TestResetCluster_SkipsResetWhenKubeadmIsAbsent(t *testing.T) {
 	require.NoError(t, err)
 
 	report := step.Execute(context.Background())
+	require.Error(t, report.Error)
+	assert.Equal(t, automa.StatusFailed, report.Status)
+	assert.Contains(t, report.Error.Error(), "could not check for a Kubernetes control plane, so the Kubernetes reset was not run")
+
+	reason, ok := errx.ReasonOf(report.Error)
+	require.True(t, ok)
+	assert.Equal(t, reasons.PreconditionNotMet, reason)
+	hints, ok := errx.Hints(report.Error)
+	require.True(t, ok)
+	assert.Equal(t, []string{"Check that /etc/kubernetes is readable, then re-run this command"}, hints)
+}
+
+func TestResetCluster_SkipsResetWhenKubeadmIsAbsent(t *testing.T) {
+	// An already-removed kubeadm on a host with no control plane leaves nothing
+	// to reset; teardown goes on, and the run does not claim a reset.
+	noControlPlane(t)
+	stubVerifyExecutables(t, func(string) error {
+		return software.NewFileNotFoundError("/opt/solo/weaver/sandbox/bin/kubeadm")
+	})
+	scripts := stubKubeadm(t, nil)
+
+	step, err := ResetCluster().Build()
+	require.NoError(t, err)
+
+	report := step.Execute(context.Background())
+	require.NoError(t, report.Error)
+	assert.Equal(t, automa.StatusSkipped, report.Status)
+	assert.Equal(t, "kubeadm is absent and no control plane was found; nothing to reset", report.Detail)
+	assert.Empty(t, *scripts, "there is no kubeadm to run")
+	assert.NoError(t, CheckClusterResettable(), "a reset the step may skip is not a refusal")
+}
+
+func TestResetCluster_RunsKubeadmResetWhenKubeadmVerifies(t *testing.T) {
+	stubVerifyExecutables(t, func(string) error { return nil })
+	stubCRI(t, nil)
+	scripts := stubKubeadm(t, nil)
+
+	step, err := ResetCluster().Build()
+	require.NoError(t, err)
+
+	report := step.Execute(context.Background())
 	require.NoError(t, report.Error)
 	assert.Equal(t, automa.StatusSuccess, report.Status)
+	require.Len(t, *scripts, 1)
+	assert.Contains(t, (*scripts)[0], "/opt/solo/weaver/sandbox/bin/kubeadm reset --force")
+	assert.True(t, strings.HasPrefix((*scripts)[0], "mkdir -p /opt/solo/weaver/logs && "),
+		"the log dir exists before the redirect: %s", (*scripts)[0])
+	assert.True(t, strings.HasSuffix((*scripts)[0], " > /opt/solo/weaver/logs/kubeadm-reset.log 2>&1"),
+		"kubeadm's output is kept for the operator: %s", (*scripts)[0])
+	assert.NoError(t, CheckClusterResettable(), "a reset the step may run is not a refusal")
+}
+
+func TestResetCluster_FailsWhenKubeadmResetFails(t *testing.T) {
+	// A reset that ran and failed may have wiped etcd's data but left the
+	// control plane running, so the teardown must not go on as if it worked.
+	stubVerifyExecutables(t, func(string) error { return nil })
+	failKubeadmReset(t)
+
+	step, err := ResetCluster().Build()
+	require.NoError(t, err)
+
+	report := step.Execute(context.Background())
+	require.Error(t, report.Error)
+	assert.Equal(t, automa.StatusFailed, report.Status)
+	assert.True(t, errorx.IsOfType(report.Error, errorx.ExternalError), "a failed host command is external: %v", report.Error)
+	assert.Contains(t, report.Error.Error(), "kubeadm reset failed, so the rest of the uninstall was not run")
+	assert.Contains(t, report.Error.Error(), assert.AnError.Error(), "the command's error stays in the cause")
+
+	reason, ok := errx.ReasonOf(report.Error)
+	require.True(t, ok)
+	assert.Equal(t, ReasonHostCommandFailed, reason)
+	hints, ok := errx.Hints(report.Error)
+	require.True(t, ok)
+	assert.Equal(t, []string{
+		"Read kubeadm's output in /opt/solo/weaver/logs/kubeadm-reset.log: it says what failed",
+		"Fix what it reports, then re-run 'solo-provisioner kube cluster uninstall'",
+	}, hints)
+}
+
+// assertCheckRefusesLikeTheStep: the uninstall's pre-check must refuse with
+// exactly what reset-cluster would fail with, so the operator sees one error.
+func assertCheckRefusesLikeTheStep(t *testing.T, stepErr error) {
+	t.Helper()
+	err := CheckClusterResettable()
+	require.Error(t, err)
+	assert.Equal(t, stepErr.Error(), err.Error())
+	stepReason, _ := errx.ReasonOf(stepErr)
+	reason, ok := errx.ReasonOf(err)
+	require.True(t, ok)
+	assert.Equal(t, stepReason, reason)
+	stepHints, _ := errx.Hints(stepErr)
+	hints, _ := errx.Hints(err)
+	assert.Equal(t, stepHints, hints)
 }
 
 // Rollback scope: init-cluster resets a cluster only when this run initialized
@@ -353,4 +551,335 @@ func TestInitializeCluster_DeadControlPlaneIsNeitherInitializedNorReset(t *testi
 	require.NoError(t, rollback.Error)
 	assert.Equal(t, automa.StatusSkipped, rollback.Status)
 	assert.Empty(t, *calls)
+}
+
+func TestResetCluster_HintsNameTheKubeadmVersionVerificationEnforces(t *testing.T) {
+	// A re-run verifies kubeadm against the recorded version when the catalog
+	// lists it, and against any listed version otherwise, so a hint names the
+	// recorded version, else the control plane's, and sends the operator to
+	// another release when this catalog lists neither.
+	listed := listedKubeadmVersions(t)
+	recorded, manifest := listed[0], listed[1]
+	const kubeadmPath = "/opt/solo/weaver/sandbox/bin/kubeadm"
+	curl := func(v string) string {
+		return "Restore kubeadm " + v + " with 'sudo curl -fL --create-dirs -o " + kubeadmPath + " " +
+			"https://dl.k8s.io/release/v" + v + "/bin/linux/" + runtime.GOARCH + "/kubeadm && " +
+			"sudo chmod 0755 " + kubeadmPath + "', then re-run 'solo-provisioner kube cluster uninstall'"
+	}
+	release := func(v string) string {
+		return "Re-run 'solo-provisioner kube cluster uninstall' with a solo-provisioner release whose catalog " +
+			"lists kubeadm " + v + " (the one that installed it, or a later one)"
+	}
+	replace := func(v string) string {
+		return "Replace it with the official kubeadm " + v + " binary, then re-run 'solo-provisioner kube cluster uninstall'"
+	}
+	unknown := "Check '" + kubeadmPath + "': it does not match a known kubeadm release, so it was not run"
+	missing := software.NewFileNotFoundError(kubeadmPath)
+	tampered := software.NewChecksumError(kubeadmPath, "sha512", "expected", "actual")
+
+	tests := []struct {
+		name      string
+		verifyErr error
+		recorded  string
+		manifest  string
+		want      []string // hints before the escape hint
+	}{
+		{"missing, recorded listed", missing, recorded, manifest, []string{curl(recorded)}},
+		{"missing, recorded listed, manifest unlisted", missing, recorded, "9.97.0", []string{curl(recorded)}},
+		{"missing, recorded unlisted, manifest listed", missing, "9.98.0", manifest, []string{curl(manifest), release("9.98.0")}},
+		{"missing, recorded and manifest unlisted", missing, "9.98.0", "9.97.0", []string{release("9.98.0")}},
+		{"missing, nothing recorded, manifest unlisted", missing, "", "9.97.0", []string{release("9.97.0")}},
+		{"missing, no version known", missing, "", "", []string{"Put the kubeadm of the solo-provisioner release that created " +
+			"this cluster back at " + kubeadmPath + ", then re-run 'solo-provisioner kube cluster uninstall'"}},
+		{"checksum, recorded listed", tampered, recorded, manifest, []string{
+			"Check '" + kubeadmPath + "': it is not the recorded kubeadm " + recorded + ", so it was not run", replace(recorded)}},
+		{"checksum, recorded unlisted", tampered, "9.98.0", manifest, []string{unknown, replace(manifest), release("9.98.0")}},
+		{"checksum, nothing recorded, manifest listed", tampered, "", manifest, []string{unknown, replace(manifest)}},
+		{"checksum, nothing recorded, manifest unlisted", tampered, "", "9.97.0", []string{unknown, release("9.97.0")}},
+		{"checksum, no version known", tampered, "", "", []string{unknown,
+			"Replace it with the official kubeadm binary for the installed Kubernetes version, then re-run 'solo-provisioner kube cluster uninstall'"}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			leftoverControlPlane(t, tt.manifest, "admin.conf", "manifests/kube-apiserver.yaml")
+			stubRecordedKubeadm(t, tt.recorded)
+			stubVerifyExecutables(t, func(string) error { return tt.verifyErr })
+
+			_, err := planClusterReset()
+			require.Error(t, err)
+			hints, ok := errx.Hints(err)
+			require.True(t, ok)
+			if tt.verifyErr == missing {
+				require.NotEmpty(t, hints)
+				hints = hints[:len(hints)-1] // drop the escape hint, pinned elsewhere
+			}
+			assert.Equal(t, tt.want, hints)
+		})
+	}
+}
+
+// listedKubeadmVersions returns the catalog's kubeadm versions, in a fixed order.
+func listedKubeadmVersions(t *testing.T) []string {
+	t.Helper()
+	catalog, err := software.LoadInfrastructureCatalog()
+	require.NoError(t, err)
+	kubeadm, err := catalog.GetHostArtifact("kubeadm")
+	require.NoError(t, err)
+	var versions []string
+	for v := range kubeadm.Versions {
+		versions = append(versions, string(v))
+	}
+	sort.Strings(versions)
+	require.GreaterOrEqual(t, len(versions), 2, "the test needs two listed kubeadm versions")
+	return versions
+}
+
+// stubRecordedKubeadm makes kubeadm's recorded version read as version.
+func stubRecordedKubeadm(t *testing.T, version string) {
+	t.Helper()
+	orig := readRecordedVersion
+	readRecordedVersion = func(string) (string, error) { return version, nil }
+	t.Cleanup(func() { readRecordedVersion = orig })
+}
+
+// TestAfterClusterReset_TearsDownOnlyAfterACompletedReset: the teardown after
+// reset-cluster runs only when the reset ran or was rightly skipped, in every
+// error mode, so --continue-on-error cannot tear down past a failed reset.
+func TestAfterClusterReset_TearsDownOnlyAfterACompletedReset(t *testing.T) {
+	const kubeadmPath = "/opt/solo/weaver/sandbox/bin/kubeadm"
+	outcomes := map[string]struct {
+		stage    func(t *testing.T)
+		teardown bool
+	}{
+		"reset fails": {func(t *testing.T) {
+			stubVerifyExecutables(t, func(string) error { return nil })
+			failKubeadmReset(t)
+		}, false},
+		"reset refused": {func(t *testing.T) {
+			stubVerifyExecutables(t, func(string) error {
+				return software.NewChecksumError(kubeadmPath, "sha512", "expected", "actual")
+			})
+			stubRecordedKubeadm(t, "")
+			noControlPlane(t)
+			stubKubeadm(t, nil)
+		}, false},
+		"reset runs": {func(t *testing.T) {
+			stubVerifyExecutables(t, func(string) error { return nil })
+			stubCRI(t, nil)
+			stubKubeadm(t, nil)
+		}, true},
+		"reset skipped": {func(t *testing.T) {
+			stubVerifyExecutables(t, func(string) error { return software.NewFileNotFoundError(kubeadmPath) })
+			noControlPlane(t)
+			stubKubeadm(t, nil)
+		}, true},
+	}
+	for _, mode := range []automa.TypeMode{automa.StopOnError, automa.RollbackOnError, automa.ContinueOnError} {
+		for name, o := range outcomes {
+			t.Run(mode.String()+"/"+name, func(t *testing.T) {
+				o.stage(t)
+				ran := 0
+				wf := buildUninstallWithTripwire(t, mode, &ran)
+
+				report := wf.Execute(context.Background())
+				assert.Equal(t, o.teardown, ran == 1, "teardown ran %d times", ran)
+				if !o.teardown {
+					// The operator sees the reset's error, never the gate's.
+					reason, _ := errx.ReasonOf(FailureOf(report))
+					assert.NotEqual(t, reasons.Internal, reason, "%v", FailureOf(report))
+				}
+				if !o.teardown && mode == automa.ContinueOnError {
+					// The gate's own failure says the teardown was held back,
+					// not that the code is wired wrong.
+					gate := stepReport(report, "teardown-after-reset")
+					require.NotNil(t, gate)
+					reason, _ := errx.ReasonOf(gate.Error)
+					assert.Equal(t, reasons.PreconditionNotMet, reason, "%v", gate.Error)
+				}
+			})
+		}
+	}
+}
+
+func TestAfterClusterReset_IgnoresAResetCompletedInAnEarlierRun(t *testing.T) {
+	stubVerifyExecutables(t, func(string) error { return nil })
+	stubCRI(t, nil)
+	stubKubeadm(t, nil)
+	ran := 0
+	wf := buildUninstallWithTripwire(t, automa.ContinueOnError, &ran)
+	wf.Execute(context.Background())
+	require.Equal(t, 1, ran)
+
+	failKubeadmReset(t)
+	wf.Execute(context.Background())
+	assert.Equal(t, 1, ran, "a reset that failed in this run must stop the teardown")
+}
+
+func TestAfterClusterReset_WithoutAResetStepIsAnInternalError(t *testing.T) {
+	ran := 0
+	tripwire := automa.NewStepBuilder().WithId("tripwire").WithExecute(
+		func(_ context.Context, stp automa.Step) *automa.Report {
+			ran++
+			return automa.SuccessReport(stp)
+		})
+	wf, err := automa.NewWorkflowBuilder().WithId("uninstall").
+		Steps(AfterClusterReset(tripwire)).
+		WithExecutionMode(automa.ContinueOnError).WithRollbackMode(automa.ContinueOnError).
+		Build()
+	require.NoError(t, err)
+
+	report := wf.Execute(context.Background())
+	assert.Equal(t, 0, ran, "no reset ran, so no teardown")
+	reason, _ := errx.ReasonOf(FailureOf(report))
+	assert.Equal(t, reasons.Internal, reason, "a gate with no reset before it is a wiring bug: %v", FailureOf(report))
+}
+
+// stepReport finds the report of the step with id anywhere in report's tree.
+func stepReport(report *automa.Report, id string) *automa.Report {
+	if report == nil {
+		return nil
+	}
+	if report.Id == id {
+		return report
+	}
+	for _, r := range report.StepReports {
+		if found := stepReport(r, id); found != nil {
+			return found
+		}
+	}
+	return nil
+}
+
+// buildUninstallWithTripwire builds reset-cluster followed by the gated
+// teardown, whose only step counts its runs.
+func buildUninstallWithTripwire(t *testing.T, mode automa.TypeMode, ran *int) automa.Step {
+	t.Helper()
+	tripwire := automa.NewStepBuilder().WithId("tripwire").WithExecute(
+		func(_ context.Context, stp automa.Step) *automa.Report {
+			*ran++
+			return automa.SuccessReport(stp)
+		})
+	wf, err := automa.NewWorkflowBuilder().WithId("uninstall").
+		Steps(ResetCluster(), AfterClusterReset(tripwire)).
+		WithExecutionMode(mode).WithRollbackMode(automa.ContinueOnError).
+		Build()
+	require.NoError(t, err)
+	return wf
+}
+
+// failKubeadmReset makes every kubeadm reset exit non-zero.
+func failKubeadmReset(t *testing.T) {
+	t.Helper()
+	stubCRI(t, nil)
+	stubKubeadm(t, nil)
+	runBashScript = func(s []string, _ string) (string, error) {
+		if hasScript(s, "kubeadm reset") {
+			return "", assert.AnError
+		}
+		return "", nil
+	}
+}
+
+func TestResetCluster_RefusesWhenCRIOIsDownAndAControlPlaneIsOnHost(t *testing.T) {
+	// With CRI-O down, kubeadm reset exits 0 without stopping the control
+	// plane's containers, so the reset must not run.
+	dir := leftoverControlPlane(t, "", "admin.conf", "manifests/etcd.yaml")
+	stubVerifyExecutables(t, func(string) error { return nil })
+	stubCRI(t, assert.AnError)
+	scripts := stubKubeadm(t, nil)
+
+	step, err := ResetCluster().Build()
+	require.NoError(t, err)
+
+	report := step.Execute(context.Background())
+	require.Error(t, report.Error)
+	assert.Equal(t, automa.StatusFailed, report.Status)
+	assert.Empty(t, *scripts, "kubeadm must not run")
+	assert.Contains(t, report.Error.Error(), assert.AnError.Error(), "the dial error says why CRI-O is unreachable")
+	found := filepath.Join(dir, "admin.conf") + ", " + filepath.Join(dir, "manifests/etcd.yaml")
+	assert.Contains(t, report.Error.Error(), "CRI-O is not reachable at /opt/solo/weaver/sandbox/var/run/crio/crio.sock "+
+		"and a Kubernetes control plane is still on this host ("+found+"), so the Kubernetes reset was not run")
+
+	reason, ok := errx.ReasonOf(report.Error)
+	require.True(t, ok)
+	assert.Equal(t, reasons.PreconditionNotMet, reason)
+	hints, ok := errx.Hints(report.Error)
+	require.True(t, ok)
+	assert.Equal(t, []string{
+		"Start CRI-O with 'sudo systemctl start crio', then re-run 'solo-provisioner kube cluster uninstall'",
+		"If it does not start, check 'sudo systemctl status crio' and 'sudo journalctl -u crio'",
+		"If CRI-O cannot be started, reboot the host to stop the containers it left, remove " + found +
+			", then re-run 'solo-provisioner kube cluster uninstall'",
+	}, hints)
+	assertCheckRefusesLikeTheStep(t, report.Error)
+}
+
+func TestResetCluster_RunsResetWithCRIODownWhenNoControlPlaneIsLeft(t *testing.T) {
+	// An uninstall stopped after its reset left CRI-O stopped and nothing to
+	// stop, so its re-run must still reset and tear down.
+	noControlPlane(t)
+	stubVerifyExecutables(t, func(string) error { return nil })
+	stubCRI(t, assert.AnError)
+	scripts := stubKubeadm(t, nil)
+
+	step, err := ResetCluster().Build()
+	require.NoError(t, err)
+
+	report := step.Execute(context.Background())
+	require.NoError(t, report.Error)
+	assert.Equal(t, automa.StatusSuccess, report.Status)
+	require.Len(t, *scripts, 1)
+	assert.NoError(t, CheckClusterResettable())
+}
+
+func TestResetCluster_RefusesWithCRIODownWhenTheControlPlaneCannotBeChecked(t *testing.T) {
+	notADir := filepath.Join(t.TempDir(), "kubernetes")
+	require.NoError(t, os.WriteFile(notADir, []byte("not a directory"), 0o600))
+	orig := kubernetesConfigDirs
+	kubernetesConfigDirs = func() []string { return []string{notADir} }
+	t.Cleanup(func() { kubernetesConfigDirs = orig })
+	stubVerifyExecutables(t, func(string) error { return nil })
+	stubCRI(t, assert.AnError)
+	scripts := stubKubeadm(t, nil)
+
+	step, err := ResetCluster().Build()
+	require.NoError(t, err)
+
+	report := step.Execute(context.Background())
+	require.Error(t, report.Error)
+	assert.Empty(t, *scripts, "kubeadm must not run")
+	assert.Contains(t, report.Error.Error(), "could not check for a Kubernetes control plane, so the Kubernetes reset was not run")
+	assert.Contains(t, report.Error.Error(), "CRI-O is not reachable at /opt/solo/weaver/sandbox/var/run/crio/crio.sock")
+}
+
+func TestCRIReachable_DialsTheUnixSocket(t *testing.T) {
+	// t.TempDir paths can exceed the unix socket path limit on macOS.
+	dir, err := os.MkdirTemp("/tmp", "cri")
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	socket := filepath.Join(dir, "crio.sock")
+
+	require.Error(t, criReachable(socket), "no socket: unreachable")
+
+	l, err := net.Listen("unix", socket)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = l.Close() })
+	go func() {
+		for {
+			c, err := l.Accept()
+			if err != nil {
+				return
+			}
+			_ = c.Close()
+		}
+	}()
+	assert.NoError(t, criReachable(socket), "a listening socket is reachable")
+}
+
+// stubCRI makes the CRI-O socket check answer err.
+func stubCRI(t *testing.T, err error) {
+	t.Helper()
+	orig := criReachable
+	criReachable = func(string) error { return err }
+	t.Cleanup(func() { criReachable = orig })
 }
