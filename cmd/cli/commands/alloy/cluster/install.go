@@ -3,6 +3,8 @@
 package cluster
 
 import (
+	"slices"
+
 	"github.com/automa-saga/errx"
 	"github.com/automa-saga/logx"
 	"github.com/joomcode/errorx"
@@ -105,8 +107,10 @@ Examples:
 		// This command never runs common.Setup, so the file's alloy block is
 		// checked here. The flags passed above, so what fails here is the file's.
 		if err := alloyCfg.Validate(); err != nil {
+			// Outer hints shadow inner ones, so carry the field's own hint forward.
+			hints, _ := errx.Hints(err)
 			return errx.Decorate(errorx.IllegalArgument.Wrap(err, "invalid alloy settings in --config"),
-				reasons.InvalidArgument, configFileHint())
+				reasons.InvalidArgument, slices.Concat(hints, []string{configFileHint()})...)
 		}
 
 		config.OverrideAlloyConfig(alloyCfg)

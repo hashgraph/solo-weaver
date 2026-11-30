@@ -97,8 +97,9 @@ func resolveAlloyConfig(file, flags models.AlloyConfig, monitorBlockNodeSet bool
 
 // resolveRemoteSet picks the flags' set when any flag for the type was given,
 // else the file's. It rejects a set that would render a different remote than
-// the operator wrote: a username with no URL yields no remote at all, and a list
-// next to legacy keys silently drops the legacy remote.
+// the operator wrote: a username with no URL yields no remote at all, a URL flag
+// would push without the file's username, and a list next to legacy keys
+// silently drops the legacy remote.
 func resolveRemoteSet(kind remoteKind, file, flags remoteSet) (remoteSet, error) {
 	if !flags.isEmpty() {
 		if flags.username != "" && flags.url == "" {
@@ -107,6 +108,14 @@ func resolveRemoteSet(kind remoteKind, file, flags remoteSet) (remoteSet, error)
 				reasons.InvalidArgument,
 				fmt.Sprintf("Pass %s with %s", kind.flagURL, kind.flagUsername),
 				fmt.Sprintf("Or drop %s and set %s next to %s in --config", kind.flagUsername, kind.keyUsername, kind.keyURL),
+				fmt.Sprintf("Or use %s=name=<name>,url=<url>,username=<username>", kind.flagAdd))
+		}
+		if flags.url != "" && flags.username == "" && file.username != "" {
+			return remoteSet{}, errx.Decorate(
+				errorx.IllegalArgument.New("%s without %s drops %s from --config", kind.flagURL, kind.flagUsername, kind.keyUsername),
+				reasons.InvalidArgument,
+				fmt.Sprintf("Pass %s with %s", kind.flagUsername, kind.flagURL),
+				fmt.Sprintf("Or remove %s from --config", kind.keyUsername),
 				fmt.Sprintf("Or use %s=name=<name>,url=<url>,username=<username>", kind.flagAdd))
 		}
 		return flags, nil

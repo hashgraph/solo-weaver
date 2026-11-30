@@ -143,6 +143,18 @@ func TestResolveAlloyConfig(t *testing.T) {
 			want:  models.AlloyConfig{PrometheusRemotes: flagPromList, LokiURL: testFileLokiURL},
 		},
 		{
+			name:  "--prometheus-url with --prometheus-username replaces the file's legacy pair",
+			file:  models.AlloyConfig{PrometheusURL: testFilePromURL, PrometheusUsername: "fileuser"},
+			flags: models.AlloyConfig{PrometheusURL: testFlagPromURL, PrometheusUsername: "flaguser"},
+			want:  models.AlloyConfig{PrometheusURL: testFlagPromURL, PrometheusUsername: "flaguser"},
+		},
+		{
+			name:  "--prometheus-url alone is fine when the file has no legacy username",
+			file:  models.AlloyConfig{PrometheusRemotes: filePromList},
+			flags: models.AlloyConfig{PrometheusURL: testFlagPromURL},
+			want:  models.AlloyConfig{PrometheusURL: testFlagPromURL},
+		},
+		{
 			name: "legacy keys from the file are kept when no remote flag is given",
 			file: models.AlloyConfig{PrometheusURL: testFilePromURL, PrometheusUsername: "fileuser", LokiURL: testFileLokiURL},
 			want: models.AlloyConfig{PrometheusURL: testFilePromURL, PrometheusUsername: "fileuser", LokiURL: testFileLokiURL},
@@ -167,7 +179,7 @@ func TestResolveAlloyConfig(t *testing.T) {
 	}
 }
 
-// The #1491 check runs on the merged config, so a file with
+// The both-remotes check runs on the merged config, so a file with
 // monitorBlockNode: true and one remote type fails in preflight.
 func TestResolveAlloyConfig_FileMonitorBlockNodeNeedsBothRemotes(t *testing.T) {
 	file := models.AlloyConfig{ClusterName: "c1", MonitorBlockNode: true, PrometheusRemotes: filePromList}
@@ -211,6 +223,28 @@ func TestResolveAlloyConfig_Rejects(t *testing.T) {
 			wantHints: []string{
 				"Pass --loki-url with --loki-username",
 				"Or drop --loki-username and set alloy.lokiUsername next to alloy.lokiUrl in --config",
+				"Or use --add-loki-remote=name=<name>,url=<url>,username=<username>",
+			},
+		},
+		{
+			name:    "--prometheus-url without --prometheus-username drops the file's username",
+			file:    models.AlloyConfig{PrometheusURL: testFilePromURL, PrometheusUsername: "fileuser"},
+			flags:   models.AlloyConfig{PrometheusURL: testFlagPromURL},
+			wantMsg: "--prometheus-url without --prometheus-username drops alloy.prometheusUsername from --config",
+			wantHints: []string{
+				"Pass --prometheus-username with --prometheus-url",
+				"Or remove alloy.prometheusUsername from --config",
+				"Or use --add-prometheus-remote=name=<name>,url=<url>,username=<username>",
+			},
+		},
+		{
+			name:    "--loki-url without --loki-username drops the file's username",
+			file:    models.AlloyConfig{LokiURL: testFileLokiURL, LokiUsername: "fileuser"},
+			flags:   models.AlloyConfig{LokiURL: testFlagLokiURL},
+			wantMsg: "--loki-url without --loki-username drops alloy.lokiUsername from --config",
+			wantHints: []string{
+				"Pass --loki-username with --loki-url",
+				"Or remove alloy.lokiUsername from --config",
 				"Or use --add-loki-remote=name=<name>,url=<url>,username=<username>",
 			},
 		},
@@ -313,10 +347,17 @@ func TestResolveAlloyConfig_DocumentedExample(t *testing.T) {
 	assert.Contains(t, alloy.GetModuleNames(modules), "block-node")
 }
 
-func TestResolveAlloyConfig_LocalDevConfigLoads(t *testing.T) {
-	got, err := resolveAlloyConfig(loadConfigFile(t, "../../../../../test/alloy/config-local-dev.yaml"), models.AlloyConfig{}, false)
-	require.NoError(t, err)
-	require.NoError(t, got.Validate())
-	assert.NotEmpty(t, got.PrometheusURL)
-	assert.NotEmpty(t, got.LokiURL)
+func TestResolveAlloyConfig_TestConfigsLoad(t *testing.T) {
+	for _, path := range []string{
+		"../../../../../test/alloy/config-local-dev.yaml",
+		"../../../../../test/config/config_with_alloy.yaml",
+	} {
+		t.Run(filepath.Base(path), func(t *testing.T) {
+			got, err := resolveAlloyConfig(loadConfigFile(t, path), models.AlloyConfig{}, false)
+			require.NoError(t, err)
+			require.NoError(t, got.Validate())
+			assert.NotEmpty(t, got.PrometheusURL)
+			assert.NotEmpty(t, got.LokiURL)
+		})
+	}
 }

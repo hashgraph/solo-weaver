@@ -88,7 +88,9 @@ proxy:
   Without both, the install stops in its preflight check.
 - The deprecated `prometheusUrl`/`prometheusUsername` and `lokiUrl`/`lokiUsername` keys are
   that type's remote. Don't set them next to the list of the same type, and don't set a
-  username without its URL: the install refuses both.
+  username without its URL: the install refuses both. A flag replaces the whole pair, so
+  `--prometheus-url` alone is refused when the file sets `prometheusUsername`; pass
+  `--prometheus-username` too.
 - Passwords never go in the file. Each remote needs a key in the `grafana-alloy-secrets`
   Secret; see [Secret key naming](../commands/alloy.md#secret-key-naming).
 - Remotes are not remembered between runs. Re-run with the same file or flags to keep

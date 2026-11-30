@@ -3,6 +3,7 @@
 package cluster
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/automa-saga/errx"
@@ -123,4 +124,22 @@ func TestInstall_RejectsInvalidConfigFileRemote(t *testing.T) {
 	reason, ok := errx.ReasonOf(err)
 	require.True(t, ok)
 	assert.Equal(t, reasons.InvalidArgument, reason)
+	hints, ok := errx.Hints(err)
+	require.True(t, ok)
+	require.Len(t, hints, 2)
+	assert.Equal(t, "Use only letters, digits, underscore or hyphen ([A-Za-z0-9_-]).", hints[0])
+	assert.True(t, strings.HasPrefix(hints[1], "Fix the alloy block in "), "got %q", hints[1])
+}
+
+// The file hint is added after the field's own hint, not in place of it.
+func TestInstall_InvalidConfigFileEnvironmentKeepsFieldHint(t *testing.T) {
+	err := runInstallUntilExecMode(t, models.AlloyConfig{Environment: `staging"`})
+	require.Error(t, err)
+	assert.Equal(t, "invalid alloy settings in --config", errorx.Cast(err).Message())
+
+	hints, ok := errx.Hints(err)
+	require.True(t, ok)
+	require.Len(t, hints, 2)
+	assert.Equal(t, "Use letters, digits, dots and hyphens, e.g. staging or qa-eu.1.", hints[0])
+	assert.True(t, strings.HasPrefix(hints[1], "Fix the alloy block in "), "got %q", hints[1])
 }
