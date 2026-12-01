@@ -44,35 +44,37 @@ type ResourceKind string
 func (k ResourceKind) String() string { return string(k) }
 
 const (
-	KindNode        ResourceKind = "Node"
-	KindService     ResourceKind = "Service"
-	KindNamespace   ResourceKind = "Namespace"
-	KindConfigMap   ResourceKind = "ConfigMap"
-	KindPod         ResourceKind = "Pod"
-	KindDeployment  ResourceKind = "Deployment"
-	KindStatefulSet ResourceKind = "StatefulSet"
-	KindDaemonSet   ResourceKind = "DaemonSet"
-	KindJob         ResourceKind = "Job"
-	KindPVC         ResourceKind = "PersistentVolumeClaim"
-	KindPV          ResourceKind = "PersistentVolume"
-	KindCRD         ResourceKind = "CustomResourceDefinition"
-	KindEvent       ResourceKind = "Event"
+	KindNode         ResourceKind = "Node"
+	KindService      ResourceKind = "Service"
+	KindNamespace    ResourceKind = "Namespace"
+	KindConfigMap    ResourceKind = "ConfigMap"
+	KindPod          ResourceKind = "Pod"
+	KindDeployment   ResourceKind = "Deployment"
+	KindStatefulSet  ResourceKind = "StatefulSet"
+	KindDaemonSet    ResourceKind = "DaemonSet"
+	KindJob          ResourceKind = "Job"
+	KindPVC          ResourceKind = "PersistentVolumeClaim"
+	KindPV           ResourceKind = "PersistentVolume"
+	KindCRD          ResourceKind = "CustomResourceDefinition"
+	KindEvent        ResourceKind = "Event"
+	KindStorageClass ResourceKind = "StorageClass"
 )
 
 var kindToGVR = map[ResourceKind]schema.GroupVersionResource{
-	KindNode:        {Group: "", Version: "v1", Resource: "nodes"},
-	KindService:     {Group: "", Version: "v1", Resource: "services"},
-	KindNamespace:   {Group: "", Version: "v1", Resource: "namespaces"},
-	KindConfigMap:   {Group: "", Version: "v1", Resource: "configmaps"},
-	KindPod:         {Group: "", Version: "v1", Resource: "pods"},
-	KindDeployment:  {Group: "apps", Version: "v1", Resource: "deployments"},
-	KindStatefulSet: {Group: "apps", Version: "v1", Resource: "statefulsets"},
-	KindDaemonSet:   {Group: "apps", Version: "v1", Resource: "daemonsets"},
-	KindJob:         {Group: "batch", Version: "v1", Resource: "jobs"},
-	KindPVC:         {Group: "", Version: "v1", Resource: "persistentvolumeclaims"},
-	KindPV:          {Group: "", Version: "v1", Resource: "persistentvolumes"},
-	KindCRD:         {Group: "apiextensions.k8s.io", Version: "v1", Resource: "customresourcedefinitions"},
-	KindEvent:       {Group: "", Version: "v1", Resource: "events"},
+	KindNode:         {Group: "", Version: "v1", Resource: "nodes"},
+	KindService:      {Group: "", Version: "v1", Resource: "services"},
+	KindNamespace:    {Group: "", Version: "v1", Resource: "namespaces"},
+	KindConfigMap:    {Group: "", Version: "v1", Resource: "configmaps"},
+	KindPod:          {Group: "", Version: "v1", Resource: "pods"},
+	KindDeployment:   {Group: "apps", Version: "v1", Resource: "deployments"},
+	KindStatefulSet:  {Group: "apps", Version: "v1", Resource: "statefulsets"},
+	KindDaemonSet:    {Group: "apps", Version: "v1", Resource: "daemonsets"},
+	KindJob:          {Group: "batch", Version: "v1", Resource: "jobs"},
+	KindPVC:          {Group: "", Version: "v1", Resource: "persistentvolumeclaims"},
+	KindPV:           {Group: "", Version: "v1", Resource: "persistentvolumes"},
+	KindCRD:          {Group: "apiextensions.k8s.io", Version: "v1", Resource: "customresourcedefinitions"},
+	KindEvent:        {Group: "", Version: "v1", Resource: "events"},
+	KindStorageClass: {Group: "storage.k8s.io", Version: "v1", Resource: "storageclasses"},
 }
 
 func RegisterKind(kind ResourceKind, gvr schema.GroupVersionResource) {
@@ -164,8 +166,8 @@ type Client struct {
 // ClientFromContext can be used for this provider type
 type ClientProviderFromContext func(ctx context.Context) (*Client, error)
 
-// ClientProvider is a function that provides a kube client
-// NewClient can be used for this provider type
+// ClientProvider is a function that provides a kube client.
+// Wrap NewClient in a closure to use it as one.
 type ClientProvider func() (*Client, error)
 
 // Context key for kube client
@@ -195,13 +197,48 @@ func WithKubeClient(ctx context.Context, kc *Client) context.Context {
 	return context.WithValue(ctx, kubeClientKey, kc)
 }
 
+// clientOptions are the NewClient settings a ClientOption changes.
+type clientOptions struct {
+	kubeconfig string
+	timeout    time.Duration
+}
+
+// ClientOption changes how NewClient builds its client.
+type ClientOption func(*clientOptions)
+
+// WithKubeconfig makes NewClient read only the kubeconfig at path, instead of
+// the in-cluster config, $KUBECONFIG or ~/.kube/config.
+func WithKubeconfig(path string) ClientOption {
+	return func(o *clientOptions) { o.kubeconfig = path }
+}
+
+// WithRequestTimeout bounds every request the client makes, discovery
+// included, which a context deadline does not reach.
+func WithRequestTimeout(d time.Duration) ClientOption {
+	return func(o *clientOptions) { o.timeout = d }
+}
+
 // NewClient creates a Kubernetes client that automatically detects
 // whether it is running inside a cluster or using a kubeconfig file.
 // It returns a fully prepared dynamic client + discovery mapper.
-func NewClient() (*Client, error) {
-	config, err := loadKubeConfig()
-	if err != nil {
+func NewClient(opts ...ClientOption) (*Client, error) {
+	var o clientOptions
+	for _, opt := range opts {
+		opt(&o)
+	}
+
+	var config *rest.Config
+	var err error
+	if o.kubeconfig != "" {
+		config, err = clientcmd.BuildConfigFromFlags("", o.kubeconfig)
+		if err != nil {
+			return nil, errorx.IllegalArgument.Wrap(err, "failed to load kubeconfig %s", o.kubeconfig)
+		}
+	} else if config, err = loadKubeConfig(); err != nil {
 		return nil, err
+	}
+	if o.timeout > 0 {
+		config.Timeout = o.timeout
 	}
 
 	// Create dynamic client
@@ -1655,8 +1692,9 @@ func ProbeCluster() (configured, reachable bool) {
 	// ── Stage 2: short-deadline API probe ────────────────────────────────────
 	cfg, err := loadKubeConfig()
 	if err != nil {
-		// Config cannot be parsed (corrupted / missing context) — no cluster.
-		logx.As().Debug().Err(err).Msg("Failed to load kubeconfig; cluster does not exist")
+		// Config cannot be parsed (corrupted / missing context): a cluster is
+		// configured but cannot be read.
+		logx.As().Debug().Err(err).Msg("Failed to load kubeconfig; the cluster could not be read")
 		return true, false
 	}
 
@@ -1666,14 +1704,14 @@ func ProbeCluster() (configured, reachable bool) {
 
 	disco, err := discovery.NewDiscoveryClientForConfig(cfg)
 	if err != nil {
-		logx.As().Debug().Err(err).Msg("Failed to create discovery client; cluster does not exist")
+		logx.As().Debug().Err(err).Msg("Failed to create discovery client; the cluster could not be read")
 		return true, false
 	}
 
 	if _, err = disco.ServerVersion(); err != nil {
 		// Any error here (timeout, connection refused, TLS failure) means the
 		// cluster is not reachable right now — not a hard error for callers.
-		logx.As().Debug().Err(err).Msg("API server probe failed; cluster does not exist or is unreachable")
+		logx.As().Debug().Err(err).Msg("API server probe failed; the cluster could not be read")
 		return true, false
 	}
 

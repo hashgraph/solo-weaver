@@ -13,6 +13,7 @@ Every `solo-provisioner` command, by stack.
 | `consensus node` | [below](#consensus-node) | Install and uninstall a consensus node (experimental) |
 | `consensus migration soak` | [below](#consensus-migration-soak) | Consensus-node migration soak watcher |
 | `diagnose logs` | [below](#diagnose-logs) | Read, follow and filter the CLI and daemon logs |
+| `feature-gate` | [below](#utilities) | List feature gates and their maturity |
 | `version` | [below](#utilities) | Version information |
 
 Also useful:
@@ -21,6 +22,7 @@ Also useful:
 - [Configuration](../reference/configuration.md) — config file, env vars, proxy
 - [Deployment profiles](../reference/deployment-profiles.md) — what `--profile` selects
 - [Workflows](../workflows.md) — end-to-end recipes
+- [Monitoring the traffic shaper](../traffic-shaper-monitoring.md) — signals, alerts and what to check when one fires
 - [Troubleshooting](../troubleshooting.md)
 
 ---
@@ -118,6 +120,8 @@ solo-provisioner diagnose logs --last-error [--source=cli|daemon|all] [--since=<
 
 # UTILITIES
 solo-provisioner version [--output=text|json]
+solo-provisioner feature-gate [list] [--activation-version=<n>] [--maturity=alpha|beta|ga|deprecated]
+                                     [--enabled[=false]] [--output=text|json]
 solo-provisioner --help
 ```
 
@@ -237,7 +241,7 @@ sudo solo-provisioner kube operator uninstall             # idempotent; also cle
 ### Upgrade plan (experimental)
 
 > **Experimental.** `kube cluster upgrade` is hidden and runs only with `--experimental` or
-> `SOLO_PROVISIONER_ENABLE_CLUSTER_UPGRADE=1`. Under `sudo`, use the flag, because `sudo` drops the
+> `SOLO_PROVISIONER_ENABLE_KUBE_CLUSTER_UPGRADE=1`. Under `sudo`, use the flag, because `sudo` drops the
 > environment.
 
 `kube cluster upgrade --plan` reads the live cluster and lists every step left to reach the
@@ -488,7 +492,7 @@ sudo solo-provisioner daemon service uninstall
 ## Consensus node
 
 > **Experimental.** The `consensus` group is hidden and runs only with `--experimental` or
-> `SOLO_PROVISIONER_ENABLE_CONSENSUS=1`. Under `sudo`, use the flag, because `sudo` drops the
+> `SOLO_PROVISIONER_ENABLE_CONSENSUS_NODE_OPERATOR_MANAGED=1`. Under `sudo`, use the flag, because `sudo` drops the
 > environment.
 
 `consensus node install` creates the solo-operator CRs of one node: the Orbit, 11 config CRs and the
@@ -498,6 +502,31 @@ ConsensusCapsule. For the full install procedure, see
 Only `--namespace` (alias `--orbit`) and `--node-id` apply to every `consensus node` subcommand. The
 other install flags, `--profile` included, belong to `install`. Put them after the subcommand:
 `consensus node install --profile local`, not `consensus node --profile local install`.
+
+### Install: data volumes
+
+```bash
+# All volumes on PVCs of the cluster default StorageClass
+sudo solo-provisioner consensus node install --experimental --namespace hiero-network-1 --node-id 0 \
+  --profile local --default-volume-type pvc
+
+# Only the saved volume on a PVC of a named StorageClass
+sudo solo-provisioner consensus node install --experimental --namespace hiero-network-1 --node-id 0 \
+  --profile local --volume name=saved,type=pvc,size=500Gi,storageClass=fast-ssd
+```
+
+| Flag | What it does |
+|---|---|
+| `--default-volume-type` | Default backing for all data volumes: `emptydir\|hostpath\|pvc` (empty = emptydir) |
+| `--default-pvc-size` | Default PVC size for pvc-backed volumes when size= is omitted (empty = per-volume default) |
+| `--default-pvc-storage-class` | Default StorageClass for pvc-backed volumes (empty = cluster default) |
+| `--default-pvc-access-mode` | Default access mode for pvc-backed volumes: `ReadWriteOnce\|ReadWriteOncePod` (empty = ReadWriteOnce). A consensus node is a single writer; ReadWriteMany/ReadOnlyMany are rejected |
+| `--volume` | Per-volume backing override, repeatable: `name=<vol>[,type=,path=,size=,storageClass=,accessMode=]` (e.g. `name=saved,size=500Gi,storageClass=fast-ssd`) |
+| `--volumes-file` | YAML file of volume backings (`defaults:` + `volumes:`). CLI flags override the file |
+
+> **`pvc` needs a StorageClass.** `kube cluster install` does not install one. Check with
+> `kubectl get storageclass`. Preflight stops the install if a named StorageClass is missing, or if
+> a volume needs the default and none exists. `--force` changes this to a warning.
 
 ### Uninstall
 
@@ -646,6 +675,23 @@ solo-provisioner version --output=json
 # Short flag
 solo-provisioner -v
 ```
+
+### Feature gates
+
+```bash
+solo-provisioner feature-gate list
+solo-provisioner feature-gate list --maturity=alpha --output=json
+```
+
+Lists each feature gate with its maturity, the activation version it turns on at, whether it is
+enabled, and a description. For ALPHA features it also prints the opt-in env var. Read-only; runs
+without `sudo`. The root `--help` footer shows the current activation version.
+
+| Flag | Description |
+|---|---|
+| `--activation-version` | Show only features that activate at this activation version (0 = all). |
+| `--maturity` | Show only features with this maturity (alpha\|beta\|ga\|deprecated). |
+| `--enabled` | Show only enabled features; `--enabled=false` shows only disabled. |
 
 Help is available at every level of the command tree:
 
