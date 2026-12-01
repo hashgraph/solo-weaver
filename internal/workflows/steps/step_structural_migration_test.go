@@ -22,7 +22,7 @@ import (
 
 func fakeClient(context.Context) (*kube.Client, error) { return &kube.Client{}, nil }
 
-func hintsOf(err error) []string {
+func errorHints(err error) []string {
 	hints, _ := errx.Hints(err)
 	return hints
 }
@@ -191,7 +191,7 @@ func TestNodeExporterReplace_FailedInstallNamesTheRecovery(t *testing.T) {
 
 	require.Len(t, reports, 3)
 	assert.Equal(t, automa.StatusFailed, reports[2].Status)
-	assert.Contains(t, hintsOf(reports[2].Error), "Then run: sudo solo-provisioner alloy cluster install, which installs the prometheus-community node-exporter")
+	assert.Contains(t, errorHints(reports[2].Error), "Then run: sudo solo-provisioner alloy cluster install, which installs the prometheus-community node-exporter")
 }
 
 func TestNodeExporterReplace_UnhealthyAfterFails(t *testing.T) {
@@ -334,7 +334,7 @@ func TestExternalSecretsMigrate_FailedUpgradeHintsTheRollback(t *testing.T) {
 
 	require.Len(t, reports, 2)
 	assert.Equal(t, automa.StatusFailed, reports[1].Status)
-	assert.Contains(t, hintsOf(reports[1].Error), "To go back: helm rollback external-secrets -n external-secrets")
+	assert.Contains(t, errorHints(reports[1].Error), "To go back: helm rollback external-secrets -n external-secrets")
 }
 
 func TestExternalSecretsMigrate_AnExternalSecretThatStopsBeingReadyFails(t *testing.T) {
