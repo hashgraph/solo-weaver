@@ -6,10 +6,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
 	"github.com/automa-saga/errx"
+	"github.com/automa-saga/logx"
 	"github.com/coreos/go-systemd/v22/dbus"
 	godbus "github.com/godbus/dbus/v5"
 	"github.com/hashgraph/solo-weaver/pkg/reasons"
@@ -22,6 +24,19 @@ import (
 // not bound (TimeoutStartSec=0, or Type=oneshot without TimeoutStartSec) can
 // still run past it.
 var jobTimeout = 3 * time.Minute
+
+// jobPollInterval is how often a wait for a job's result asks systemd whether
+// it still holds the job, in case the result never arrives.
+var jobPollInterval = 5 * time.Second
+
+// lateSignalWait is how long a wait still listens for a job's result once
+// systemd no longer lists the job. The list and the result come over separate
+// connections, so the result can arrive after the list.
+var lateSignalWait = time.Second
+
+// jobProbe reports whether systemd still holds a job and, once it does not,
+// the unit's ActiveState and SubState.
+type jobProbe func(ctx context.Context) (held bool, activeState, subState string, err error)
 
 // DaemonReload reloads the systemd manager configuration.
 // It is equivalent to running "systemctl daemon-reload".
@@ -212,25 +227,110 @@ func runJob(ctx context.Context, name, verb string, submit submitJob) (err error
 			WithProperty(errorx.RegisterProperty("service"), serviceName)
 	}
 
-	return awaitJob(ctx, jobChan, jobID, verb, serviceName)
+	probe := func(ctx context.Context) (bool, string, string, error) {
+		return probeJob(ctx, conn, jobID, serviceName)
+	}
+	return awaitJob(ctx, jobChan, jobID, verb, serviceName, probe)
+}
+
+// probeJob asks systemd whether it still holds job jobID and, if not, reads
+// the unit's state.
+func probeJob(ctx context.Context, conn *dbus.Conn, jobID int, serviceName string) (bool, string, string, error) {
+	jobs, err := conn.ListJobsContext(ctx)
+	if err != nil {
+		return false, "", "", err
+	}
+	if slices.ContainsFunc(jobs, func(j dbus.JobStatus) bool { return int64(j.Id) == int64(jobID) }) {
+		return true, "", "", nil
+	}
+	props, err := conn.GetUnitPropertiesContext(ctx, serviceName)
+	if err != nil {
+		return false, "", "", err
+	}
+	active, _ := props["ActiveState"].(string)
+	if active == "" {
+		return false, "", "", errorx.IllegalState.New("systemd reported no ActiveState for %s", serviceName)
+	}
+	sub, _ := props["SubState"].(string)
+	return false, active, sub, nil
 }
 
 // awaitJob waits for systemd to report the result of a queued job. If ctx ends
 // first, the job is left queued and systemd may still finish it.
-func awaitJob(ctx context.Context, jobChan <-chan string, jobID int, verb, serviceName string) error {
-	select {
-	case result := <-jobChan:
-		if result != "done" {
-			return ErrSystemdOperation.New("service %s %s failed: %s", serviceName, verb, result).
-				WithProperty(errorx.RegisterProperty("service"), serviceName).
-				WithProperty(errorx.RegisterProperty("job_result"), result)
-		}
-		return nil
-
-	case <-ctx.Done():
-		return ErrSystemdOperation.Wrap(ctx.Err(), "stopped waiting for job %d", jobID).
-			WithProperty(errorx.RegisterProperty("service"), serviceName)
+//
+// Every jobPollInterval it probes the job. Once systemd no longer holds it and
+// no result arrives within lateSignalWait, the result was lost, and the unit's
+// state decides: a stop must leave it inactive or failed, a start or restart
+// active. A failed probe is ignored; ctx still bounds the wait.
+func awaitJob(ctx context.Context, jobChan <-chan string, jobID int, verb, serviceName string, probe jobProbe) error {
+	// go-systemd reports job 0 when it cannot read the job's path; there is
+	// then no job to look for.
+	var poll <-chan time.Time
+	if jobID > 0 {
+		tick := time.NewTicker(jobPollInterval)
+		defer tick.Stop()
+		poll = tick.C
 	}
+
+	for {
+		select {
+		case result := <-jobChan:
+			return jobResultErr(result, verb, serviceName)
+
+		case <-poll:
+			probeCtx, cancel := context.WithTimeout(ctx, jobPollInterval)
+			held, state, subState, err := probe(probeCtx)
+			cancel()
+			if err != nil || held {
+				continue
+			}
+			select {
+			case result := <-jobChan:
+				return jobResultErr(result, verb, serviceName)
+			case <-time.After(lateSignalWait):
+			case <-ctx.Done():
+				return stoppedWaiting(ctx, jobID, serviceName)
+			}
+			logx.As().Warn().Int("job", jobID).Str("unit", serviceName).
+				Str("state", state).Str("sub_state", subState).
+				Msg("systemd finished the job but its result never arrived; using the unit's state")
+			return unitStateErr(verb, serviceName, state, subState)
+
+		case <-ctx.Done():
+			return stoppedWaiting(ctx, jobID, serviceName)
+		}
+	}
+}
+
+// jobResultErr turns a job result systemd reported into an error; "done" is none.
+func jobResultErr(result, verb, serviceName string) error {
+	if result == "done" {
+		return nil
+	}
+	return ErrSystemdOperation.New("service %s %s failed: %s", serviceName, verb, result).
+		WithProperty(errorx.RegisterProperty("service"), serviceName).
+		WithProperty(errorx.RegisterProperty("job_result"), result)
+}
+
+// unitStateErr checks that a unit whose job result was lost ended where verb
+// takes it: inactive or failed after a stop, active after a start or restart.
+func unitStateErr(verb, serviceName, state, subState string) error {
+	reached := state == "active"
+	if verb == "stop" {
+		reached = state == "inactive" || state == "failed"
+	}
+	if reached {
+		return nil
+	}
+	return ErrSystemdOperation.New("service %s %s failed: unit is %s (%s)", serviceName, verb, state, subState).
+		WithProperty(errorx.RegisterProperty("service"), serviceName).
+		WithProperty(errorx.RegisterProperty("active_state"), state)
+}
+
+// stoppedWaiting is the error for a wait that ctx ended before a result.
+func stoppedWaiting(ctx context.Context, jobID int, serviceName string) error {
+	return ErrSystemdOperation.Wrap(ctx.Err(), "stopped waiting for job %d", jobID).
+		WithProperty(errorx.RegisterProperty("service"), serviceName)
 }
 
 // hitDeadline reports whether err ended a call because ctx's deadline passed.

@@ -4,8 +4,10 @@ package os
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/binary"
+	"errors"
 	"net"
 	"os"
 	"path/filepath"
@@ -15,9 +17,11 @@ import (
 	"time"
 
 	"github.com/automa-saga/errx"
+	"github.com/automa-saga/logx"
 	"github.com/godbus/dbus/v5"
 	"github.com/hashgraph/solo-weaver/pkg/reasons"
 	"github.com/joomcode/errorx"
+	"github.com/rs/zerolog"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -44,10 +48,16 @@ const hangOnAuth = "AUTH"
 // call except hangOn and replies to unit jobs with job 4711. When jobResult is
 // set it then reports that result for the job; otherwise it never does. When
 // jobError is set it rejects unit jobs with that D-Bus error name instead.
+// When answerState is set it answers ListJobs, listing job 4711 only while
+// holdJob is set, and reports the unit as unitState, leaving out an empty
+// ActiveState; otherwise both calls get an empty reply that fails to decode.
 type fakeBus struct {
-	hangOn    string
-	jobResult string
-	jobError  string
+	hangOn      string
+	jobResult   string
+	jobError    string
+	answerState bool
+	holdJob     bool
+	unitState   [2]string // ActiveState, SubState
 
 	mu       sync.Mutex
 	conns    []*fakeConn
@@ -79,6 +89,16 @@ func fakeSystemd(t *testing.T, hangOn string) *fakeBus {
 func fakeSystemdReporting(t *testing.T, jobResult string) *fakeBus {
 	t.Helper()
 	b := &fakeBus{jobResult: jobResult}
+	b.serve(t)
+	return b
+}
+
+// fakeSystemdLosingResult serves a fakeBus that never reports a job's result
+// but answers ListJobs and the unit's state, as systemd does once a job's
+// JobRemoved signal is lost.
+func fakeSystemdLosingResult(t *testing.T, holdJob bool, activeState, subState string) *fakeBus {
+	t.Helper()
+	b := &fakeBus{answerState: true, holdJob: holdJob, unitState: [2]string{activeState, subState}}
 	b.serve(t)
 	return b
 }
@@ -183,6 +203,23 @@ func (b *fakeBus) serveCalls(c *fakeConn, r *bufio.Reader) {
 		switch member {
 		case "Hello":
 			body = []any{":1.42"}
+		case "ListJobs":
+			if b.answerState {
+				jobs := []listedJob{}
+				if b.holdJob {
+					jobs = append(jobs, listedJob{Id: 4711, Unit: "sw-test.service", JobType: "stop",
+						Status: "running", JobPath: jobPath, UnitPath: "/org/freedesktop/systemd1/unit/sw_2dtest_2eservice"})
+				}
+				body = []any{jobs}
+			}
+		case "GetAll":
+			if b.answerState {
+				props := map[string]dbus.Variant{"SubState": dbus.MakeVariant(b.unitState[1])}
+				if b.unitState[0] != "" {
+					props["ActiveState"] = dbus.MakeVariant(b.unitState[0])
+				}
+				body = []any{props}
+			}
 		case "StartUnit", "StopUnit", "RestartUnit":
 			if b.jobError != "" {
 				if err := c.send(errorReply(m, b.jobError)); err != nil {
@@ -210,6 +247,16 @@ func (b *fakeBus) serveCalls(c *fakeConn, r *bufio.Reader) {
 			b.broadcastJobRemoved(jobPath, unit)
 		}
 	}
+}
+
+// listedJob is one row of systemd's ListJobs reply, a(usssoo).
+type listedJob struct {
+	Id       uint32
+	Unit     string
+	JobType  string
+	Status   string
+	JobPath  dbus.ObjectPath
+	UnitPath dbus.ObjectPath
 }
 
 func errorReply(call *dbus.Message, name string) *dbus.Message {
@@ -490,7 +537,7 @@ func Test_Systemd_AwaitJob(t *testing.T) {
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			err := awaitJob(tc.ctx, tc.jobChan, 4711, "stop", "sw-test.service")
+			err := awaitJob(tc.ctx, tc.jobChan, 4711, "stop", "sw-test.service", probeFails)
 			if !tc.wantErr {
 				require.NoError(t, err)
 				return
@@ -503,6 +550,219 @@ func Test_Systemd_AwaitJob(t *testing.T) {
 			assert.NotContains(t, err.Error(), "timed out", "awaitJob leaves the timeout wording to onDeadline")
 		})
 	}
+}
+
+// probeFails stands in for a probe whose systemd query fails.
+func probeFails(context.Context) (bool, string, string, error) {
+	return false, "", "", errors.New("no reply")
+}
+
+// jobGone is a probe for a job systemd no longer holds, with the unit in state.
+func jobGone(state, subState string) jobProbe {
+	return func(context.Context) (bool, string, string, error) {
+		return false, state, subState, nil
+	}
+}
+
+func setPollTimings(t *testing.T, poll, lateSignal time.Duration) {
+	t.Helper()
+	oldPoll, oldLate := jobPollInterval, lateSignalWait
+	jobPollInterval, lateSignalWait = poll, lateSignal
+	t.Cleanup(func() { jobPollInterval, lateSignalWait = oldPoll, oldLate })
+}
+
+func Test_Systemd_AwaitJob_ReadsTheUnitWhenTheResultIsLost(t *testing.T) {
+	setPollTimings(t, 10*time.Millisecond, 10*time.Millisecond)
+	silent := func() <-chan string { return make(chan string) }
+
+	tests := []struct {
+		name     string
+		verb     string
+		probe    jobProbe
+		wantErr  []string // empty: no error
+		wantWait bool     // the wait runs to the deadline
+	}{
+		{name: "stop reached inactive", verb: "stop", probe: jobGone("inactive", "dead")},
+		{name: "stop reached failed", verb: "stop", probe: jobGone("failed", "failed")},
+		{name: "stop left the unit active", verb: "stop", probe: jobGone("active", "running"),
+			wantErr: []string{"service sw-test.service stop failed: unit is active (running)"}},
+		{name: "restart reached active", verb: "restart", probe: jobGone("active", "running")},
+		{name: "start reached active", verb: "start", probe: jobGone("active", "exited")},
+		{name: "restart left the unit activating", verb: "restart", probe: jobGone("activating", "auto-restart"),
+			wantErr: []string{"service sw-test.service restart failed: unit is activating (auto-restart)"}},
+		{name: "start left the unit inactive", verb: "start", probe: jobGone("inactive", "dead"),
+			wantErr: []string{"service sw-test.service start failed: unit is inactive (dead)"}},
+		{name: "job still held", verb: "stop", wantWait: true,
+			probe: func(context.Context) (bool, string, string, error) { return true, "", "", nil }},
+		{name: "probe fails", verb: "stop", probe: probeFails, wantWait: true},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+			defer cancel()
+
+			err := awaitJob(ctx, silent(), 4711, tc.verb, "sw-test.service", tc.probe)
+
+			switch {
+			case tc.wantWait:
+				require.Error(t, err)
+				assert.Contains(t, err.Error(), "stopped waiting for job 4711")
+				assert.Contains(t, err.Error(), "context deadline exceeded")
+			case len(tc.wantErr) > 0:
+				require.Error(t, err)
+				assert.True(t, errorx.IsOfType(err, ErrSystemdOperation), "got %v", err)
+				for _, s := range tc.wantErr {
+					assert.Contains(t, err.Error(), s)
+				}
+				assert.NoError(t, ctx.Err(), "resolved before the deadline")
+				_, hasReason := errx.ReasonOf(err)
+				assert.False(t, hasReason, "a job that failed is not a timeout: %v", err)
+			default:
+				require.NoError(t, err)
+				assert.NoError(t, ctx.Err(), "resolved before the deadline")
+			}
+		})
+	}
+}
+
+func Test_Systemd_AwaitJob_LateResultWinsOverTheUnitState(t *testing.T) {
+	setPollTimings(t, 10*time.Millisecond, time.Second)
+	jobChan := make(chan string, 1)
+	probe := func(context.Context) (bool, string, string, error) {
+		jobChan <- "failed" // the signal arrives just after ListJobs stopped listing the job
+		return false, "inactive", "dead", nil
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+
+	err := awaitJob(ctx, jobChan, 4711, "stop", "sw-test.service", probe)
+
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "service sw-test.service stop failed: failed")
+}
+
+func Test_Systemd_AwaitJob_DeadlineEndsTheLateSignalWait(t *testing.T) {
+	setPollTimings(t, 10*time.Millisecond, 5*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+
+	err := returnsWithin(t, func() error {
+		return awaitJob(ctx, make(chan string), 4711, "stop", "sw-test.service", jobGone("inactive", "dead"))
+	})
+
+	require.Error(t, err, "the deadline came before the unit's state was trusted")
+	assert.Contains(t, err.Error(), "stopped waiting for job 4711")
+}
+
+func Test_Systemd_AwaitJob_AWedgedProbeDoesNotHoldBackTheResult(t *testing.T) {
+	setPollTimings(t, 20*time.Millisecond, 20*time.Millisecond)
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	jobChan := make(chan string, 1)
+	probe := func(ctx context.Context) (bool, string, string, error) {
+		select {
+		case jobChan <- "done": // the result arrives while the probe's call hangs
+		default:
+		}
+		<-ctx.Done()
+		return false, "", "", ctx.Err()
+	}
+
+	start := time.Now()
+	err := awaitJob(ctx, jobChan, 4711, "stop", "sw-test.service", probe)
+
+	require.NoError(t, err)
+	assert.Less(t, time.Since(start), time.Second, "the probe gave up after its own timeout")
+}
+
+func Test_Systemd_AwaitJob_LogsALostResult(t *testing.T) {
+	setPollTimings(t, 10*time.Millisecond, 10*time.Millisecond)
+	var buf bytes.Buffer
+	prevLogger, prevLevel := *logx.As(), zerolog.GlobalLevel()
+	zerolog.SetGlobalLevel(zerolog.DebugLevel)
+	logx.SetLogger(zerolog.New(&buf))
+	t.Cleanup(func() {
+		logx.SetLogger(prevLogger)
+		zerolog.SetGlobalLevel(prevLevel)
+	})
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+
+	err := awaitJob(ctx, make(chan string), 4711, "stop", "sw-test.service", jobGone("inactive", "dead"))
+
+	require.NoError(t, err)
+	line := buf.String()
+	assert.Contains(t, line, `"level":"warn"`)
+	assert.Contains(t, line, `"job":4711`)
+	assert.Contains(t, line, `"unit":"sw-test.service"`)
+	assert.Contains(t, line, `"state":"inactive"`)
+	assert.Contains(t, line, "result never arrived")
+}
+
+func Test_Systemd_AwaitJob_DoesNotPollWithoutAJobID(t *testing.T) {
+	setPollTimings(t, 10*time.Millisecond, 10*time.Millisecond)
+	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+	probe := func(context.Context) (bool, string, string, error) {
+		t.Error("probed a job systemd gave no ID for")
+		return false, "inactive", "dead", nil
+	}
+
+	err := awaitJob(ctx, make(chan string), 0, "stop", "sw-test.service", probe)
+
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "context deadline exceeded")
+}
+
+func Test_Systemd_StopService_ReadsTheUnitWhenTheResultIsLost(t *testing.T) {
+	tests := []struct {
+		name     string
+		holdJob  bool
+		state    [2]string
+		wantErr  string // empty: no error
+		wantWait bool   // the wait runs to the deadline
+	}{
+		{name: "job gone, unit inactive", state: [2]string{"inactive", "dead"}},
+		{name: "job gone, unit still active", state: [2]string{"active", "running"},
+			wantErr: "service sw-test.service stop failed: unit is active (running)"},
+		{name: "job still listed", holdJob: true, state: [2]string{"active", "running"}, wantWait: true},
+		{name: "job gone, no ActiveState", state: [2]string{"", "dead"}, wantWait: true},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			fakeSystemdLosingResult(t, tc.holdJob, tc.state[0], tc.state[1])
+			setJobTimeout(t, time.Second)
+			setPollTimings(t, 20*time.Millisecond, 20*time.Millisecond)
+
+			start := time.Now()
+			err := returnsWithin(t, func() error { return StopService(context.Background(), "sw-test") })
+
+			switch {
+			case tc.wantWait:
+				require.Error(t, err)
+				assert.Contains(t, err.Error(), "timed out waiting for systemd to stop sw-test.service")
+			case tc.wantErr != "":
+				require.Error(t, err)
+				assert.Contains(t, err.Error(), tc.wantErr)
+				assert.Less(t, time.Since(start), 900*time.Millisecond, "resolved before the deadline")
+			default:
+				require.NoError(t, err)
+				assert.Less(t, time.Since(start), 900*time.Millisecond, "resolved before the deadline")
+			}
+		})
+	}
+}
+
+func Test_Systemd_StopService_WaitsWhenListJobsFails(t *testing.T) {
+	fakeSystemd(t, "") // ListJobs gets a reply that fails to decode
+	setJobTimeout(t, 300*time.Millisecond)
+	setPollTimings(t, 20*time.Millisecond, 20*time.Millisecond)
+
+	err := returnsWithin(t, func() error { return StopService(context.Background(), "sw-test") })
+
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "timed out waiting for systemd to stop sw-test.service")
 }
 
 func Test_Systemd_IsRequestRejected(t *testing.T) {
