@@ -32,7 +32,9 @@ Flags on this page work on every `solo-provisioner` command.
 > the data of that PVC. The `--recreate-pvcs` delete needs a confirmed prompt or `--force`. With
 > `--non-interactive`, `--output=json` or no terminal on stdin or stderr, there is no prompt, so the
 > install stops before it deletes a PVC, unless `--force` is set. A confirmation covers only the PVCs
-> that the prompt named. If other PVCs are found after the prompt, the install stops. See
+> that the prompt named. If other PVCs are found after the prompt, the install stops.
+> `--force` also lets `--expand-pvcs` and `--recreate-pvcs` change a PVC that solo-operator did not
+> create for this node. Without `--force`, the install stops before it changes such a PVC. See
 > [Install over kept PVCs](../commands/README.md#install-over-kept-pvcs).
 
 > `--profile` is **not** a global flag. It lives on the command stacks that need it —

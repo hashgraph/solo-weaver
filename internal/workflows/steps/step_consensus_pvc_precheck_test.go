@@ -86,7 +86,8 @@ func (f *fakePVCClient) provider() ConsensusPVCProvider {
 
 const savedPVC = "orbit-consensus-0-saved"
 
-// pvcObj builds a Bound PVC for the given volume of node 0 in orbit "orbit".
+// pvcObj builds a Bound PVC for the given volume of node 0 in orbit "orbit", with a UID, the
+// labels that solo-operator sets and a capacity equal to its size.
 func pvcObj(volume, size, storageClass string, accessModes ...string) unstructured.Unstructured {
 	modes := make([]interface{}, 0, len(accessModes))
 	for _, m := range accessModes {
@@ -102,9 +103,23 @@ func pvcObj(volume, size, storageClass string, accessModes ...string) unstructur
 	return unstructured.Unstructured{Object: map[string]interface{}{
 		"apiVersion": "v1",
 		"kind":       "PersistentVolumeClaim",
-		"metadata":   map[string]interface{}{"name": models.ConsensusCapsuleName("orbit", 0) + "-" + volume, "namespace": "ns"},
-		"spec":       spec,
-		"status":     map[string]interface{}{"phase": "Bound"},
+		"metadata": map[string]interface{}{
+			"name":      models.ConsensusCapsuleName("orbit", 0) + "-" + volume,
+			"namespace": "ns",
+			"uid":       "uid-" + volume,
+			"labels": map[string]interface{}{
+				"app.kubernetes.io/managed-by":    "solo-operator",
+				"app.kubernetes.io/part-of":       "consensus-node",
+				"operator.solo.hiero.org/orbit":   "orbit",
+				"operator.solo.hiero.org/node-id": "0",
+				"volume-type":                     volume,
+			},
+		},
+		"spec": spec,
+		"status": map[string]interface{}{
+			"phase":    "Bound",
+			"capacity": map[string]interface{}{"storage": size},
+		},
 	}}
 }
 
@@ -784,4 +799,254 @@ func TestReconcileConsensusPVCs_FailedDeleteRequestKeepsPVC(t *testing.T) {
 		"PVC orbit-consensus-0-logs (5Gi) and its data kept; the delete request failed",
 		"PVC " + savedPVC + " (500Gi) and its data kept; not deleted after the earlier delete failed",
 	}, strings.Split(rpt.Metadata[models.ReportMetaWarning], "\n"))
+}
+
+// --- #1474: change only this node's PVCs, never one with an unreadable UID, size or access modes ---
+
+// withLabels replaces the PVC labels; nil removes them.
+func withLabels(obj unstructured.Unstructured, labels map[string]string) unstructured.Unstructured {
+	obj.SetLabels(labels)
+	return obj
+}
+
+// withCapacity sets status.capacity; "" removes it.
+func withCapacity(obj unstructured.Unstructured, capacity string) unstructured.Unstructured {
+	if capacity == "" {
+		unstructured.RemoveNestedField(obj.Object, "status", "capacity")
+		return obj
+	}
+	_ = unstructured.SetNestedField(obj.Object, capacity, "status", "capacity", "storage")
+	return obj
+}
+
+// foreignPVCs returns saved PVCs of node 0 that solo-operator did not create for that node.
+func foreignPVCs() map[string]func() unstructured.Unstructured {
+	relabel := func(key, value string) func() unstructured.Unstructured {
+		return func() unstructured.Unstructured {
+			obj := savedPVCObj("500Gi", "standard")
+			labels := obj.GetLabels()
+			labels[key] = value
+			return withLabels(obj, labels)
+		}
+	}
+	return map[string]func() unstructured.Unstructured{
+		"no labels":     func() unstructured.Unstructured { return withLabels(savedPVCObj("500Gi", "standard"), nil) },
+		"other manager": relabel("app.kubernetes.io/managed-by", "Helm"),
+		"other orbit":   relabel("operator.solo.hiero.org/orbit", "other"),
+		"other node":    relabel("operator.solo.hiero.org/node-id", "1"),
+		"other volume":  relabel("volume-type", models.ConsensusVolumeState),
+		"empty node id": relabel("operator.solo.hiero.org/node-id", ""),
+	}
+}
+
+const foreignPVCMsg = "solo-operator did not create these PVCs for this node, so --expand-pvcs and --recreate-pvcs change no PVC without --force: "
+
+// pvcChangeCases are installs that would resize (expand) or delete (recreate) the saved PVC.
+func pvcChangeCases(pvc unstructured.Unstructured) map[string]models.ConsensusNodeInputs {
+	recreate := emptyDirInputs()
+	recreate.RecreatePVCs = true
+	recreate.ConfirmedPVCRemovals = refs(pvc)
+	return map[string]models.ConsensusNodeInputs{"expand": expandInputs(), "recreate": recreate}
+}
+
+func TestConsensusPVCs_ForeignPVCNeedsForce(t *testing.T) {
+	for name, build := range foreignPVCs() {
+		for flag, in := range pvcChangeCases(build()) {
+			t.Run(name+"/"+flag, func(t *testing.T) {
+				fake := &fakePVCClient{pvcs: []unstructured.Unstructured{build()}, expandable: map[string]bool{"standard": true}}
+				for _, rpt := range []*automa.Report{runPrecheck(t, fake, in, false, false), runReconcile(t, fake, in, false)} {
+					require.Equal(t, automa.StatusFailed, rpt.Status)
+					assert.True(t, errorx.IsOfType(rpt.Error, errorx.IllegalState))
+					assert.Contains(t, rpt.Error.Error(), foreignPVCMsg+savedPVC+" (500Gi)")
+					reason, _ := errx.ReasonOf(rpt.Error)
+					assert.Equal(t, reasons.PreconditionNotMet, reason)
+					assert.Contains(t, hintsOf(rpt.Error), "Check who created the PVCs: kubectl -n ns get pvc "+savedPVC+" --show-labels")
+					assert.Contains(t, hintsOf(rpt.Error), "If the PVCs are for this node, run install again with --force to change them (--force also skips the delete prompt)")
+				}
+				assert.Empty(t, fake.calls, "without --force, no PVC of another owner is changed")
+			})
+		}
+	}
+}
+
+func TestConsensusPVCs_ForceChangesForeignPVC(t *testing.T) {
+	want := map[string][]string{
+		"expand":   {"resize:" + savedPVC + ":1Ti"},
+		"recreate": {"delete:" + savedPVC, "wait:" + savedPVC},
+	}
+	warning := "PVC " + savedPVC + " is changed (--force), but solo-operator did not create it for this node (its labels do not match)"
+	for name, build := range foreignPVCs() {
+		for flag, in := range pvcChangeCases(build()) {
+			t.Run(name+"/"+flag, func(t *testing.T) {
+				fake := &fakePVCClient{pvcs: []unstructured.Unstructured{build()}, expandable: map[string]bool{"standard": true}}
+				rpt := runPrecheck(t, fake, in, true, false)
+				require.Equal(t, automa.StatusSuccess, rpt.Status)
+				assert.Contains(t, strings.Split(rpt.Metadata[models.ReportMetaWarning], "\n"), warning)
+
+				rpt = runReconcile(t, fake, in, true)
+				require.Equal(t, automa.StatusSuccess, rpt.Status)
+				assert.Equal(t, want[flag], fake.calls, "--force is the override for the owner check")
+			})
+		}
+	}
+}
+
+func TestPrecheckConsensusPVCs_OwnPVCHasNoForceWarning(t *testing.T) {
+	pvc := savedPVCObj("500Gi", "standard")
+	for flag, in := range pvcChangeCases(pvc) {
+		t.Run(flag, func(t *testing.T) {
+			fake := &fakePVCClient{pvcs: []unstructured.Unstructured{pvc}, expandable: map[string]bool{"standard": true}}
+			rpt := runPrecheck(t, fake, in, true, false)
+			require.Equal(t, automa.StatusSuccess, rpt.Status)
+			assert.NotContains(t, rpt.Metadata[models.ReportMetaWarning], "did not create it")
+		})
+	}
+}
+
+func TestPreviewConsensusPVCs_ForeignPVCFails(t *testing.T) {
+	pvc := foreignPVCs()["no labels"]()
+	in := emptyDirInputs()
+	in.RecreatePVCs = true
+	_, err := PreviewConsensusPVCs(context.Background(), in, (&fakePVCClient{pvcs: []unstructured.Unstructured{pvc}}).provider())
+	require.Error(t, err, "the prompt never names a PVC of another owner")
+	assert.Contains(t, err.Error(), foreignPVCMsg+savedPVC)
+}
+
+func TestReconcileConsensusPVCs_ForeignPVCKeepsOwnPVCs(t *testing.T) {
+	saved := foreignPVCs()["no labels"]()
+	logs := pvcObj(models.ConsensusVolumeLogs, "5Gi", "standard", "ReadWriteOnce")
+	in := emptyDirInputs()
+	in.RecreatePVCs = true
+	fake := &fakePVCClient{pvcs: []unstructured.Unstructured{logs, saved}}
+
+	in.ConfirmedPVCRemovals = refs(logs, saved)
+	rpt := runReconcile(t, fake, in, false)
+	require.Equal(t, automa.StatusFailed, rpt.Status)
+	assert.Contains(t, rpt.Error.Error(), foreignPVCMsg+savedPVC+" (500Gi)")
+	assert.NotContains(t, rpt.Error.Error(), "orbit-consensus-0-logs", "only the foreign PVC is named")
+	assert.Empty(t, fake.calls, "a plan with one foreign PVC changes no PVC")
+}
+
+func TestPrecheckConsensusPVCs_ForeignMountedPVCWarns(t *testing.T) {
+	want := "PVC " + savedPVC + " is mounted, but solo-operator did not create it for this node (its labels do not match); check: kubectl -n ns get pvc " + savedPVC + " --show-labels"
+
+	rpt := runPVCPrecheck(t, pvcInputs("500Gi", "standard", "ReadWriteOnce"), false, false, foreignPVCs()["no labels"]())
+	require.Equal(t, automa.StatusSuccess, rpt.Status, "without a PVC flag, the install continues")
+	assert.Equal(t, want, rpt.Metadata[models.ReportMetaWarning])
+
+	rpt = runPVCPrecheck(t, pvcInputs("1Ti", "", ""), true, false, foreignPVCs()["other node"]())
+	require.Equal(t, automa.StatusSuccess, rpt.Status)
+	assert.Contains(t, strings.Split(rpt.Metadata[models.ReportMetaWarning], "\n"), want, "--force reuses a changed PVC, so it is mounted")
+
+	rpt = runPVCPrecheck(t, emptyDirInputs(), true, false, foreignPVCs()["no labels"]())
+	require.Equal(t, automa.StatusSuccess, rpt.Status)
+	assert.NotContains(t, rpt.Metadata[models.ReportMetaWarning], "is mounted", "an emptydir volume does not mount the PVC")
+}
+
+const unreadablePVCMsg = "--expand-pvcs and --recreate-pvcs change only PVCs whose UID, size and access modes can be read, so no PVC is changed: "
+
+// unreadablePVCs returns saved PVCs of node 0 with a value that the PVC changes need.
+func unreadablePVCs() map[string]struct {
+	build func() unstructured.Unstructured
+	why   string
+} {
+	type c = struct {
+		build func() unstructured.Unstructured
+		why   string
+	}
+	return map[string]c{
+		"no UID": {func() unstructured.Unstructured { return withUID(savedPVCObj("500Gi", "standard"), "") }, "no UID"},
+		"no access modes": {func() unstructured.Unstructured {
+			obj := savedPVCObj("500Gi", "standard")
+			unstructured.RemoveNestedField(obj.Object, "spec", "accessModes")
+			return obj
+		}, "no access modes"},
+		"size not parsed": {func() unstructured.Unstructured { return savedPVCObj("lots", "standard") }, `size "lots" cannot be parsed`},
+	}
+}
+
+func TestReconcileConsensusPVCs_RecreateUnreadablePVCChangesNothing(t *testing.T) {
+	for name, tc := range unreadablePVCs() {
+		t.Run(name, func(t *testing.T) {
+			pvc := tc.build()
+			in := pvcChangeCases(pvc)["recreate"]
+			fake := &fakePVCClient{pvcs: []unstructured.Unstructured{pvc}}
+			for _, rpt := range []*automa.Report{runPrecheck(t, fake, in, true, false), runReconcile(t, fake, in, true)} {
+				require.Equal(t, automa.StatusFailed, rpt.Status)
+				assert.True(t, errorx.IsOfType(rpt.Error, errorx.IllegalState))
+				assert.Contains(t, rpt.Error.Error(), unreadablePVCMsg+savedPVC+" ("+tc.why+")")
+				reason, _ := errx.ReasonOf(rpt.Error)
+				assert.Equal(t, reasons.PreconditionNotMet, reason)
+				assert.Contains(t, hintsOf(rpt.Error), "Inspect the PVCs: kubectl -n ns get pvc "+savedPVC+" -o yaml")
+			}
+			assert.Empty(t, fake.calls)
+		})
+	}
+}
+
+// --expand-pvcs takes only a grow-only drift, so only a PVC without a UID reaches the check;
+// the others are drifts. No case resizes the PVC.
+func TestReconcileConsensusPVCs_ExpandUnreadablePVCChangesNothing(t *testing.T) {
+	for name, tc := range unreadablePVCs() {
+		t.Run(name, func(t *testing.T) {
+			fake := &fakePVCClient{pvcs: []unstructured.Unstructured{tc.build()}, expandable: map[string]bool{"standard": true}}
+			rpt := runReconcile(t, fake, expandInputs(), false)
+			if name == "no UID" {
+				require.Equal(t, automa.StatusFailed, rpt.Status)
+				assert.Contains(t, rpt.Error.Error(), unreadablePVCMsg+savedPVC+" (no UID)")
+			}
+			assert.Empty(t, fake.calls)
+		})
+	}
+}
+
+func TestPrecheckConsensusPVCs_UnreadableSizeWithoutFlagsKeepsOldBehavior(t *testing.T) {
+	pvc := savedPVCObj("lots", "standard")
+
+	rpt := runPVCPrecheck(t, pvcInputs("500Gi", "", ""), false, false, pvc)
+	require.Equal(t, automa.StatusFailed, rpt.Status, "a size that cannot be read is a drift")
+	assert.Contains(t, rpt.Error.Error(), "size is lots, requested 500Gi")
+
+	rpt = runPVCPrecheck(t, pvcInputs("500Gi", "", ""), true, false, pvc)
+	require.Equal(t, automa.StatusSuccess, rpt.Status, "--force reuses the PVC as it is")
+	assert.Contains(t, rpt.Metadata[models.ReportMetaWarning], "PVC "+savedPVC+" is reused as it is (size is lots, requested 500Gi)")
+}
+
+func TestPrecheckConsensusPVCs_InvalidRequestedSizeKeepsVolumeHint(t *testing.T) {
+	rpt := runPVCPrecheck(t, pvcInputs("lots", "", ""), false, false, savedPVCObj("500Gi", "standard"))
+	require.Equal(t, automa.StatusFailed, rpt.Status)
+	reason, _ := errx.ReasonOf(rpt.Error)
+	assert.Equal(t, reasons.InvalidArgument, reason)
+	assert.Contains(t, hintsOf(rpt.Error), "Fix the --volume / --volumes-file entry for this volume")
+}
+
+func TestPrecheckConsensusPVCs_PendingExpansionWarns(t *testing.T) {
+	pvc := withCapacity(savedPVCObj("1Ti", "standard"), "500Gi")
+	rpt := runPVCPrecheck(t, pvcInputs("1Ti", "", ""), false, false, pvc)
+	require.Equal(t, automa.StatusSuccess, rpt.Status)
+	assert.Equal(t, "PVC "+savedPVC+" expansion to 1Ti is not finished (capacity is 500Gi); check: kubectl -n ns describe pvc "+savedPVC,
+		rpt.Metadata[models.ReportMetaWarning])
+}
+
+func TestPrecheckConsensusPVCs_NoPendingExpansionWarning(t *testing.T) {
+	for name, pvc := range map[string]unstructured.Unstructured{
+		"capacity equal":      savedPVCObj("1Ti", "standard"),
+		"capacity larger":     withCapacity(savedPVCObj("1Ti", "standard"), "1100Gi"),
+		"no capacity":         withCapacity(savedPVCObj("1Ti", "standard"), ""),
+		"unreadable capacity": withCapacity(savedPVCObj("1Ti", "standard"), "lots"),
+	} {
+		t.Run(name, func(t *testing.T) {
+			rpt := runPVCPrecheck(t, pvcInputs("1Ti", "", ""), false, false, pvc)
+			require.Equal(t, automa.StatusSuccess, rpt.Status)
+			assert.Empty(t, rpt.Metadata[models.ReportMetaWarning])
+		})
+	}
+
+	t.Run("deleted by --recreate-pvcs", func(t *testing.T) {
+		in := pvcInputs("1Ti", "fast-ssd", "")
+		in.RecreatePVCs = true
+		rpt := runPVCPrecheck(t, in, true, false, withCapacity(savedPVCObj("1Ti", "standard"), "500Gi"))
+		require.Equal(t, automa.StatusSuccess, rpt.Status)
+		assert.NotContains(t, rpt.Metadata[models.ReportMetaWarning], "is not finished")
+	})
 }

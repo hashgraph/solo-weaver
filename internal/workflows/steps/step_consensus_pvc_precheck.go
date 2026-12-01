@@ -6,6 +6,7 @@ import (
 	"context"
 	"fmt"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -47,14 +48,67 @@ func DefaultConsensusPVCProvider(context.Context) (ConsensusPVCClient, error) {
 	return kube.NewClient()
 }
 
+// Labels that solo-operator sets on each PVC it creates for a ConsensusCapsule (operator
+// internal/resources/consensus/pvc.go, buildPVC). The operator sets no owner reference on a PVC,
+// so these labels are the only sign that a PVC belongs to a node.
+const (
+	pvcLabelManagedBy  = "app.kubernetes.io/managed-by"
+	pvcManagedByValue  = "solo-operator"
+	pvcLabelOrbit      = "operator.solo.hiero.org/orbit"
+	pvcLabelNodeId     = "operator.solo.hiero.org/node-id"
+	pvcLabelVolumeType = "volume-type"
+)
+
 // existingPVC is the part of a live PVC that the install request is compared with.
 type existingPVC struct {
 	name         string
 	uid          string
 	size         string
+	capacity     string // status.capacity; smaller than size while an expansion is pending
 	storageClass string
 	accessModes  []string
 	phase        string
+	labels       map[string]string
+}
+
+// ownedBy reports whether solo-operator created this PVC for the volume of this node.
+func (p existingPVC) ownedBy(inputs models.ConsensusNodeInputs, volume string) bool {
+	return p.labels[pvcLabelManagedBy] == pvcManagedByValue &&
+		p.labels[pvcLabelOrbit] == inputs.OrbitName &&
+		p.labels[pvcLabelNodeId] == strconv.FormatInt(inputs.NodeId, 10) &&
+		p.labels[pvcLabelVolumeType] == volume
+}
+
+// unreadable returns why the PVC cannot be changed safely, or "" when its UID, size and access
+// modes can be read.
+func (p existingPVC) unreadable() string {
+	switch {
+	case p.uid == "":
+		return "no UID"
+	case len(p.accessModes) == 0:
+		return "no access modes"
+	}
+	if _, err := resource.ParseQuantity(p.size); err != nil {
+		return fmt.Sprintf("size %q cannot be parsed", p.size)
+	}
+	return ""
+}
+
+// resizing reports whether status.capacity is smaller than the requested size. A missing or
+// unreadable value is not a pending expansion.
+func (p existingPVC) resizing() bool {
+	size, err := resource.ParseQuantity(p.size)
+	if err != nil {
+		return false
+	}
+	capacity, err := resource.ParseQuantity(p.capacity)
+	return err == nil && capacity.Cmp(size) < 0
+}
+
+// volumePVC is an existing PVC and the data volume that it is for.
+type volumePVC struct {
+	volume string
+	pvc    existingPVC
 }
 
 // pvcMismatch is one field of an existing PVC that differs from the request.
@@ -97,6 +151,7 @@ type pvcPlan struct {
 	remove   []pvcRemoval
 	drifts   []pvcDrift
 	stranded []pvcStranded
+	mounted  []volumePVC // pvc-backed PVCs that the install mounts as they are
 }
 
 func (p pvcPlan) hasActions() bool { return len(p.expand) > 0 || len(p.remove) > 0 }
@@ -144,7 +199,8 @@ func PreviewConsensusPVCs(ctx context.Context, inputs models.ConsensusNodeInputs
 	if err != nil {
 		return p, err
 	}
-	if err := checkPVCPlanCanRun(ctx, kc, inputs, plan); err != nil {
+	// The prompts run only without --force, so a PVC of another owner stops here.
+	if err := checkPVCPlanCanRun(ctx, kc, inputs, plan, false); err != nil {
 		return p, err
 	}
 	for _, r := range plan.remove {
@@ -212,6 +268,26 @@ func PrecheckConsensusPVCs(inputs models.ConsensusNodeInputs, force, nonInteract
 					Msg("Existing PVC with data will not be mounted; the PVC is kept")
 				warnings = append(warnings, fmt.Sprintf("PVC %s has data but is not mounted (%s is %s); the PVC is kept",
 					s.pvc.name, s.volume, s.backing))
+			}
+			for _, m := range plan.mounted {
+				if !m.pvc.ownedBy(inputs, m.volume) {
+					logx.As().Warn().Str("volume", m.volume).Str("pvc", m.pvc.name).Any("labels", m.pvc.labels).
+						Msg("Mounting a PVC that solo-operator did not create for this node")
+					warnings = append(warnings, fmt.Sprintf("PVC %s is mounted, but solo-operator did not create it for this node (its labels do not match); check: kubectl -n %s get pvc %s --show-labels",
+						m.pvc.name, inputs.Namespace, m.pvc.name))
+				}
+				if m.pvc.resizing() {
+					logx.As().Warn().Str("pvc", m.pvc.name).Str("size", m.pvc.size).Str("capacity", m.pvc.capacity).
+						Msg("PVC expansion is not finished")
+					warnings = append(warnings, fmt.Sprintf("PVC %s expansion to %s is not finished (capacity is %s); check: kubectl -n %s describe pvc %s",
+						m.pvc.name, m.pvc.size, m.pvc.capacity, inputs.Namespace, m.pvc.name))
+				}
+			}
+			for _, t := range foreignTargets(inputs, plan) {
+				logx.As().Warn().Str("volume", t.volume).Str("pvc", t.pvc.name).Any("labels", t.pvc.labels).
+					Msg("Changing a PVC that solo-operator did not create for this node (--force)")
+				warnings = append(warnings, fmt.Sprintf("PVC %s is changed (--force), but solo-operator did not create it for this node (its labels do not match)",
+					t.pvc.name))
 			}
 			for _, d := range plan.expand {
 				logx.As().Info().Str("pvc", d.pvc.name).Str("from", d.pvc.size).Str("to", d.grow).
@@ -368,18 +444,28 @@ func loadPVCPlan(ctx context.Context, inputs models.ConsensusNodeInputs, provide
 			"Verify cluster connectivity and RBAC for listing PersistentVolumeClaims")
 	}
 
-	drifts, stranded, err := comparePVCs(inputs, list.Items)
+	cmp, err := comparePVCs(inputs, list.Items)
 	if err != nil {
 		return nil, pvcPlan{}, errx.Decorate(err,
 			reasons.InvalidArgument,
 			"Fix the --volume / --volumes-file entry for this volume")
 	}
-	return kc, planPVCs(drifts, stranded, inputs.ExpandPVCs, inputs.RecreatePVCs), nil
+	plan := planPVCs(cmp.drifts, cmp.stranded, inputs.ExpandPVCs, inputs.RecreatePVCs)
+	changed := func(m volumePVC) bool {
+		return slices.ContainsFunc(plan.remove, func(r pvcRemoval) bool { return r.pvc.name == m.pvc.name }) ||
+			slices.ContainsFunc(plan.expand, func(d pvcDrift) bool { return d.pvc.name == m.pvc.name })
+	}
+	for _, m := range cmp.backed {
+		if !changed(m) {
+			plan.mounted = append(plan.mounted, m)
+		}
+	}
+	return kc, plan, nil
 }
 
 // validatePVCPlan checks that each planned action can run and that each delete has consent.
 func validatePVCPlan(ctx context.Context, kc ConsensusPVCClient, inputs models.ConsensusNodeInputs, plan pvcPlan, force bool) error {
-	if err := checkPVCPlanCanRun(ctx, kc, inputs, plan); err != nil {
+	if err := checkPVCPlanCanRun(ctx, kc, inputs, plan, force); err != nil {
 		return err
 	}
 	return checkPVCRemovalConsent(inputs, plan.remove, force)
@@ -387,7 +473,11 @@ func validatePVCPlan(ctx context.Context, kc ConsensusPVCClient, inputs models.C
 
 // checkPVCPlanCanRun checks that each planned action can run. A failed expand never falls
 // back to a delete. The install prompts run it too, so they never ask about a plan that cannot run.
-func checkPVCPlanCanRun(ctx context.Context, kc ConsensusPVCClient, inputs models.ConsensusNodeInputs, plan pvcPlan) error {
+func checkPVCPlanCanRun(ctx context.Context, kc ConsensusPVCClient, inputs models.ConsensusNodeInputs, plan pvcPlan, force bool) error {
+	if err := checkPVCChangesAllowed(inputs, plan, force); err != nil {
+		return err
+	}
+
 	var problems, keep []string
 	for _, d := range plan.expand {
 		reason, err := pvcExpandBlocker(ctx, kc, d.pvc)
@@ -428,6 +518,72 @@ func checkPVCPlanCanRun(ctx context.Context, kc ConsensusPVCClient, inputs model
 		}
 	}
 	return nil
+}
+
+// pvcChangeTargets returns the PVCs that the plan resizes or deletes.
+func pvcChangeTargets(plan pvcPlan) []volumePVC {
+	targets := make([]volumePVC, 0, len(plan.expand)+len(plan.remove))
+	for _, d := range plan.expand {
+		targets = append(targets, volumePVC{volume: d.volume, pvc: d.pvc})
+	}
+	for _, r := range plan.remove {
+		targets = append(targets, volumePVC{volume: r.volume, pvc: r.pvc})
+	}
+	return targets
+}
+
+// foreignTargets returns the readable PVCs that the plan changes and that solo-operator did
+// not create for this node.
+func foreignTargets(inputs models.ConsensusNodeInputs, plan pvcPlan) []volumePVC {
+	var out []volumePVC
+	for _, t := range pvcChangeTargets(plan) {
+		if t.pvc.unreadable() == "" && !t.pvc.ownedBy(inputs, t.volume) {
+			out = append(out, t)
+		}
+	}
+	return out
+}
+
+// checkPVCChangesAllowed stops a resize or delete of a PVC that cannot be read safely; no flag
+// skips it. It also stops a change to a PVC that solo-operator did not create for this node,
+// unless force is set.
+func checkPVCChangesAllowed(inputs models.ConsensusNodeInputs, plan pvcPlan, force bool) error {
+	var unreadable, unreadableNames []string
+	for _, t := range pvcChangeTargets(plan) {
+		if why := t.pvc.unreadable(); why != "" {
+			unreadable = append(unreadable, fmt.Sprintf("%s (%s)", t.pvc.name, why))
+			unreadableNames = append(unreadableNames, t.pvc.name)
+		}
+	}
+	if len(unreadable) > 0 {
+		return errx.Decorate(
+			errorx.IllegalState.New(
+				"consensus node %d: --expand-pvcs and --recreate-pvcs change only PVCs whose UID, size and access modes can be read, so no PVC is changed: %s",
+				inputs.NodeId, strings.Join(unreadable, ", ")),
+			reasons.PreconditionNotMet,
+			fmt.Sprintf("Inspect the PVCs: kubectl -n %s get pvc %s -o yaml", inputs.Namespace, strings.Join(unreadableNames, " ")),
+			"Run install without --expand-pvcs and --recreate-pvcs to keep the PVCs as they are")
+	}
+
+	foreign := foreignTargets(inputs, plan)
+	if force || len(foreign) == 0 {
+		return nil
+	}
+	lines := make([]string, 0, len(foreign))
+	names := make([]string, 0, len(foreign))
+	for _, t := range foreign {
+		lines = append(lines, fmt.Sprintf("%s (%s)", t.pvc.name, orNone(t.pvc.size)))
+		names = append(names, t.pvc.name)
+	}
+	return errx.Decorate(
+		errorx.IllegalState.New(
+			"consensus node %d: solo-operator did not create these PVCs for this node, so --expand-pvcs and --recreate-pvcs change no PVC without --force: %s",
+			inputs.NodeId, strings.Join(lines, ", ")),
+		reasons.PreconditionNotMet,
+		fmt.Sprintf("Check who created the PVCs: kubectl -n %s get pvc %s --show-labels", inputs.Namespace, strings.Join(names, " ")),
+		fmt.Sprintf("A PVC of this node has the labels %s=%s, %s=%s, %s=%d and %s=<volume>",
+			pvcLabelManagedBy, pvcManagedByValue, pvcLabelOrbit, inputs.OrbitName, pvcLabelNodeId, inputs.NodeId, pvcLabelVolumeType),
+		"If the PVCs are for this node, run install again with --force to change them (--force also skips the delete prompt)")
 }
 
 // checkPVCRemovalConsent allows a delete only with --force or a confirmed prompt that
@@ -541,17 +697,24 @@ func unfinishedDeleteLines(failed pvcRemoval, requested bool, rest []pvcRemoval)
 	return lines
 }
 
+// pvcComparison sorts the existing PVCs of the node's data volumes. backed has each PVC of a
+// pvc-backed volume, also the drifts.
+type pvcComparison struct {
+	drifts   []pvcDrift
+	stranded []pvcStranded
+	backed   []volumePVC
+}
+
 // comparePVCs compares each data volume's resolved backing with the PVC of
 // the same name, if one exists. Volumes without a PVC are a fresh install.
-func comparePVCs(inputs models.ConsensusNodeInputs, items []unstructured.Unstructured) ([]pvcDrift, []pvcStranded, error) {
+func comparePVCs(inputs models.ConsensusNodeInputs, items []unstructured.Unstructured) (pvcComparison, error) {
 	capsuleName := models.ConsensusCapsuleName(inputs.OrbitName, inputs.NodeId)
 	byName := make(map[string]*unstructured.Unstructured, len(items))
 	for i := range items {
 		byName[items[i].GetName()] = &items[i]
 	}
 
-	var drifts []pvcDrift
-	var stranded []pvcStranded
+	var c pvcComparison
 	for _, volume := range models.ConsensusVolumeNames() {
 		obj, ok := byName[capsuleName+"-"+volume]
 		if !ok {
@@ -561,25 +724,26 @@ func comparePVCs(inputs models.ConsensusNodeInputs, items []unstructured.Unstruc
 
 		spec, err := inputs.Volumes.EffectiveSpec(volume)
 		if err != nil {
-			return nil, nil, errorx.IllegalArgument.Wrap(err, "resolve volume %q", volume)
+			return pvcComparison{}, errorx.IllegalArgument.Wrap(err, "resolve volume %q", volume)
 		}
 
 		if spec.Type != models.VolumeBackingPVC {
-			stranded = append(stranded, pvcStranded{volume: volume, backing: spec.Type, pvc: pvc})
+			c.stranded = append(c.stranded, pvcStranded{volume: volume, backing: spec.Type, pvc: pvc})
 			continue
 		}
+		c.backed = append(c.backed, volumePVC{volume: volume, pvc: pvc})
 
 		d, err := diffPVC(volume, pvc, spec)
 		if err != nil {
-			return nil, nil, err
+			return pvcComparison{}, err
 		}
 		if len(d.mismatches) > 0 {
-			drifts = append(drifts, d)
+			c.drifts = append(c.drifts, d)
 			continue
 		}
 		logx.As().Info().Str("volume", volume).Str("pvc", pvc.name).Msg("Reusing existing PVC")
 	}
-	return drifts, stranded, nil
+	return c, nil
 }
 
 func (p existingPVC) ref() models.ConsensusPVCRef {
@@ -594,14 +758,17 @@ func confirmedRef(refs []models.ConsensusPVCRef, p existingPVC) bool {
 func readExistingPVC(obj *unstructured.Unstructured) existingPVC {
 	pvc := existingPVC{name: obj.GetName(), uid: string(obj.GetUID())}
 	pvc.size, _, _ = unstructured.NestedString(obj.Object, "spec", "resources", "requests", "storage")
+	pvc.capacity, _, _ = unstructured.NestedString(obj.Object, "status", "capacity", "storage")
 	pvc.storageClass, _, _ = unstructured.NestedString(obj.Object, "spec", "storageClassName")
 	pvc.accessModes, _, _ = unstructured.NestedStringSlice(obj.Object, "spec", "accessModes")
 	pvc.phase, _, _ = unstructured.NestedString(obj.Object, "status", "phase")
+	pvc.labels = obj.GetLabels()
 	return pvc
 }
 
 // diffPVC compares sizes as quantities (1Ti == 1024Gi). An empty requested
 // storage class means "cluster default", so the class the cluster set is accepted.
+// An unreadable existing size is a mismatch; checkPVCChangesAllowed stops any change to it.
 func diffPVC(volume string, pvc existingPVC, spec models.ConsensusVolumeSpec) (pvcDrift, error) {
 	d := pvcDrift{volume: volume, pvc: pvc}
 
