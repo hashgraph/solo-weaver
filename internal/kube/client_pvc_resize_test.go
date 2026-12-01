@@ -32,29 +32,39 @@ func newStorageClass(name string, allowExpansion *bool) *unstructured.Unstructur
 	return u
 }
 
-func TestGetResourceNestedBool(t *testing.T) {
-	yes, no := true, false
-	c := newFakeClient(t, storageAPIResources(),
-		newStorageClass("fast", &yes), newStorageClass("slow", &no), newStorageClass("unset", nil))
+func TestGetResource_FoundAndMissing(t *testing.T) {
+	yes := true
+	c := newFakeClient(t, storageAPIResources(), newStorageClass("fast", &yes))
 
-	cases := []struct {
-		name      string
-		wantValue bool
-		wantFound bool
-	}{
-		{"fast", true, true},
-		{"slow", false, true},
-		{"unset", false, false},
-		{"missing", false, false},
+	obj, found, err := c.GetResource(context.Background(), "storage.k8s.io/v1", "StorageClass", "", "fast")
+	if err != nil || !found || obj.GetName() != "fast" {
+		t.Fatalf("fast: got (%v, %v, %v), want the StorageClass", obj, found, err)
 	}
-	for _, tc := range cases {
-		v, found, err := c.GetResourceNestedBool(context.Background(), "storage.k8s.io/v1", "StorageClass", "", tc.name, "allowVolumeExpansion")
-		if err != nil {
-			t.Fatalf("%s: unexpected error: %v", tc.name, err)
-		}
-		if v != tc.wantValue || found != tc.wantFound {
-			t.Fatalf("%s: got (%v, %v), want (%v, %v)", tc.name, v, found, tc.wantValue, tc.wantFound)
-		}
+	obj, found, err = c.GetResource(context.Background(), "storage.k8s.io/v1", "StorageClass", "", "missing")
+	if err != nil || found || obj != nil {
+		t.Fatalf("missing: got (%v, %v, %v), want (nil, false, nil)", obj, found, err)
+	}
+}
+
+func TestGetResourceNested_WrongTypeIsAnError(t *testing.T) {
+	sc := newStorageClass("odd", nil)
+	sc.Object["allowVolumeExpansion"] = "yes"
+	sc.Object["reclaimPolicy"] = "Delete"
+	c := newFakeClient(t, storageAPIResources(), sc)
+
+	if _, _, err := c.GetResourceNestedInt64(context.Background(), "storage.k8s.io/v1", "StorageClass", "", "odd", "allowVolumeExpansion"); err == nil {
+		t.Fatal("GetResourceNestedInt64: want an error for a string field")
+	}
+	if _, _, err := c.GetResourceNestedMap(context.Background(), "storage.k8s.io/v1", "StorageClass", "", "odd", "reclaimPolicy"); err == nil {
+		t.Fatal("GetResourceNestedMap: want an error for a string field")
+	}
+	v, found, err := c.GetResourceNestedInt64(context.Background(), "storage.k8s.io/v1", "StorageClass", "", "odd", "absent")
+	if err != nil || found || v != 0 {
+		t.Fatalf("absent field: got (%v, %v, %v), want (0, false, nil)", v, found, err)
+	}
+	v, found, err = c.GetResourceNestedInt64(context.Background(), "storage.k8s.io/v1", "StorageClass", "", "missing", "absent")
+	if err != nil || found || v != 0 {
+		t.Fatalf("missing resource: got (%v, %v, %v), want (0, false, nil)", v, found, err)
 	}
 }
 

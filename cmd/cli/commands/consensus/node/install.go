@@ -17,10 +17,10 @@ import (
 	"github.com/hashgraph/solo-weaver/cmd/cli/commands/common"
 	cnbll "github.com/hashgraph/solo-weaver/internal/bll/consensus"
 	cnkeys "github.com/hashgraph/solo-weaver/internal/consensus/keys"
+	"github.com/hashgraph/solo-weaver/internal/consensus/pvcplan"
 	"github.com/hashgraph/solo-weaver/internal/ui"
 	"github.com/hashgraph/solo-weaver/internal/ui/prompt"
 	"github.com/hashgraph/solo-weaver/internal/workflows"
-	"github.com/hashgraph/solo-weaver/internal/workflows/steps"
 	"github.com/hashgraph/solo-weaver/pkg/config"
 	"github.com/hashgraph/solo-weaver/pkg/hardware"
 	"github.com/hashgraph/solo-weaver/pkg/models"
@@ -138,87 +138,71 @@ var installCmd = &cobra.Command{
 			}
 		}
 
-		inputs := models.UserInputs[models.ConsensusNodeInputs]{
-			Common: models.CommonInputs{
-				NodeType:         models.NodeTypeConsensus,
-				Force:            force,
-				NonInteractive:   ui.NonInteractive,
-				ExecutionOptions: *workflows.DefaultWorkflowExecutionOptions(),
-			},
-			Custom: models.ConsensusNodeInputs{
-				Namespace:                 flagNamespace,
-				ProvisionerDaemonEnabled:  flagProvisionerDaemon,
-				NodeId:                    flagNodeId,
-				AccountId:                 flagAccountId,
-				Weight:                    flagWeight,
-				LedgerId:                  flagLedgerId,
-				ChainId:                   flagChainId,
-				ConsensusImageRepo:        flagImageRepo,
-				ConsensusImageTag:         flagImageTag,
-				UCImageRepo:               flagUCImageRepo,
-				UCImageTag:                flagUCImageTag,
-				DeploymentPackageDir:      flagDeploymentPkgDir,
-				GrpcTlsSecret:             flagGrpcTlsSecret,
-				SigningSecret:             flagSigningSecret,
-				AdminKeySecret:            flagAdminKeySecret,
-				ImagePullSecrets:          pullSecrets,
-				RegistrySelectionStrategy: registryStrategy,
-				Profile:                   flagProfile,
-				SkipHardwareChecks:        skipHardwareChecks,
-				ContainerName:             flagContainerName,
-				JavaHeapMin:               flagJavaHeapMin,
-				JavaHeapMax:               flagJavaHeapMax,
-				JavaOpts:                  flagJavaOpts,
-				CPULimit:                  flagCPULimit,
-				CPURequest:                flagCPURequest,
-				MemoryLimit:               flagMemoryLimit,
-				MemoryRequest:             flagMemoryRequest,
-				Volumes:                   volCfg,
-				ExpandPVCs:                flagExpandPVCs,
-				RecreatePVCs:              flagRecreatePVCs,
-				HostPathUID:               flagHostPathUID,
-				HostPathGID:               flagHostPathGID,
-			},
+		custom := models.ConsensusNodeInputs{
+			Namespace:                 flagNamespace,
+			ProvisionerDaemonEnabled:  flagProvisionerDaemon,
+			NodeId:                    flagNodeId,
+			AccountId:                 flagAccountId,
+			Weight:                    flagWeight,
+			LedgerId:                  flagLedgerId,
+			ChainId:                   flagChainId,
+			ConsensusImageRepo:        flagImageRepo,
+			ConsensusImageTag:         flagImageTag,
+			UCImageRepo:               flagUCImageRepo,
+			UCImageTag:                flagUCImageTag,
+			DeploymentPackageDir:      flagDeploymentPkgDir,
+			GrpcTlsSecret:             flagGrpcTlsSecret,
+			SigningSecret:             flagSigningSecret,
+			AdminKeySecret:            flagAdminKeySecret,
+			ImagePullSecrets:          pullSecrets,
+			RegistrySelectionStrategy: registryStrategy,
+			Profile:                   flagProfile,
+			SkipHardwareChecks:        skipHardwareChecks,
+			ContainerName:             flagContainerName,
+			JavaHeapMin:               flagJavaHeapMin,
+			JavaHeapMax:               flagJavaHeapMax,
+			JavaOpts:                  flagJavaOpts,
+			CPULimit:                  flagCPULimit,
+			CPURequest:                flagCPURequest,
+			MemoryLimit:               flagMemoryLimit,
+			MemoryRequest:             flagMemoryRequest,
+			Volumes:                   volCfg,
+			ExpandPVCs:                flagExpandPVCs,
+			RecreatePVCs:              flagRecreatePVCs,
+			HostPathUID:               flagHostPathUID,
+			HostPathGID:               flagHostPathGID,
 		}
 
 		logx.As().Info().
-			Int64("nodeId", inputs.Custom.NodeId).
-			Str("namespace", inputs.Custom.Namespace).
+			Int64("nodeId", custom.NodeId).
+			Str("namespace", custom.Namespace).
 			Msg("Installing consensus node")
 
-		// The PVC prompts run before the TUI starts. The steps delete only the PVCs confirmed here.
-		gates := pvcPromptGates{
-			recreate:     flagRecreatePVCs,
-			force:        force,
-			canConfirm:   prompt.CanConfirm(),
-			shouldPrompt: prompt.ShouldPrompt(force),
-			nodeId:       flagNodeId,
-			namespace:    flagNamespace,
+		runner := installRunner{
+			canConfirm:   prompt.CanConfirm,
+			shouldPrompt: prompt.ShouldPrompt,
+			confirm:      prompt.RunConfirm,
+			preview: func(c models.ConsensusNodeInputs) (pvcplan.Preview, error) {
+				ctx, cancel := context.WithTimeout(cmd.Context(), pvcLookupTimeout)
+				defer cancel()
+				return pvcplan.LoadPreview(ctx, pvcLookupInputs(c), pvcplan.DefaultProvider)
+			},
+			run: func(inputs models.UserInputs[models.ConsensusNodeInputs]) error {
+				ac, err := handler.ForAction(intent.Action)
+				if err != nil {
+					return err
+				}
+				return common.RunWorkflow(cmd.Context(), func() (*automa.Report, error) {
+					return ac.HandleIntent(cmd.Context(), intent, inputs)
+				})
+			},
 		}
-		confirmed, accepted, err := checkPVCPrompts(gates, func() (steps.ConsensusPVCPreview, error) {
-			ctx, cancel := context.WithTimeout(cmd.Context(), pvcLookupTimeout)
-			defer cancel()
-			return steps.PreviewConsensusPVCs(ctx, pvcLookupInputs(inputs.Custom), steps.DefaultConsensusPVCProvider)
-		}, prompt.RunConfirm)
-		if err != nil {
-			return err
-		}
-		inputs.Custom.ConfirmedPVCRemovals = confirmed
-		inputs.Custom.AcceptedUnmountedPVCs = accepted
-
-		ac, err := handler.ForAction(intent.Action)
-		if err != nil {
-			return err
-		}
-
-		if err := common.RunWorkflow(cmd.Context(), func() (*automa.Report, error) {
-			return ac.HandleIntent(cmd.Context(), intent, inputs)
-		}); err != nil {
+		if err := runner.install(force, custom); err != nil {
 			return err
 		}
 
 		logx.As().Info().
-			Int64("nodeId", inputs.Custom.NodeId).
+			Int64("nodeId", custom.NodeId).
 			Msg("Successfully installed consensus node")
 
 		// The node's ConsensusCapsule is created but does not start on its own: a
@@ -402,7 +386,7 @@ func (g pvcPromptGates) askRecreate() bool { return g.recreate && !g.force && g.
 // checkPVCPrompts does one PVC lookup and runs the PVC prompts. It returns the PVCs that
 // the user confirmed to delete and the PVCs the user accepted to leave unmounted.
 // #1360, #1471: without a prompt, the precheck step stops instead.
-func checkPVCPrompts(g pvcPromptGates, find func() (steps.ConsensusPVCPreview, error),
+func checkPVCPrompts(g pvcPromptGates, find func() (pvcplan.Preview, error),
 	confirm func(title, description string, defaultValue bool) (bool, error)) (confirmed, accepted []models.ConsensusPVCRef, err error) {
 	if !g.askRecreate() && !g.shouldPrompt {
 		return nil, nil, nil
@@ -429,9 +413,47 @@ func checkPVCPrompts(g pvcPromptGates, find func() (steps.ConsensusPVCPreview, e
 	return confirmed, accepted, nil
 }
 
+// installRunner holds the prompt, PVC lookup and workflow functions of install. Tests replace them.
+type installRunner struct {
+	canConfirm   func() bool
+	shouldPrompt func(force bool) bool
+	confirm      func(title, description string, defaultValue bool) (bool, error)
+	preview      func(custom models.ConsensusNodeInputs) (pvcplan.Preview, error)
+	run          func(inputs models.UserInputs[models.ConsensusNodeInputs]) error
+}
+
+// install runs the PVC prompts and then the workflow. The inputs carry --force,
+// --non-interactive and the prompt answers, which the PVC steps read.
+func (r installRunner) install(force bool, custom models.ConsensusNodeInputs) error {
+	// The PVC prompts run before the TUI starts. The steps delete only the PVCs confirmed here.
+	g := pvcPromptGates{
+		recreate:     custom.RecreatePVCs,
+		force:        force,
+		canConfirm:   r.canConfirm(),
+		shouldPrompt: r.shouldPrompt(force),
+		nodeId:       custom.NodeId,
+		namespace:    custom.Namespace,
+	}
+	confirmed, accepted, err := checkPVCPrompts(g, func() (pvcplan.Preview, error) { return r.preview(custom) }, r.confirm)
+	if err != nil {
+		return err
+	}
+	custom.ConfirmedPVCRemovals = confirmed
+	custom.AcceptedUnmountedPVCs = accepted
+	return r.run(models.UserInputs[models.ConsensusNodeInputs]{
+		Common: models.CommonInputs{
+			NodeType:         models.NodeTypeConsensus,
+			Force:            force,
+			NonInteractive:   ui.NonInteractive,
+			ExecutionOptions: *workflows.DefaultWorkflowExecutionOptions(),
+		},
+		Custom: custom,
+	})
+}
+
 // checkRecreatePVCs asks the user to confirm the PVCs that --recreate-pvcs deletes.
 // It returns the confirmed PVCs; the steps delete no other PVC.
-func checkRecreatePVCs(nodeId int64, namespace string, preview steps.ConsensusPVCPreview,
+func checkRecreatePVCs(nodeId int64, namespace string, preview pvcplan.Preview,
 	confirm func(title, description string, defaultValue bool) (bool, error)) ([]models.ConsensusPVCRef, error) {
 	if len(preview.Remove) == 0 {
 		return nil, nil
@@ -455,7 +477,7 @@ func checkRecreatePVCs(nodeId int64, namespace string, preview steps.ConsensusPV
 
 // checkUnmountedPVCs asks the user to confirm an install that does not mount kept PVCs
 // with data. It returns the accepted PVCs.
-func checkUnmountedPVCs(nodeId int64, preview steps.ConsensusPVCPreview,
+func checkUnmountedPVCs(nodeId int64, preview pvcplan.Preview,
 	confirm func(title, description string, defaultValue bool) (bool, error)) ([]models.ConsensusPVCRef, error) {
 	if len(preview.Unmounted) == 0 {
 		return nil, nil
