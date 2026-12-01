@@ -273,8 +273,11 @@ must not run after one failed.
 Before it changes anything, an interactive run lists the steps it will apply and asks to go on.
 `--force`, `--non-interactive` or a run without a terminal skips the question; with `--output json`
 in a terminal, pass `--force`. Ctrl-C at the question is a no. With `--all`, the walk stops if the
-plan changes from the steps confirmed. Workloads on the node restart during Kubernetes and Cilium
-steps.
+plan changes from the steps confirmed.
+
+Plan a maintenance window. A step to a new Kubernetes minor restarts every pod on the node, the
+block node included. Other steps restart only their own components. See
+[Downtime](../dev/cluster-upgrade.md#downtime).
 
 A run holds the `system` and `cluster` state locks from the first read to the end, so another
 command that changes the cluster fails at once with `<record> is being modified (held by pid N)`.

@@ -524,7 +524,8 @@ func kubeadmUpgradeApplyCommand(version string) string {
 
 // cordon stops new pods landing on the node while the kubelet and cri-o
 // restart. The node is not drained: on one node evicted pods have nowhere to
-// go, and the restarts keep running containers.
+// go. Running containers survive the restarts, except on a new cri-o minor:
+// cri-o then removes every pod as it starts, and the kubelet creates them again.
 func (h *kubeHop) cordon() automa.Builder {
 	return automa.NewStepBuilder().WithId("cordon-node").
 		WithPrepare(detail("cordoning the node...")).

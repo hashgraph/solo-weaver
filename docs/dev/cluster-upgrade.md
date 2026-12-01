@@ -23,14 +23,20 @@ changes anything.
 
 ### What it reads
 
-- **The state record and the catalog**, then **the probe**. With no kubeconfig, or when the API server does
-  not answer, the plan has one `not-observed` blocker that names the cause, and nothing is read from the
-  cluster. Without the probe, the cluster checker would hand back the recorded cluster and the plan would
-  come from the record.
-- **The live cluster and host:** the API server and kubelet versions, the container runtime, the node
-  count, the Cilium chart and agent, and every catalog chart's Helm release (version, chart name, status).
-- **The state record**, only to tell what went away: a chart whose release is gone keeps the identity it
-  was recorded with. Live values decide everything else.
+In this order:
+
+1. **The state record and the catalog.** The catalog gives the matrix. The record is used only in step 3.
+2. **The probe.** With no kubeconfig, or when the API server does not answer, the plan stops here. It has
+   one `not-observed` blocker that names the cause and no hops, and nothing is read from the cluster.
+3. **The live cluster and host:** the API server and kubelet versions, the container runtime, the node
+   count, the Cilium chart and agent, and every catalog chart's Helm release (version, chart name,
+   status). Live values decide the plan. The record only fills in a chart whose release is gone: it keeps
+   the identity it was recorded with.
+
+The probe comes before the cluster read because the cluster checker does not fail when it cannot read
+the cluster: it returns the recorded cluster instead. A plan built from that would show the versions of
+the last record, not what runs. The probe stops the plan first, so a plan always comes from the live
+cluster.
 
 A chart's *identity* is current when its release runs the chart the catalog manages (the last part of the
 catalog's chart reference, such as `prometheus-node-exporter`), and legacy when it runs another chart under
@@ -122,14 +128,46 @@ the defaults and minimums are listed versions, and two walks:
    runs on it, the Cilium steps of the ladder reach the default. This is how a cluster can start, so a
    valid matrix never leaves a cluster without a next hop.
 
-The first walk is not enough on its own. Take Cilium 1.18 (Kubernetes 1.30 to 1.33), 1.19 (1.35 only) and
-1.20 (1.33 to 1.36), with Kubernetes 1.33 to 1.36:
+The first walk is not enough on its own. Take this matrix, with Kubernetes 1.33 to 1.36 and 1.36 the
+default:
 
-- Cilium 1.20 runs on both minors of every Kubernetes step, so walk 1 passes.
-- A cluster on Kubernetes 1.33 with Cilium 1.18 must move Cilium before Kubernetes 1.34. Cilium moves one
-  minor at a time, and 1.19 does not run on 1.33, where the cluster still is. It has no next hop.
+| Cilium | Runs on Kubernetes | 1.33 | 1.34 | 1.35 | 1.36 |
+|---|---|---|---|---|---|
+| 1.18 | 1.30 to 1.33 | ✓ | | | |
+| 1.19 | 1.35 only | | | ✓ | |
+| 1.20 | 1.33 to 1.36 | ✓ | ✓ | ✓ | ✓ |
 
-Walk 2 catches it and names the start (the message, without its error-type prefixes):
+**Walk 1** asks, for each Kubernetes step, whether some Cilium runs on both minors. Cilium 1.20 does, so it
+passes:
+
+| Kubernetes step | Cilium on both minors | Walk 1 |
+|---|---|---|
+| 1.33 → 1.34 | 1.20 | pass |
+| 1.34 → 1.35 | 1.20 | pass |
+| 1.35 → 1.36 | 1.20 | pass |
+
+**Walk 2** starts from each Kubernetes minor below the default, with each Cilium that runs on it, and
+moves Cilium as the resolver does. Cilium moves one minor at a time, while the cluster is still on the
+Kubernetes minor it has. Before each Kubernetes step from k to k+1:
+
+```text
+Does the cluster's Cilium run on k+1?
+├── yes: no Cilium step. Take the Kubernetes step.
+└── no:  does the next Cilium minor run on k?
+         ├── yes: step Cilium to it, then ask again.
+         └── no:  no next hop. Validate fails.
+```
+
+| Start | Walk | Walk 2 |
+|---|---|---|
+| Kubernetes 1.33, Cilium 1.18 | 1.18 does not run on 1.34, and the next minor, 1.19, does not run on 1.33 | **fail** |
+| Kubernetes 1.33, Cilium 1.20 | 1.20 runs on 1.34, 1.35 and 1.36: Kubernetes steps only | pass |
+| Kubernetes 1.34, Cilium 1.20 | Kubernetes steps only | pass |
+| Kubernetes 1.35, Cilium 1.19 | 1.19 does not run on 1.36, and 1.20 runs on 1.35: Cilium 1.19 → 1.20, then Kubernetes 1.36 | pass |
+| Kubernetes 1.35, Cilium 1.20 | Kubernetes 1.36 | pass |
+
+The first start is a cluster that can exist and has no next hop, which walk 1 misses. Walk 2 names it
+(the message, without its error-type prefixes):
 
 ```text
 a cluster on Kubernetes 1.33 with Cilium 1.18 cannot reach Kubernetes 1.36,
@@ -162,8 +200,9 @@ see [catalog-updates.md](catalog-updates.md).
 Every step checks the live state first, so a re-run of a hop that stopped part way skips the steps already
 done. The done check looks only at versions, though: a hop killed after its versions moved but before its
 last steps is taken as done. A Kubernetes hop killed before its uncordon leaves the node cordoned (lift it
-with `kubectl uncordon`), and a Cilium hop killed after `cilium upgrade` does not check its settings again. No hop rolls back: Kubernetes cannot be downgraded, and going back on Cilium or a chart is
-a decision for a person. The failed step's hints say how.
+with `kubectl uncordon`), and a Cilium hop killed after `cilium upgrade` does not check its settings
+again. No hop rolls back: Kubernetes cannot be downgraded, and going back on Cilium or a chart is a
+decision for a person. The failed step's hints say how.
 
 | Executor | Locks it needs | Records | Entry inputs |
 |---|---|---|---|
@@ -172,10 +211,28 @@ a decision for a person. The failed step's hints say how.
 | Structural | `cluster` | `cluster.yaml` | `component`, `step`, `from`, `to` |
 | Charts | `cluster` | `cluster.yaml` | `component`, `step`, `charts`, and `kubernetes` for a coupled hop |
 
-Host binary versions are recorded by hashing the binaries, not from the hop's intent. Other commands check
-a binary against its recorded version, so a stale record makes them refuse it. A hop killed before
-`RecordState` leaves its records stale; a hop taken as done records nothing, and only Kubernetes hops
-record the Kubernetes binaries, so the record is fixed when a run reaches the target.
+**Host binary records.** `system.yaml` records the version of each host binary: kubeadm, kubelet,
+kubectl, cri-o and the cilium CLI. The version comes from hashing the binary on disk against the catalog,
+not from what the hop meant to install. Other commands trust this record: before they run kubeadm or
+cilium, `VerifyExecutables` hashes the binary and compares it with the recorded version, and refuses a
+binary that does not match.
+
+| How the hop ended | Host binaries in `system.yaml` |
+|---|---|
+| It worked | The new versions, written by `RecordState` |
+| A step failed | The versions on disk, hashed after the failure and written in the hop's entry |
+| It was killed (`kill -9`, power loss) after it swapped binaries and before `RecordState` | **Stale**: the versions from before the hop |
+
+A re-run does not fix a stale record by itself. The plan reads live versions, so a killed hop whose
+versions moved is taken as done and records nothing. The record is fixed by the next run that writes host
+binaries:
+
+- the next Kubernetes hop, which records kubeadm, kubelet, kubectl and cri-o (a Cilium hop records only
+  the cilium CLI);
+- a run at the target, which records every host binary (see [The command](#the-command)).
+
+So after a killed hop, run `kube cluster upgrade` until it reports the target. The upgrade itself checks
+each binary against the hop's version, not the record, so a stale record does not stop it.
 
 ### Cilium
 
@@ -221,7 +278,8 @@ latest catalog cri-o of the target minor.
 4. Cordon the node, with an annotation that marks the cordon as the hop's. There is no drain: on one node,
    evicted pods have nowhere to go.
 5. Stop the kubelet, then cri-o. Swap cri-o, the kubelet and kubectl. Start cri-o, restart the kubelet. A
-   configured pull-through cache gets its `registries.conf` back.
+   configured pull-through cache gets its `registries.conf` back. On a new minor, cri-o removes every pod
+   as it starts, and the kubelet creates them again (see [Downtime](#downtime)).
 6. Wait until the node, kubelet, runtime and control-plane pods run the target, and no kube-proxy
    DaemonSet exists.
 7. Lift the hop's cordon. An operator's cordon stays.
@@ -298,6 +356,26 @@ already at its target is skipped.
 
 **On failure:** the first failure stops the hop, with a `helm rollback` hint; charts already moved stay. A
 release left failed blocks the next plan (`release-not-deployed`) until it is rolled back or finished.
+
+## Downtime
+
+The upgrade runs in place, one hop at a time. The cluster is not shut down and the node is not drained:
+on one node there is nowhere to move pods. So a pod that a hop restarts is down until it runs again.
+
+| Hop | What restarts | Seen in the full-ladder UAT |
+|---|---|---|
+| Kubernetes, to a new minor (1.33 → 1.34) | **Every pod on the node, the block node included.** kubeadm restarts the control plane. Then cri-o starts on a new minor and removes every pod, and the kubelet creates them again. | Starting cri-o and the kubelet took 7.5 minutes |
+| Kubernetes, patch (1.33.4 → 1.33.13) | The control-plane pods, one at a time, so the API server is down for short spells. cri-o and the kubelet restart, but running containers keep running. | From stopping cri-o and the kubelet to a healthy node: about 20 seconds |
+| Cilium | The Cilium agent and operator. Traffic keeps flowing while the agent restarts, because the datapath stays loaded; a pod that starts meanwhile waits for the agent. | |
+| Structural, Charts | The chart's own pods. A node-exporter swap has no node metrics between its uninstall and its install. | |
+
+cri-o removes the pods because of its version file (`crio.version_file`, set in
+`pkg/software/crio_installer.go`). When cri-o starts and the file names another minor version, cri-o takes
+it as an upgrade and removes every pod sandbox. The kubelet then creates every pod again, the static
+control-plane pods included.
+
+A walk from Kubernetes 1.33 to 1.36 has three minor hops, so the block node restarts three times. Plan a
+maintenance window for the whole walk.
 
 ## The command
 
