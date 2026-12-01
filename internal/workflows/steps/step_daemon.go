@@ -673,10 +673,15 @@ func StopDaemonServiceStep() *automa.StepBuilder {
 						})))
 			}
 
+			var meta map[string]string
 			running, err := pkgos.IsServiceRunning(ctx, daemonServiceName)
 			if err != nil {
 				logx.As().Warn().Err(err).Msgf(
-					"could not confirm %s stopped; systemd reported the stop job done", daemonServiceName)
+					"could not confirm %s stopped; the stop returned no error", daemonServiceName)
+				meta = map[string]string{
+					models.ReportMetaWarning: "could not confirm " + daemonServiceName + " stopped: " +
+						doctor.OperatorMessage(err) + ". Check: sudo systemctl status " + daemonServiceName,
+				}
 			}
 			if running {
 				return automa.StepFailureReport(stp.Id(),
@@ -688,7 +693,7 @@ func StopDaemonServiceStep() *automa.StepBuilder {
 			}
 
 			logx.As().Info().Msgf("Service %s stopped", daemonServiceName)
-			return automa.StepSuccessReport(stp.Id())
+			return automa.StepSuccessReport(stp.Id(), automa.WithMetadata(meta))
 		}).
 		WithPrepare(func(ctx context.Context, stp automa.Step) (context.Context, error) {
 			notify.As().StepStart(ctx, stp, "Stopping solo-provisioner-daemon systemd service")

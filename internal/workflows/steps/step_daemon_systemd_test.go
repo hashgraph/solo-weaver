@@ -272,6 +272,12 @@ func TestStopDaemonServiceStep_WarnsWhenTheStoppedStateCannotBeConfirmed(t *test
 	warns := warnLines(logs)
 	require.Len(t, warns, 1, "%s", logs.String())
 	assert.Contains(t, warns[0], "could not confirm solo-provisioner-daemon stopped")
+
+	summary := report.Metadata[models.ReportMetaWarning]
+	assert.Contains(t, summary, "could not confirm solo-provisioner-daemon stopped")
+	assert.Contains(t, summary, "timed out waiting for systemd")
+	assert.Contains(t, summary, "sudo systemctl status solo-provisioner-daemon")
+	assert.NotContains(t, summary, "{reason:")
 }
 
 func TestRestartDaemonServiceStep_WarnsWhenTheStateCannotBeRead(t *testing.T) {

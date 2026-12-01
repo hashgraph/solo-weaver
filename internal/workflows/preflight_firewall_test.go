@@ -13,6 +13,7 @@ import (
 
 	"github.com/automa-saga/automa"
 	"github.com/automa-saga/logx"
+	"github.com/hashgraph/solo-weaver/pkg/models"
 	"github.com/rs/zerolog"
 	"github.com/stretchr/testify/require"
 )
@@ -85,7 +86,10 @@ func TestCheckFirewallManagersStep_PassesWhenSystemdUnreachable(t *testing.T) {
 	// No systemd on containerized test hosts; must not block the install.
 	require.NoError(t, report.Error)
 	require.Equal(t, automa.StatusSuccess, report.Status)
-	require.Empty(t, report.Metadata)
+	for _, unit := range reportedUnitOrder {
+		require.NotContains(t, report.Metadata, unit, "nothing was detected")
+	}
+	require.Contains(t, report.Metadata[models.ReportMetaWarning], "incomplete")
 }
 
 func TestCheckFirewallManagersStep_IgnoresUfwWithDisabledRuleset(t *testing.T) {
@@ -360,6 +364,13 @@ func TestCheckFirewallManagersStep_WarnsOnceWhenUnitsCannotBeChecked(t *testing.
 		require.Contains(t, warns[0], unit)
 	}
 	require.Contains(t, warns[0], "incomplete")
+
+	summary := report.Metadata[models.ReportMetaWarning]
+	require.Contains(t, summary, "firewall-manager check is incomplete")
+	require.Contains(t, summary, "timed out waiting for systemd", "the summary says why")
+	for _, unit := range reportedUnitOrder {
+		require.Contains(t, summary, unit)
+	}
 }
 
 func TestCheckFirewallManagersStep_WarnNamesOnlyTheUnitsNotChecked(t *testing.T) {
@@ -382,9 +393,10 @@ func TestCheckFirewallManagersStep_WarnNamesOnlyTheUnitsNotChecked(t *testing.T)
 func TestCheckFirewallManagersStep_NoWarnWhenEveryUnitIsChecked(t *testing.T) {
 	logs := captureLogs(t)
 
-	executeFirewallManagersStep(t, func(context.Context, string) (bool, bool, error) {
+	report := executeFirewallManagersStep(t, func(context.Context, string) (bool, bool, error) {
 		return false, false, nil
 	})
 
 	require.Empty(t, warnLines(logs))
+	require.Empty(t, report.Metadata[models.ReportMetaWarning])
 }
