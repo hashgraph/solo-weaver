@@ -58,3 +58,21 @@ func TestExperimentalReadyIn(t *testing.T) {
 		})
 	}
 }
+
+// MaturityOf follows the spec in force at the activation version, not the last declared
+// spec, so a future spec cannot make a command look GA while the gate still says off.
+func TestMaturityIn_UsesSpecInForce(t *testing.T) {
+	const f gatekit.Feature = "F"
+	reg := gatekit.Registry{
+		f: {Specs: gatekit.VersionedSpecs{
+			{ActiveFrom: 1, Default: true, Maturity: gatekit.Alpha},
+			{ActiveFrom: 2, Default: true, Maturity: gatekit.GA},
+		}},
+		"Future": {Specs: gatekit.VersionedSpecs{{ActiveFrom: 5, Default: true, Maturity: gatekit.GA}}},
+	}
+
+	require.Equal(t, gatekit.Alpha, maturityIn(reg, f, 1), "future GA spec must not apply yet")
+	require.Equal(t, gatekit.GA, maturityIn(reg, f, 2))
+	require.Equal(t, gatekit.Alpha, maturityIn(reg, "Future", 1), "nothing active yet is dormant Alpha")
+	require.Equal(t, gatekit.Maturity(""), maturityIn(reg, "Nope", 1), "unknown feature")
+}

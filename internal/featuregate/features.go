@@ -34,16 +34,27 @@ const (
 	// SelfUpgrade                gatekit.Feature = "SelfUpgrade"
 )
 
-// MaturityOf returns the declared maturity of a feature — the maturity of its
-// latest spec — or empty if the feature is not in the catalog. It is static
-// (registry-derived), so command/flag labelling can read it without building a
-// gate.
+// MaturityOf returns the maturity of the spec in force at CurrentActivationVersion — the
+// last spec with ActiveFrom <= current, the same rule gatekit resolves Enabled by — or
+// empty if the feature is not in the catalog. A feature whose specs are all in the future
+// is reported Alpha (dormant), so its command stays hidden and refused until it activates.
+// It is static (registry-derived), so labelling can read it without building a gate.
 func MaturityOf(f gatekit.Feature) gatekit.Maturity {
-	def, ok := Catalog()[f]
+	return maturityIn(Catalog(), f, CurrentActivationVersion)
+}
+
+func maturityIn(reg gatekit.Registry, f gatekit.Feature, v gatekit.Activation) gatekit.Maturity {
+	def, ok := reg[f]
 	if !ok || len(def.Specs) == 0 {
 		return ""
 	}
-	return def.Specs[len(def.Specs)-1].Maturity
+	m := gatekit.Alpha // nothing active yet
+	for _, s := range def.Specs {
+		if s.ActiveFrom <= v {
+			m = s.Maturity
+		}
+	}
+	return m
 }
 
 // CurrentActivationVersion is the activation version in force for this binary —
