@@ -40,15 +40,7 @@ const (
 	VerifyBlockNodeReachableStepId   = "verify-block-node-reachable"
 )
 
-// SetupBlockNode sets up the block node on the cluster.
-//
-// Weaver still owns the host-level prerequisites — the hedera owner, storage
-// directories, namespace, and PVs — but the block-node workload is now deployed
-// through solo-operator (#1319): weaver ensures the Orbit the HelmCapsule needs,
-// applies a HelmCapsule (component: block-node) carrying the rendered chart
-// values, and waits for the operator to reconcile it to Ready, instead of driving
-// the Helm SDK directly. The install guard (PrecheckBlockNodeNotInstalled) lives
-// in the install handler's preflight, mirroring the consensus-node install.
+// SetupBlockNode prepares the host (owner, storage, namespace, PVs) and deploys the block node through solo-operator (#1319).
 func SetupBlockNode(inputs models.BlockNodeInputs) *automa.WorkflowBuilder {
 	blockNodeManagerProvider := newBlockNodeManagerProvider(inputs)
 
@@ -211,20 +203,7 @@ func UninstallBlockNode(inputs models.BlockNodeInputs) *automa.WorkflowBuilder {
 	)
 }
 
-// uninstallBlockNode removes the block node workload, supporting both deployment
-// models (#1319):
-//
-//   - Operator-managed (new installs): a HelmCapsule CR owns the release. Delete
-//     the CR and let solo-operator uninstall the underlying Helm release via its
-//     finalizer. Deleting the CR — not running helm uninstall ourselves — is what
-//     keeps weaver from fighting the operator's reconcile.
-//   - Legacy weaver-helm-managed (pre-#1319 installs on existing clusters): no CR
-//     exists. Fall back to a direct Helm uninstall.
-//
-// Both paths are disk-safe — neither touches PVs/PVCs or on-disk data; storage
-// teardown stays a separate, explicit step gated on --with-reset / --purge-storage.
-// Both are idempotent: a missing CR falls through to the Helm path, and a missing
-// Helm release is a no-op.
+// uninstallBlockNode deletes the HelmCapsule (the operator uninstalls the release), or helm-uninstalls a legacy release. PVs and PVCs stay.
 func uninstallBlockNode(
 	inputs models.BlockNodeInputs,
 	getManager func() (*blocknode.Manager, error),
@@ -323,37 +302,17 @@ func waitForBlockNode(getManager func() (*blocknode.Manager, error)) automa.Buil
 		})
 }
 
-// UpgradeBlockNode applies the block node's desired state through solo-operator
-// (#1319): it patches the HelmCapsule with the requested chart version and
-// freshly-rendered values (server-side apply) and waits for the operator to
-// reconcile the release to Ready. One flow serves both `block node upgrade` (new
-// chart version) and `block node reconfigure` (same version, changed values) — the
-// operator upgrades the release whenever the chart spec or values hash changes.
-//
-// A legacy Helm release with no HelmCapsule is adopted in place.
-//
-// It replaces the former direct `helm upgrade`: there is no Cilium #619
-// Service-delete workaround (the operator owns the Services) and no imperative
-// post-upgrade scale-down — `--no-scale-up` is expressed declaratively as
-// replicaCount: 0 in the rendered values (see Manager.ComputeValues).
-//
-// NOTE: the legacy breaking-chart-change storage migration (BuildMigrationWorkflow)
-// is not yet re-homed onto this path; storage migrations that must run before a
-// breaking chart upgrade are tracked as follow-up work.
+// UpgradeBlockNode applies the capsule for both upgrade and reconfigure, adopting a legacy Helm release in place.
 func UpgradeBlockNode(inputs models.BlockNodeInputs) *automa.WorkflowBuilder {
 	blockNodeManagerProvider := newBlockNodeManagerProvider(inputs)
 
-	// Service-shape guard (#619): record the deployed Service shape before the patch,
-	// and after the operator reconciles, restart Cilium if the shape changed so the
-	// dropped spec.type transition does not blackhole the LoadBalancer.
+	// Restart Cilium if the Service shape changed (#619).
 	recordShape, healCilium := BlockNodeServiceShapeGuard(inputs, DefaultCapsuleKubeProvider)
 
 	return automa.NewWorkflowBuilder().WithId(UpgradeBlockNodeStepId).Steps(slices.Concat(
 		[]automa.Builder{
 			EnsureHederaOwnerStep(),
-			// Breaking-boundary storage prep: create the PV/PVCs for any optional storage
-			// a newer chart version requires, before the capsule patch renders the chart
-			// against them. No-op when the upgrade crosses no such boundary.
+			// Create PV/PVCs for storage a newer chart requires; no-op without such a boundary.
 			EnsureBlockNodeStorageMigrations(inputs),
 			recordShape,
 		},
@@ -375,14 +334,7 @@ func UpgradeBlockNode(inputs models.BlockNodeInputs) *automa.WorkflowBuilder {
 		})
 }
 
-// EnsureBlockNodeStorageMigrations creates the PV/PVCs for any optional storage a
-// newer chart version requires before an operator upgrade patches the HelmCapsule
-// (#1319). Weaver owns the PVs (existingClaim model), so a volume a breaking chart
-// boundary introduces must exist before the operator renders the chart against it.
-// It builds and runs the storage-prep workflow at execute time (the applicable set
-// depends on the deployed vs target version) and is a no-op when the upgrade crosses
-// no such boundary. It does NOT move the chart — that is the capsule patch that
-// follows.
+// EnsureBlockNodeStorageMigrations creates the PV/PVCs a newer chart needs before the capsule is applied; no-op otherwise.
 func EnsureBlockNodeStorageMigrations(inputs models.BlockNodeInputs) automa.Builder {
 	managerProvider := newBlockNodeManagerProvider(inputs)
 	return automa.NewStepBuilder().WithId(EnsureStorageMigrationsStepId).
@@ -544,11 +496,7 @@ func PurgeBlockNodeStorage(inputs models.BlockNodeInputs) *automa.WorkflowBuilde
 		})
 }
 
-// setBlockNodeReplicas scales the block node, choosing the mechanism by deployment
-// model (#1319). When a HelmCapsule CR owns the block node it re-applies the
-// capsule with the appropriate replicaCount (0 when scaledDown, chart default
-// otherwise) so the change survives the operator's reconcile; a legacy,
-// weaver-helm-managed release is scaled directly via the StatefulSet.
+// setBlockNodeReplicas re-applies the capsule with the new replicaCount, or scales the StatefulSet of a legacy release.
 func setBlockNodeReplicas(ctx context.Context, inputs models.BlockNodeInputs, manager *blocknode.Manager, kc CapsuleKubeClient, scaledDown bool) error {
 	apiVersion := kube.SoloOperatorGroup + "/" + kube.SoloOperatorVersion
 	name := blockNodeCapsuleName(inputs)
@@ -567,10 +515,7 @@ func setBlockNodeReplicas(ctx context.Context, inputs models.BlockNodeInputs, ma
 		return manager.ScaleStatefulSet(ctx, replicas)
 	}
 
-	// Operator-managed: scale declaratively by toggling replicaCount on the deployed
-	// values and re-applying. This is a read-modify-write of the live spec.values —
-	// it preserves every other deployed value (operator customizations included) and
-	// does NOT re-render config, so a reset/scale never doubles as a reconfigure.
+	// Read-modify-write of the live spec.values: keeps other values and does not re-render config.
 	deployed, _, err := kc.GetResourceNestedMap(ctx, apiVersion, string(kube.KindHelmCapsule), inputs.Namespace, name, "spec", "values")
 	if err != nil {
 		return err
@@ -594,10 +539,7 @@ func setBlockNodeReplicas(ctx context.Context, inputs models.BlockNodeInputs, ma
 	return kc.ApplyTyped(ctx, capsule)
 }
 
-// scaleDownBlockNode scales the block node to 0 replicas, dual-model: a HelmCapsule
-// re-apply with replicaCount: 0 for operator-managed nodes, or a direct StatefulSet
-// scale for a legacy release (see setBlockNodeReplicas). stepId is a parameter so a
-// workflow that scales down in more than one place does not collide on the id.
+// scaleDownBlockNode scales to 0; stepId avoids id collisions when used twice in a workflow.
 func scaleDownBlockNode(inputs models.BlockNodeInputs, getManager func() (*blocknode.Manager, error), capsuleProvider CapsuleKubeProvider, stepId string) automa.Builder {
 	return automa.NewStepBuilder().WithId(stepId).
 		WithExecute(func(ctx context.Context, stp automa.Step) *automa.Report {

@@ -22,9 +22,7 @@ func (m *Manager) UninstallChart(ctx context.Context) error {
 	return m.helmManager.UninstallChart(m.blockNodeInputs.Release, m.blockNodeInputs.Namespace)
 }
 
-// IsInstalled reports whether a Helm release for this block node currently
-// exists. It lets the uninstall step treat a missing legacy release as a no-op
-// (idempotent uninstall) rather than erroring on a "release: not found".
+// IsInstalled reports whether a Helm release exists, so uninstall of a missing legacy release is a no-op.
 func (m *Manager) IsInstalled() (bool, error) {
 	return m.helmManager.IsInstalled(m.blockNodeInputs.Release, m.blockNodeInputs.Namespace)
 }

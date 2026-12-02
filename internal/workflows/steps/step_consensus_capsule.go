@@ -165,12 +165,7 @@ func EnsureOrbit(inputs models.ConsensusNodeInputs, provider CapsuleKubeProvider
 				live := state.ConsensusOrbitStateFromSpec(spec)
 				desired := DesiredOrbitState(inputs)
 
-				// Per-field reconciliation (#1319): a field the live Orbit already holds
-				// with a non-empty value that differs is a real conflict between two
-				// installs sharing the Orbit; empty live fields are "not yet set" and get
-				// filled in. This lets a block node install create a minimal Orbit and a
-				// later consensus install adopt it (updating ledgerId/chainId/etc.), while
-				// still refusing two installs that disagree on a value one already set.
+				// A non-empty live value that differs is a conflict; empty live fields are filled in (#1319).
 				if conflicts := desired.Conflicts(live); len(conflicts) > 0 {
 					parts := make([]string, 0, len(conflicts))
 					for _, d := range conflicts {

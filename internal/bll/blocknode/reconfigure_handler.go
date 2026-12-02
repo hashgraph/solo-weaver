@@ -109,13 +109,7 @@ func (h *ReconfigureHandler) BuildWorkflow(
 
 	stepList := append(steps.OperatorPrechecks(steps.BlockNodeCRDs...), networkSteps...)
 
-	// UpgradeBlockNode patches the HelmCapsule with the freshly-rendered values at
-	// the deployed chart version; the operator reconciles the release whenever the
-	// values hash changes, which rolls the pod to pick up config changes. So there
-	// is no separate rollout-restart step (the operator owns the rollout), and
-	// --no-scale-up is handled declaratively via replicaCount: 0 in the values
-	// (ComputeValues). --no-restart cannot be honored under the operator model: any
-	// values change triggers a reconcile; the flag is accepted but has no effect.
+	// The operator rolls the pod on a values change, so there is no restart step; --no-restart has no effect.
 	var workflowId string
 	switch {
 	case plan.recreate:

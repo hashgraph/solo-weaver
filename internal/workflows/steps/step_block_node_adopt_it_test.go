@@ -152,12 +152,10 @@ func TestUpgradeBlockNode_AdoptsLegacyHelmRelease(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, string(operatorv1alpha1.PhaseSucceeded), phase)
 
-	kept, err := kc.GetResourceNestedString(ctx, kube.SoloOperatorAPIVersion, string(kube.KindHelmCapsule), inputs.Namespace, name, "spec", "values", "podAnnotations", legacyOnlyAnnotation)
-	require.NoError(t, err)
-	assert.Equal(t, "kept", kept, "--reuse-values must carry the legacy release's values into the capsule")
-
 	after, err := hm.GetRelease(inputs.Release, inputs.Namespace)
 	require.NoError(t, err)
+	annotations, _ := after.Config["podAnnotations"].(map[string]any)
+	assert.Equal(t, "kept", annotations[legacyOnlyAnnotation], "valuesMode Reuse must carry the legacy release's values into the upgrade")
 	assert.Equal(t, release.StatusDeployed, after.Info.Status)
 	assert.Greater(t, after.Version, before.Version, "adoption must upgrade the release, not reinstall it")
 	assert.Equal(t, before.Info.FirstDeployed.Unix(), after.Info.FirstDeployed.Unix(), "adoption must not reinstall the release")

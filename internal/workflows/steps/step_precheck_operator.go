@@ -49,9 +49,7 @@ var ConsensusNodeCRDs = []string{
 	"networkupgradeexecutes",
 }
 
-// BlockNodeCRDs lists the solo-operator CRDs required for the operator-driven
-// block node lifecycle (#1319): the cluster-scoped Orbit the HelmCapsule
-// references, and the HelmCapsule itself (component: block-node).
+// BlockNodeCRDs are the solo-operator CRDs the block node needs: Orbit and HelmCapsule.
 var BlockNodeCRDs = []string{
 	"orbits",
 	"helmcapsules",

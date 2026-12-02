@@ -28,11 +28,7 @@ import (
 	"sigs.k8s.io/yaml"
 )
 
-// Block-node operator-driven lifecycle steps. These mirror the consensus-node
-// capsule steps (step_consensus_capsule.go) but target a generic HelmCapsule with
-// component=block-node: the operator runs the upstream block-node-server chart
-// server-side instead of weaver driving the Helm SDK directly (#1319). They share
-// this package's CapsuleKubeClient / CapsuleKubeProvider with the consensus steps.
+// Block-node steps that drive a HelmCapsule instead of the Helm SDK (#1319).
 const (
 	PrecheckBlockNodeStepId            = "precheck-block-node"
 	EnsureBlockNodeOrbitStepId         = "ensure-block-node-orbit"
@@ -50,32 +46,19 @@ const (
 	ciliumRolloutTimeout = 5 * time.Minute
 )
 
-// blockNodeCapsuleReadyPollInterval is how often WaitForBlockNodeCapsuleReady
-// re-reads the HelmCapsule status while waiting for it to become Ready.
 var blockNodeCapsuleReadyPollInterval = 5 * time.Second
 
-// blockNodeCapsuleName is the HelmCapsule (and Helm release) name for a block
-// node. It is the operator-supplied release name, falling back to "block-node"
-// — the name used throughout the solo-operator examples.
+// blockNodeCapsuleName is the HelmCapsule and Helm release name; defaults to "block-node".
 func blockNodeCapsuleName(inputs models.BlockNodeInputs) string {
 	return valueOrDefault(inputs.Release, "block-node")
 }
 
-// blockNodeOrbitName is the cluster-scoped Orbit the block node's HelmCapsule
-// references. HelmCapsule.orbitRef is required by the CRD even though the
-// block-node component injects nothing from the Orbit topology. Weaver ensures
-// its own Orbit named after the block node's namespace, matching the consensus
-// convention of one Orbit per namespace.
+// blockNodeOrbitName is the cluster-scoped Orbit the capsule references, one per namespace.
 func blockNodeOrbitName(inputs models.BlockNodeInputs) string {
 	return inputs.Namespace
 }
 
-// splitBlockNodeChart resolves the HelmChartSpec repo + chart name from the
-// block node inputs. The operator needs the repository and the chart name as
-// separate fields, whereas weaver's Chart field may carry the whole reference
-// (e.g. "oci://ghcr.io/hiero-ledger/hiero-block-node/block-node-server"). When
-// ChartName is set it is authoritative and Chart is the bare repo; otherwise the
-// last path segment of Chart is taken as the chart name.
+// splitBlockNodeChart splits inputs into the capsule's chart repo and name; ChartName wins over Chart's last segment.
 func splitBlockNodeChart(inputs models.BlockNodeInputs) (repo, chart string) {
 	ref := strings.TrimSpace(inputs.Chart)
 	if name := strings.TrimSpace(inputs.ChartName); name != "" {
@@ -87,9 +70,7 @@ func splitBlockNodeChart(inputs models.BlockNodeInputs) (repo, chart string) {
 	return ref, ref
 }
 
-// resolveCapsuleTimeout picks the operator-supplied --timeout for the Helm
-// install/upgrade the operator runs, falling back to the Helm CLI default (5m)
-// when unset — the same budget the Helm-SDK path used.
+// resolveCapsuleTimeout is --timeout, or the Helm default of 5m.
 func resolveCapsuleTimeout(inputs models.BlockNodeInputs) time.Duration {
 	if inputs.Timeout > 0 {
 		return inputs.Timeout
@@ -97,11 +78,7 @@ func resolveCapsuleTimeout(inputs models.BlockNodeInputs) time.Duration {
 	return 5 * time.Minute
 }
 
-// buildBlockNodeHelmCapsule assembles the HelmCapsule CR from the block node
-// inputs and the fully-rendered Helm values (YAML). The values are the single
-// source of truth already produced by blocknode.Manager.ComputeValues, converted
-// here to JSON for spec.values (which the operator merges last, over any
-// auto-injected or ValuesFrom values).
+// buildBlockNodeHelmCapsule builds the HelmCapsule from inputs and the rendered values YAML.
 func buildBlockNodeHelmCapsule(inputs models.BlockNodeInputs, valuesYAML []byte) (*operatorv1alpha1.HelmCapsule, error) {
 	repo, chart := splitBlockNodeChart(inputs)
 	component := operatorv1alpha1.HelmComponentBlockNode
@@ -115,12 +92,11 @@ func buildBlockNodeHelmCapsule(inputs models.BlockNodeInputs, valuesYAML []byte)
 		ReleaseName: blockNodeCapsuleName(inputs),
 		Component:   &component,
 		OrbitRef:    &corev1.LocalObjectReference{Name: blockNodeOrbitName(inputs)},
-		// Mirror the one-shot Helm-SDK options weaver used: atomic rollback on a
-		// failed install/upgrade, waiting for resources to become ready, within the
-		// --timeout budget. The operator still reconciles continuously afterwards.
-		Atomic:  true,
-		Wait:    true,
-		Timeout: &metav1.Duration{Duration: resolveCapsuleTimeout(inputs)},
+		// Same options as the old Helm SDK call; maxAttempts 1 stops operator retries after a failure.
+		Atomic:      true,
+		Wait:        true,
+		MaxAttempts: 1,
+		Timeout:     &metav1.Duration{Duration: resolveCapsuleTimeout(inputs)},
 	}
 
 	if len(valuesYAML) > 0 {
@@ -137,16 +113,20 @@ func buildBlockNodeHelmCapsule(inputs models.BlockNodeInputs, valuesYAML []byte)
 			Kind:       string(kube.KindHelmCapsule),
 		},
 		ObjectMeta: metav1.ObjectMeta{
-			Name:      blockNodeCapsuleName(inputs),
-			Namespace: inputs.Namespace,
+			Name:        blockNodeCapsuleName(inputs),
+			Namespace:   inputs.Namespace,
+			Annotations: freshRetryAnnotation(),
 		},
 		Spec: spec,
 	}, nil
 }
 
-// PrecheckBlockNode is the CR-model install guard (#1319): it fails when the
-// block node's HelmCapsule already exists, unless --force is set (re-apply path).
-// Mirrors PrecheckConsensusNotInstalled.
+// freshRetryAnnotation makes each apply a new attempt, so a re-run after a failure is not stuck on exhausted retries.
+func freshRetryAnnotation() map[string]string {
+	return map[string]string{operatorv1alpha1.HelmCapsuleRetryAnnotation: time.Now().UTC().Format(time.RFC3339Nano)}
+}
+
+// PrecheckBlockNode fails when the HelmCapsule already exists, unless --force.
 func PrecheckBlockNode(inputs models.BlockNodeInputs, force bool, provider CapsuleKubeProvider) automa.Builder {
 	return automa.NewStepBuilder().WithId(PrecheckBlockNodeStepId).
 		WithExecute(func(ctx context.Context, stp automa.Step) *automa.Report {
@@ -195,23 +175,7 @@ func PrecheckBlockNode(inputs models.BlockNodeInputs, force bool, provider Capsu
 		})
 }
 
-// blockNodeLedgerId is the ledger id a block-node-created Orbit carries; the Orbit CRD requires one.
-func blockNodeLedgerId(profile string) string {
-	switch profile {
-	case models.ProfileMainnet:
-		return "0x00"
-	case models.ProfilePreviewnet:
-		return "0x02"
-	default:
-		return "0x01"
-	}
-}
-
-// EnsureBlockNodeOrbit creates the cluster-scoped Orbit the block node's
-// HelmCapsule references, if it does not already exist. HelmCapsule.orbitRef is
-// required by the CRD; the block-node component injects nothing from the Orbit,
-// so the Orbit carries only the ledger id the CRD requires. An existing Orbit (e.g.
-// one a consensus node created) is reused unchanged.
+// EnsureBlockNodeOrbit creates the empty Orbit the capsule references; an existing Orbit is reused.
 func EnsureBlockNodeOrbit(inputs models.BlockNodeInputs, provider CapsuleKubeProvider) automa.Builder {
 	return automa.NewStepBuilder().WithId(EnsureBlockNodeOrbitStepId).
 		WithExecute(func(ctx context.Context, stp automa.Step) *automa.Report {
@@ -247,13 +211,6 @@ func EnsureBlockNodeOrbit(inputs models.BlockNodeInputs, provider CapsuleKubePro
 					Kind:       string(kube.KindOrbit),
 				},
 				ObjectMeta: metav1.ObjectMeta{Name: orbitName},
-				Spec: operatorv1alpha1.OrbitSpec{
-					Consensus: operatorv1alpha1.OrbitConsensus{
-						Genesis: operatorv1alpha1.OrbitGenesis{
-							AddressBook: operatorv1alpha1.OrbitAddressBook{LedgerId: blockNodeLedgerId(inputs.Profile)},
-						},
-					},
-				},
 			}
 
 			if err := kc.ApplyTyped(ctx, orbit); err != nil {
@@ -281,17 +238,8 @@ func EnsureBlockNodeOrbit(inputs models.BlockNodeInputs, provider CapsuleKubePro
 		})
 }
 
-// CreateBlockNodeCapsule applies the block node's HelmCapsule CR via server-side
-// apply. valuesFn renders the full chart values (blocknode.Manager.ComputeValues)
-// at execute time — deferred because the values come from a lazily-built manager
-// that needs a cluster client. This replaces the direct helm install/upgrade the
-// Helm-SDK path performed; the operator reconciles the release from the CR.
-//
-// reuseValues implements --reuse-values under the operator model: when true, the
-// freshly-rendered values are deep-merged on top of the deployed spec.values
-// (weaver-managed keys win, operator extras persist); when false, only the fresh
-// render is applied. Install passes false; upgrade/reconfigure pass the flag.
-// legacy returns the Helm release a capsule adopts (nil when none); restore records the pre-apply spec.
+// CreateBlockNodeCapsule applies the HelmCapsule; reuseValues picks valuesMode Reuse over Reset.
+// legacy returns the Helm release being adopted; restore records the pre-apply spec.
 func CreateBlockNodeCapsule(inputs models.BlockNodeInputs, valuesFn func(context.Context) ([]byte, error), reuseValues bool, legacy func() (*release.Release, error), restore *blockNodeCapsuleRestore, provider CapsuleKubeProvider) automa.Builder {
 	return automa.NewStepBuilder().WithId(CreateBlockNodeCapsuleStepId).
 		WithExecute(func(ctx context.Context, stp automa.Step) *automa.Report {
@@ -323,32 +271,7 @@ func CreateBlockNodeCapsule(inputs models.BlockNodeInputs, valuesFn func(context
 				restore.spec, restore.captured = previous, true
 			}
 
-			// --reuse-values: deep-merge the fresh render on top of the deployed
-			// spec.values so operator-set values that weaver does not render are
-			// preserved across upgrade/reconfigure (the operator-model equivalent of
-			// helm --reuse-values). --no-reuse-values skips this and applies only the
-			// fresh render.
-			if reuseValues && previous != nil && previous.Values != nil {
-				deployedYAML, merr := yaml.JSONToYAML(previous.Values.Raw)
-				if merr != nil {
-					return automa.StepFailureReport(stp.Id(), automa.WithError(errx.Decorate(
-						errorx.InternalError.Wrap(merr, "failed to read deployed values for --reuse-values"),
-						reasons.Internal, "Re-run with --no-reuse-values")))
-				}
-				valuesYAML, err = blocknode.MergeDeployedValues(deployedYAML, valuesYAML)
-				if err != nil {
-					return automa.StepFailureReport(stp.Id(), automa.WithError(errx.Decorate(
-						errorx.IllegalState.Wrap(err, "failed to merge deployed values for --reuse-values"),
-						reasons.InvalidArgument, "Re-run with --no-reuse-values")))
-				}
-			}
-
-			// --no-restart (reconfigure only): preserve the deployed config-hash so the
-			// freshly-computed values don't change the pod template and the operator does
-			// not roll the pod. ComputeValues always injects a fresh hash; here we read the
-			// hash on the live CR and substitute it (empty when none is deployed yet, which
-			// removes the annotation to match a never-hashed pod). Install and upgrade never
-			// set NoRestart, so this is inert for them.
+			// --no-restart: keep the deployed config-hash so the pod template does not change.
 			if inputs.NoRestart {
 				apiVersion := kube.SoloOperatorAPIVersion
 				name := blockNodeCapsuleName(inputs)
@@ -367,6 +290,11 @@ func CreateBlockNodeCapsule(inputs models.BlockNodeInputs, valuesFn func(context
 				return automa.StepFailureReport(stp.Id(), automa.WithError(errx.Decorate(
 					err, reasons.InvalidArgument,
 					"Check the rendered block node values and --chart-repo/--chart-version")))
+			}
+
+			capsule.Spec.ValuesMode = operatorv1alpha1.HelmValuesModeReset
+			if reuseValues {
+				capsule.Spec.ValuesMode = operatorv1alpha1.HelmValuesModeReuse
 			}
 
 			if err := kc.ApplyTyped(ctx, capsule); err != nil {
@@ -394,14 +322,13 @@ func CreateBlockNodeCapsule(inputs models.BlockNodeInputs, valuesFn func(context
 		})
 }
 
-// getBlockNodeCapsule reads the whole HelmCapsule in one GET; nil when it does not exist.
+// getBlockNodeCapsule reads the whole HelmCapsule in one GET; nil when absent.
 func getBlockNodeCapsule(ctx context.Context, kc CapsuleKubeClient, inputs models.BlockNodeInputs) (map[string]any, error) {
 	obj, _, err := kc.GetResourceNestedMap(ctx, kube.SoloOperatorAPIVersion, string(kube.KindHelmCapsule), inputs.Namespace, blockNodeCapsuleName(inputs))
 	return obj, err
 }
 
-// previousBlockNodeCapsuleSpec is the spec the block node runs before this apply: the live
-// HelmCapsule's, or one rebuilt from the legacy Helm release it adopts. nil when nothing is deployed.
+// previousBlockNodeCapsuleSpec is the live capsule's spec, or one rebuilt from the legacy release; nil if neither.
 func previousBlockNodeCapsuleSpec(ctx context.Context, kc CapsuleKubeClient, inputs models.BlockNodeInputs, legacy func() (*release.Release, error)) (*operatorv1alpha1.HelmCapsuleSpec, error) {
 	capsule, err := getBlockNodeCapsule(ctx, kc, inputs)
 	if err != nil {
@@ -439,14 +366,13 @@ func previousBlockNodeCapsuleSpec(ctx context.Context, kc CapsuleKubeClient, inp
 	return &adopted.Spec, nil
 }
 
-// blockNodeCapsuleRestore carries the pre-apply spec from CreateBlockNodeCapsule to WaitForBlockNodeCapsuleReady.
+// blockNodeCapsuleRestore passes the pre-apply spec from Create to Wait.
 type blockNodeCapsuleRestore struct {
 	captured bool
 	spec     *operatorv1alpha1.HelmCapsuleSpec
 }
 
-// apply puts back the pre-apply spec, or deletes the capsule when nothing was deployed before, so the
-// operator stops retrying the failed change.
+// apply restores the pre-apply spec, or deletes the capsule if none existed, so the operator stops retrying.
 func (r *blockNodeCapsuleRestore) apply(ctx context.Context, kc CapsuleKubeClient, inputs models.BlockNodeInputs) error {
 	name := blockNodeCapsuleName(inputs)
 	if r.spec == nil {
@@ -458,7 +384,7 @@ func (r *blockNodeCapsuleRestore) apply(ctx context.Context, kc CapsuleKubeClien
 
 	capsule := &operatorv1alpha1.HelmCapsule{
 		TypeMeta:   metav1.TypeMeta{APIVersion: kube.SoloOperatorAPIVersion, Kind: string(kube.KindHelmCapsule)},
-		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: inputs.Namespace},
+		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: inputs.Namespace, Annotations: freshRetryAnnotation()},
 		Spec:       *r.spec,
 	}
 	if err := kc.ApplyTyped(ctx, capsule); err != nil {
@@ -468,11 +394,7 @@ func (r *blockNodeCapsuleRestore) apply(ctx context.Context, kc CapsuleKubeClien
 	return err
 }
 
-// WaitForBlockNodeCapsuleReady blocks until the block node's HelmCapsule is Ready for its
-// current generation, or the --timeout budget elapses. The operator reconciles
-// asynchronously, so weaver polls before any downstream step runs against the workload.
-// On failure it re-applies the spec restore recorded, because the operator would
-// otherwise retry the failed helm upgrade indefinitely.
+// WaitForBlockNodeCapsuleReady waits for Ready at the current generation; on failure it restores the previous spec.
 func WaitForBlockNodeCapsuleReady(inputs models.BlockNodeInputs, restore *blockNodeCapsuleRestore, provider CapsuleKubeProvider) automa.Builder {
 	return automa.NewStepBuilder().WithId(WaitForBlockNodeCapsuleReadyStepId).
 		WithExecute(func(ctx context.Context, stp automa.Step) *automa.Report {
@@ -519,8 +441,7 @@ func WaitForBlockNodeCapsuleReady(inputs models.BlockNodeInputs, restore *blockN
 		})
 }
 
-// waitForBlockNodeCapsule polls until the HelmCapsule is Ready for its current generation and
-// returns its phase. Running is not ready: the operator sets it before its helm call.
+// waitForBlockNodeCapsule polls until Ready for the current generation; Running is not ready.
 func waitForBlockNodeCapsule(ctx context.Context, kc CapsuleKubeClient, inputs models.BlockNodeInputs) (string, error) {
 	name := blockNodeCapsuleName(inputs)
 	deadline := time.Now().Add(resolveCapsuleTimeout(inputs))
@@ -537,7 +458,7 @@ func waitForBlockNodeCapsule(ctx context.Context, kc CapsuleKubeClient, inputs m
 				return phase, nil
 			case operatorv1alpha1.Phase(phase) == operatorv1alpha1.PhaseFailed:
 				releaseStatus, _, _ := unstructured.NestedString(capsule, "status", "releaseStatus")
-				return phase, errorx.IllegalState.New("block node HelmCapsule %q reported phase=Failed (releaseStatus=%q)", name, releaseStatus)
+				return phase, errorx.IllegalState.New("block node HelmCapsule %q reported phase=Failed (releaseStatus=%q): %s", name, releaseStatus, capsuleReadyMessage(capsule))
 			}
 		}
 
@@ -553,6 +474,18 @@ func waitForBlockNodeCapsule(ctx context.Context, kc CapsuleKubeClient, inputs m
 	}
 }
 
+func capsuleReadyMessage(capsule map[string]any) string {
+	conditions, _, _ := unstructured.NestedSlice(capsule, "status", "conditions")
+	for _, c := range conditions {
+		if cond, ok := c.(map[string]any); ok && cond["type"] == "Ready" {
+			reason, _ := cond["reason"].(string)
+			message, _ := cond["message"].(string)
+			return strings.TrimSpace(reason + " " + message)
+		}
+	}
+	return ""
+}
+
 func capsuleReady(capsule map[string]any) bool {
 	conditions, _, _ := unstructured.NestedSlice(capsule, "status", "conditions")
 	for _, c := range conditions {
@@ -563,13 +496,7 @@ func capsuleReady(capsule map[string]any) bool {
 	return false
 }
 
-// DeleteBlockNodeCapsule removes the block node's HelmCapsule CR. The operator's
-// finalizer then runs `helm uninstall`, tearing down the release's workload
-// (StatefulSet, pods, Services). This is deliberately disk-safe: it deletes only
-// the CR, never the PVs/PVCs or their on-disk data — storage teardown remains a
-// separate, explicit weaver step (PurgeBlockNodeStorage /
-// DeleteBlockNodePersistentVolumes) gated on --with-reset / --purge-storage. A
-// missing CR is treated as success so uninstall is idempotent.
+// DeleteBlockNodeCapsule deletes only the CR (the operator uninstalls the release); PVs and PVCs stay.
 func DeleteBlockNodeCapsule(inputs models.BlockNodeInputs, provider CapsuleKubeProvider) automa.Builder {
 	return automa.NewStepBuilder().WithId(DeleteBlockNodeCapsuleStepId).
 		WithExecute(func(ctx context.Context, stp automa.Step) *automa.Report {
@@ -611,26 +538,13 @@ func DeleteBlockNodeCapsule(inputs models.BlockNodeInputs, provider CapsuleKubeP
 		})
 }
 
-// blockNodeServiceShape carries the Service "shape signature" recorded before an
-// operator upgrade/reconfigure so the heal step can tell whether it changed.
+// blockNodeServiceShape is the Service signature recorded before an upgrade.
 type blockNodeServiceShape struct {
 	before   string
 	recorded bool
 }
 
-// BlockNodeServiceShapeGuard returns a pair of steps that detect a block-node
-// Service shape change across an operator upgrade/reconfigure and, when one
-// happens, restart the Cilium DaemonSet. Cilium's eBPF reconciler drops a Service
-// spec.type transition UPDATE (ClusterIP<->LoadBalancer) and silently blackholes
-// the LoadBalancer (issue #619); a restart rebuilds the entry. The guard only
-// matters for a deliberate shape change (e.g. reconfigure --values toggling
-// loadBalancer.enabled) — normal install/upgrade/reconfigure keep a consistent
-// shape and never trigger it.
-//
-// record runs before the capsule patch; heal runs after the operator has
-// reconciled the new Service (post wait-ready). Detection is best-effort — a read
-// failure never fails the operation — but a Cilium restart failure does fail, so
-// the operator is not left with a silently broken LoadBalancer.
+// BlockNodeServiceShapeGuard restarts Cilium after a Service type change, which it would otherwise blackhole (#619).
 func BlockNodeServiceShapeGuard(inputs models.BlockNodeInputs, provider CapsuleKubeProvider) (record, heal automa.Builder) {
 	shape := &blockNodeServiceShape{}
 	return recordBlockNodeServiceShape(inputs, provider, shape), healCiliumOnServiceShapeChange(inputs, provider, shape)
@@ -709,9 +623,7 @@ func healCiliumOnServiceShapeChange(inputs models.BlockNodeInputs, provider Caps
 		})
 }
 
-// blockNodeServiceSignature returns a stable signature of the block node's Services
-// — a sorted "name:spec.type" list — so a shape change (a spec.type transition, or
-// the -external Service appearing/disappearing) shows up as a different string.
+// blockNodeServiceSignature is a sorted "name:spec.type" list of the block node's Services.
 func blockNodeServiceSignature(ctx context.Context, kc CapsuleKubeClient, inputs models.BlockNodeInputs) (string, error) {
 	opts := kube.WaitOptions{LabelSelector: "app.kubernetes.io/instance=" + blockNodeCapsuleName(inputs)}
 	list, err := kc.List(ctx, kube.KindService, inputs.Namespace, opts)
@@ -727,10 +639,7 @@ func blockNodeServiceSignature(ctx context.Context, kc CapsuleKubeClient, inputs
 	return strings.Join(entries, ";"), nil
 }
 
-// restartCiliumDaemonSet rolls the Cilium DaemonSet and waits for the rollout to
-// finish, so the agents rebuild the eBPF LoadBalancer entries Cilium dropped on a
-// Service spec.type transition. The agent restart is safe — eBPF programs stay
-// loaded, so established connections survive; only the control plane bounces.
+// restartCiliumDaemonSet rolls the DaemonSet and waits for the rollout.
 func restartCiliumDaemonSet(ctx context.Context) error {
 	kc, err := kube.NewClient()
 	if err != nil {
@@ -742,9 +651,7 @@ func restartCiliumDaemonSet(ctx context.Context) error {
 	return kc.WaitForResource(ctx, kube.KindDaemonSet, ciliumNamespace, ciliumDaemonSet, ciliumDaemonSetRolledOut, ciliumRolloutTimeout)
 }
 
-// ciliumDaemonSetRolledOut reports true once the Cilium DaemonSet restart has fully
-// rolled out: the controller has observed the latest spec and every scheduled pod
-// is updated and ready. Transient get errors keep it polling.
+// ciliumDaemonSetRolledOut is true once the rollout is observed, updated and ready.
 func ciliumDaemonSetRolledOut(obj *unstructured.Unstructured, err error) (bool, error) {
 	if err != nil || obj == nil {
 		return false, nil

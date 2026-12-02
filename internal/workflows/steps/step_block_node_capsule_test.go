@@ -60,11 +60,17 @@ func mustNotReadLegacy(t *testing.T, why string) func() (*release.Release, error
 	}
 }
 
-func appliedCapsuleValues(t *testing.T, fake *fakeCapsuleClient) string {
+func appliedCapsule(t *testing.T, fake *fakeCapsuleClient) *operatorv1alpha1.HelmCapsule {
 	t.Helper()
 	require.Len(t, fake.appliedObjs, 1)
 	capsule, ok := fake.appliedObjs[0].(*operatorv1alpha1.HelmCapsule)
 	require.True(t, ok)
+	return capsule
+}
+
+func appliedCapsuleValues(t *testing.T, fake *fakeCapsuleClient) string {
+	t.Helper()
+	capsule := appliedCapsule(t, fake)
 	require.NotNil(t, capsule.Spec.Values)
 	return string(capsule.Spec.Values.Raw)
 }
@@ -101,14 +107,15 @@ func TestCreateBlockNodeCapsule_AdoptsLegacyReleaseValues(t *testing.T) {
 	rpt := runCreateBlockNodeCapsule(t, fake, true, legacyRelease("0.40.0", map[string]any{"replicaCount": 0, "operatorExtra": "kept"}), restore)
 
 	require.Equal(t, automa.StatusSuccess, rpt.Status, "%v", rpt.Error)
-	assert.JSONEq(t, `{"replicaCount":1,"operatorExtra":"kept"}`, appliedCapsuleValues(t, fake))
+	assert.JSONEq(t, `{"replicaCount":1}`, appliedCapsuleValues(t, fake), "Helm merges the release values; weaver applies only its render")
+	assert.Equal(t, operatorv1alpha1.HelmValuesModeReuse, appliedCapsule(t, fake).Spec.ValuesMode)
 	require.True(t, restore.captured)
 	require.NotNil(t, restore.spec)
 	assert.Equal(t, "0.40.0", restore.spec.Chart.Version, "restore must target the legacy chart version")
 	assert.JSONEq(t, `{"replicaCount":0,"operatorExtra":"kept"}`, string(restore.spec.Values.Raw))
 }
 
-func TestCreateBlockNodeCapsule_CapsuleValuesWinOverLegacy(t *testing.T) {
+func TestCreateBlockNodeCapsule_ExistingCapsuleIsRestoreTarget(t *testing.T) {
 	fake := &fakeCapsuleClient{objects: map[string]map[string]interface{}{
 		"block-node": {"spec": map[string]interface{}{"values": map[string]interface{}{"fromCapsule": "yes"}}},
 	}}
@@ -118,12 +125,12 @@ func TestCreateBlockNodeCapsule_CapsuleValuesWinOverLegacy(t *testing.T) {
 	rpt := runCreateBlockNodeCapsule(t, fake, true, mustNotReadLegacy(t, "legacy release must not be read when the HelmCapsule exists"), restore)
 
 	require.Equal(t, automa.StatusSuccess, rpt.Status, "%v", rpt.Error)
-	assert.JSONEq(t, `{"replicaCount":1,"fromCapsule":"yes"}`, appliedCapsuleValues(t, fake))
+	assert.JSONEq(t, `{"replicaCount":1}`, appliedCapsuleValues(t, fake))
 	require.NotNil(t, restore.spec)
 	assert.JSONEq(t, `{"fromCapsule":"yes"}`, string(restore.spec.Values.Raw))
 }
 
-func TestCreateBlockNodeCapsule_NoReuseIgnoresLegacyValues(t *testing.T) {
+func TestCreateBlockNodeCapsule_NoReuseResetsValues(t *testing.T) {
 	fake := &fakeCapsuleClient{existing: map[string]string{}}
 	restore := &blockNodeCapsuleRestore{}
 
@@ -131,8 +138,25 @@ func TestCreateBlockNodeCapsule_NoReuseIgnoresLegacyValues(t *testing.T) {
 
 	require.Equal(t, automa.StatusSuccess, rpt.Status, "%v", rpt.Error)
 	assert.JSONEq(t, `{"replicaCount":1}`, appliedCapsuleValues(t, fake))
+	assert.Equal(t, operatorv1alpha1.HelmValuesModeReset, appliedCapsule(t, fake).Spec.ValuesMode)
 	require.NotNil(t, restore.spec, "restore still needs the legacy spec under --no-reuse-values")
 	assert.JSONEq(t, `{"operatorExtra":"kept"}`, string(restore.spec.Values.Raw))
+}
+
+func TestCreateBlockNodeCapsule_SingleAttemptWithFreshRetryToken(t *testing.T) {
+	apply := func() *operatorv1alpha1.HelmCapsule {
+		fake := &fakeCapsuleClient{existing: map[string]string{}}
+		rpt := runCreateBlockNodeCapsule(t, fake, true, func() (*release.Release, error) { return nil, nil }, &blockNodeCapsuleRestore{})
+		require.Equal(t, automa.StatusSuccess, rpt.Status, "%v", rpt.Error)
+		return appliedCapsule(t, fake)
+	}
+	first, second := apply(), apply()
+
+	assert.Equal(t, 1, first.Spec.MaxAttempts)
+	assert.True(t, first.Spec.Atomic)
+	token := first.Annotations[operatorv1alpha1.HelmCapsuleRetryAnnotation]
+	require.NotEmpty(t, token)
+	assert.NotEqual(t, token, second.Annotations[operatorv1alpha1.HelmCapsuleRetryAnnotation], "each apply must be a new attempt")
 }
 
 func TestCreateBlockNodeCapsule_NothingDeployedRestoresToNil(t *testing.T) {
@@ -183,7 +207,9 @@ func capsuleStatus(phase, ready string, generation, observed int64) *fakeCapsule
 			"status": map[string]interface{}{
 				"phase":              phase,
 				"observedGeneration": observed,
-				"conditions":         []interface{}{map[string]interface{}{"type": "Ready", "status": ready}},
+				"conditions": []interface{}{map[string]interface{}{
+					"type": "Ready", "status": ready, "reason": "RetriesExhausted", "message": "giving up after 1 failed attempt(s)",
+				}},
 			},
 		},
 	}}
@@ -198,6 +224,7 @@ func TestWaitForBlockNodeCapsuleReady_FailedCurrentGeneration(t *testing.T) {
 	rpt := runWaitReady(t, capsuleStatus(string(operatorv1alpha1.PhaseFailed), "False", 2, 2))
 	assert.Equal(t, automa.StatusFailed, rpt.Status)
 	assert.Contains(t, rpt.Error.Error(), "phase=Failed")
+	assert.Contains(t, rpt.Error.Error(), "RetriesExhausted giving up", "the operator's failure reason must reach the operator")
 }
 
 func TestWaitForBlockNodeCapsuleReady_RunningIsNotReady(t *testing.T) {
@@ -258,22 +285,9 @@ func TestWaitForBlockNodeCapsuleReady_FailureNotCapturedLeavesCapsule(t *testing
 	assert.Empty(t, fake.applied)
 }
 
-func TestBlockNodeLedgerId(t *testing.T) {
-	for profile, want := range map[string]string{
-		models.ProfileMainnet:    "0x00",
-		models.ProfileTestnet:    "0x01",
-		models.ProfilePreviewnet: "0x02",
-		models.ProfilePerfnet:    "0x01",
-		models.ProfileLocal:      "0x01",
-	} {
-		assert.Equal(t, want, blockNodeLedgerId(profile), profile)
-	}
-}
-
-func TestEnsureBlockNodeOrbit_SetsLedgerId(t *testing.T) {
+func TestEnsureBlockNodeOrbit_LeavesNetworkIdentityToConsensus(t *testing.T) {
 	fake := &fakeCapsuleClient{existing: map[string]string{}}
 	ins := bnCapsuleInputs()
-	ins.Profile = models.ProfileMainnet
 
 	step, err := EnsureBlockNodeOrbit(ins, fake.provider()).Build()
 	require.NoError(t, err)
@@ -283,7 +297,8 @@ func TestEnsureBlockNodeOrbit_SetsLedgerId(t *testing.T) {
 	require.Len(t, fake.appliedObjs, 1)
 	orbit, ok := fake.appliedObjs[0].(*operatorv1alpha1.Orbit)
 	require.True(t, ok)
-	assert.Equal(t, "0x00", orbit.Spec.Consensus.Genesis.AddressBook.LedgerId)
+	assert.Nil(t, orbit.Spec.Network, "a block-node Orbit must not claim a ledger id a consensus node would conflict with")
+	assert.Nil(t, orbit.Spec.Consensus)
 }
 
 // Adopting a legacy release needs the Orbit in place before the capsule is applied.

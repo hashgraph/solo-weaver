@@ -22,17 +22,7 @@ import (
 	"helm.sh/helm/v3/pkg/chartutil"
 )
 
-// ConfigHashAnnotation is the pod annotation solo-weaver injects into the chart's
-// podAnnotations to make the block-node-server StatefulSet roll when its config
-// changes. The upstream chart has no checksum/config annotation of its own, so a
-// ConfigMap-only change would otherwise not restart the pod on helm upgrade. The
-// value is a sha256 of the effective rendered values, so identical config is a
-// no-op (idempotent) and any config change rolls the pod — the declarative,
-// operator-safe replacement for the former imperative rollout-restart (#1319).
-//
-// The key uses the operator's annotation namespace (operator.solo.hiero.org/…),
-// matching every other label/annotation in the solo-operator ecosystem, and is
-// derived from kube.SoloOperatorGroup so it stays in lockstep with the API group.
+// ConfigHashAnnotation is the pod annotation whose value changes with the config, so the StatefulSet rolls on a config change (#1319).
 const ConfigHashAnnotation = kube.SoloOperatorGroup + "/config-hash"
 
 // ComputeValuesFile generates the values file for helm installation based on profile and version.
@@ -64,16 +54,7 @@ func (m *Manager) ComputeValuesFile(ctx context.Context, profile string, valuesF
 	return valuesFilePath, nil
 }
 
-// ComputeValues renders the fully-merged, override-injected Helm values for the
-// block node as a YAML document, without writing it anywhere. It is the single
-// source of truth for the effective chart values: the Helm-SDK path writes the
-// bytes to a temp file (ComputeValuesFile), while the operator-driven path
-// marshals them into a HelmCapsule's spec.values (see
-// internal/workflows/steps.CreateBlockNodeCapsule).
-//
-// Order matches `helm install -f`: render the profile base, deep-merge any
-// operator --values on top (operator keys win), then unconditionally inject the
-// weaver-managed persistence, retention, plugin, and service-annotation overrides.
+// ComputeValues renders the effective chart values as YAML: profile base, then --values on top, then weaver-managed overrides.
 func (m *Manager) ComputeValues(ctx context.Context, profile string, valuesFile string) ([]byte, error) {
 	// Resolve the plugin list first: a chart-backed preset (tier1-lfh/tier1-rfh) is
 	// read from the pulled chart's plugin-profile override, unless the operator
@@ -127,20 +108,13 @@ func (m *Manager) ComputeValues(ctx context.Context, profile string, valuesFile 
 		return nil, errorx.InternalError.Wrap(err, "failed to inject service annotations into values file")
 	}
 
-	// Pin replicaCount: 0 when the operation must leave the block node scaled down
-	// (--no-scale-up). Under the operator model this is the only way to keep the pod
-	// down — the operator continuously reconciles the StatefulSet to the CR's values,
-	// so an out-of-band `kubectl scale` would be reverted. When not scaling down we
-	// omit the key entirely so the chart's `replicaCount | default 1` applies.
+	// Pin replicaCount: 0 for --no-scale-up; the operator would revert an out-of-band scale.
 	valuesContent, err = m.injectReplicaCount(valuesContent)
 	if err != nil {
 		return nil, errorx.InternalError.Wrap(err, "failed to inject replicaCount into values file")
 	}
 
-	// Inject a config-hash pod annotation so a config change rolls the pod under the
-	// operator (the chart has no checksum/config annotation). Computed last, over the
-	// fully-rendered values. --no-restart is honored at apply time by preserving the
-	// deployed hash (see steps.CreateBlockNodeCapsule), not here.
+	// Config-hash annotation, computed last; --no-restart preserves the deployed hash at apply time.
 	hash := configHash(valuesContent)
 	valuesContent, err = SetConfigHash(valuesContent, hash)
 	if err != nil {
@@ -157,10 +131,7 @@ func configHash(valuesContent []byte) string {
 	return hex.EncodeToString(sum[:])
 }
 
-// SetConfigHash sets (or, when hash is empty, removes) the ConfigHashAnnotation
-// under the values' podAnnotations map. Removing it when empty keeps the pod
-// template identical to a never-hashed deployment, which is what --no-restart needs
-// when there is no deployed hash to preserve.
+// SetConfigHash sets the config-hash annotation, or removes it when hash is empty.
 func SetConfigHash(valuesContent []byte, hash string) ([]byte, error) {
 	var vals map[string]interface{}
 	if err := yaml.Unmarshal(valuesContent, &vals); err != nil {
@@ -193,45 +164,7 @@ func SetConfigHash(valuesContent []byte, hash string) ([]byte, error) {
 	return out, nil
 }
 
-// MergeDeployedValues deep-merges freshly-rendered values on top of the values
-// currently deployed on the HelmCapsule — the operator-model equivalent of helm's
-// --reuse-values. Weaver-managed keys (present in fresh) win, while any operator-set
-// keys that fresh does not render are preserved from the deployed release. deployed
-// may be empty (first apply / no CR), in which case fresh is returned unchanged.
-//
-// Because the merge cannot unset a key by omission, weaver's render sets every key
-// it manages explicitly (e.g. replicaCount — see injectReplicaCount), so fresh can
-// override a deployed value rather than leaving the deployed one in place.
-func MergeDeployedValues(deployed, fresh []byte) ([]byte, error) {
-	if len(deployed) == 0 {
-		return fresh, nil
-	}
-
-	deployedMap := map[string]interface{}{}
-	if err := yaml.Unmarshal(deployed, &deployedMap); err != nil {
-		return nil, errorx.IllegalFormat.Wrap(err, "failed to parse deployed HelmCapsule values")
-	}
-	freshMap := map[string]interface{}{}
-	if err := yaml.Unmarshal(fresh, &freshMap); err != nil {
-		return nil, errorx.InternalError.Wrap(err, "failed to parse freshly rendered values")
-	}
-
-	// CoalesceTables(dst, src): dst wins, src fills gaps → fresh wins, deployed extras kept.
-	merged := chartutil.CoalesceTables(freshMap, deployedMap)
-	out, err := yaml.Marshal(merged)
-	if err != nil {
-		return nil, errorx.InternalError.Wrap(err, "failed to marshal merged values")
-	}
-	return out, nil
-}
-
-// injectReplicaCount sets the chart's top-level replicaCount explicitly — 0 when the
-// inputs ask to leave the block node scaled down (--no-scale-up), otherwise 1 (the
-// chart default). It is always set, never omitted, so that --reuse-values merging
-// (MergeDeployedValues) can override a deployed replicaCount rather than keeping it:
-// a merge cannot unset a key by omission. The block-node-server chart renders
-// `replicas: {{ .Values.replicaCount | default 1 }}`, so this is the declarative
-// equivalent of the legacy imperative StatefulSet scaling.
+// injectReplicaCount always sets replicaCount (0 for --no-scale-up, else 1) so a Reuse merge can override a deployed value.
 func (m *Manager) injectReplicaCount(valuesContent []byte) ([]byte, error) {
 	var vals map[string]interface{}
 	if err := yaml.Unmarshal(valuesContent, &vals); err != nil {

@@ -148,11 +148,7 @@ func (h *UpgradeHandler) BuildWorkflow(
 		stepList = append(stepList, steps.PurgeBlockNodeStorage(plan.purgeIns))
 	}
 
-	// UpgradeBlockNode patches the HelmCapsule (new version + rendered values) and
-	// waits for the operator to reconcile. --no-scale-up is handled declaratively:
-	// ComputeValues pins replicaCount: 0 in the applied values, so no separate
-	// post-upgrade scale-down step is needed (an imperative one would be reverted
-	// by the operator's reconcile).
+	// --no-scale-up pins replicaCount: 0 in the values; an imperative scale-down would be reverted.
 	stepList = append(stepList, steps.UpgradeBlockNode(ins))
 
 	return automa.NewWorkflowBuilder().WithId(workflowId).Steps(stepList...), nil

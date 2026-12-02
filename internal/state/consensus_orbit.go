@@ -145,15 +145,7 @@ func (o ConsensusOrbitState) Diff(live ConsensusOrbitState) []OrbitFieldDiff {
 	return diffs
 }
 
-// Conflicts reports only the tracked fields where the live Orbit already holds a
-// non-empty value that differs from o. Empty/zero live fields are NOT conflicts:
-// they are treated as "not yet set" and are meant to be filled in by this install.
-// This lets a block node install create a minimal Orbit and a later consensus
-// install adopt it — filling in ledgerId/chainId/etc. — while still refusing two
-// installs that disagree on a value one of them already set (#1319).
-//
-// Note the bool fields: a false live value is indistinguishable from "unset", so it
-// is always treated as fillable; only a live true that o wants false is a conflict.
+// Conflicts reports tracked fields where the live Orbit holds a different non-empty value; empty live fields are fillable (#1319).
 func (o ConsensusOrbitState) Conflicts(live ConsensusOrbitState) []OrbitFieldDiff {
 	var diffs []OrbitFieldDiff
 	addStr := func(field, want, have string) {
@@ -183,9 +175,7 @@ func (o ConsensusOrbitState) Conflicts(live ConsensusOrbitState) []OrbitFieldDif
 	addBool("requireDigestOnDeploy", o.RequireDigestOnDeploy, live.RequireDigestOnDeploy)
 	addStr("deploymentModel", o.DeploymentModel, live.DeploymentModel)
 
-	// External addresses: only a shared node id whose live digest differs from the
-	// desired one is a conflict. A live-only or desired-only entry is additive (a
-	// fill-in / another node's registration), not a conflict.
+	// External addresses conflict only when a shared node id has a different digest.
 	want := externalByNode(o.ExternalAddresses)
 	have := externalByNode(live.ExternalAddresses)
 	ids := make([]int64, 0, len(have))

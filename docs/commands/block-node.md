@@ -46,9 +46,9 @@ adds first (see the prerequisite below).
 > HelmCapsule) is a *legacy* release. The next `upgrade` or `reconfigure` adopts it
 > in place: solo-provisioner creates the `HelmCapsule` for the existing release, and
 > solo-operator takes it over with a `helm upgrade` — no reinstall, and the pod keeps
-> its data. With `--reuse-values` (default) the values the release was running with
-> are carried into the capsule. `install --force` also adopts it, but with a clean
-> render (no value reuse). `reset` and `uninstall` work on a legacy release as is.
+> its data. With `--reuse-values` (default) the capsule uses `valuesMode: Reuse`, so Helm
+> keeps the values the release was running with. `install --force` also adopts it, but
+> with a clean render (no value reuse). `reset` and `uninstall` work on a legacy release as is.
 > A cluster set up by an older solo-provisioner has no solo-operator: run
 > `kube operator install` before the first `upgrade` or `reconfigure`.
 
@@ -478,14 +478,16 @@ sudo solo-provisioner block node upgrade --profile=mainnet \
 > **Operator-driven (and legacy handling).** Upgrade patches the block node's
 > `HelmCapsule` with the new chart version and rendered values and waits for
 > solo-operator to reconcile the release — there is no direct `helm upgrade`.
-> `--reuse-values` (default) deep-merges your rendered values on top of the deployed
-> release's values, so operator-set values weaver does not render are preserved;
-> `--no-reuse-values` applies only the freshly-rendered values. `--timeout` is the
-> operator's Helm budget. `--no-scale-up` is expressed declaratively (`replicaCount: 0`
+> `--reuse-values` (default) sets the capsule's `valuesMode: Reuse`, so Helm merges your
+> rendered values over the release's current values and operator-set values weaver does
+> not render are preserved; `--no-reuse-values` uses `Reset` and applies only the
+> freshly-rendered values. The capsule is applied with `atomic` and `maxAttempts: 1`: one
+> attempt, rolled back on failure, never retried by the operator. If it fails,
+> solo-provisioner restores the previous spec. `--timeout` is the operator's Helm budget. `--no-scale-up` is expressed declaratively (`replicaCount: 0`
 > in the applied values), not an out-of-band `kubectl scale`. A **legacy**
 > (pre-operator, direct-Helm) release is **adopted** in place: the `HelmCapsule` is
-> created for the existing release (with `--reuse-values`, seeded from the release's
-> own values, as `helm get values` shows them) and solo-operator upgrades it. Upgrade
+> created for the existing release and solo-operator upgrades it in place (with
+> `--reuse-values`, Helm keeps the release's own values, as `helm get values` shows them). Upgrade
 > and reconfigure check that solo-operator is installed and running first.
 
 ---
