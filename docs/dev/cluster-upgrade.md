@@ -379,8 +379,9 @@ maintenance window for the whole walk.
 
 ## The command
 
-`kube cluster upgrade` is experimental: it runs only with `--experimental` or
-`SOLO_PROVISIONER_ENABLE_CLUSTER_UPGRADE=1`.
+`kube cluster upgrade` is an alpha feature (`KubeClusterUpgrade`): it is hidden from `--help` and runs
+only with `--experimental` or `SOLO_PROVISIONER_ENABLE_KUBE_CLUSTER_UPGRADE=1`.
+`solo-provisioner feature-gate list` shows it; see [feature-gates.md](feature-gates.md).
 
 | Mode | Lock | Changes | Exit 0 when |
 |---|---|---|---|
