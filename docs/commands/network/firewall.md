@@ -73,6 +73,12 @@ single-node host). `network firewall create` is node-agnostic and may run before
 exists, so detection is best-effort: with no cluster reachable it logs a warning and **omits
 the in-cluster-ports rule**. Pass `--pod-cidr` explicitly to render it anyway.
 
+**node-exporter's port 9100 is not a default.** If the host runs weaver's Alloy, open it so
+Alloy can scrape host metrics from the pod network: `sudo solo-provisioner network firewall add --in-cluster-port 9100`.
+A new table without 9100 prints that command, and `alloy cluster install` warns while the
+port is blocked. After `alloy cluster uninstall`, remove it with `network firewall remove
+--in-cluster-port 9100` if nothing else uses it.
+
 **ICMP is fixed, and there are no ICMP flags.** The ruleset is:
 
 - Full ICMP from the management allowlist.

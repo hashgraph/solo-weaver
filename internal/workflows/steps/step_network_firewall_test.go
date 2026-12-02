@@ -13,6 +13,7 @@ import (
 	"github.com/hashgraph/solo-weaver/internal/network/firewall"
 	"github.com/hashgraph/solo-weaver/pkg/config"
 	"github.com/hashgraph/solo-weaver/pkg/models"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
@@ -125,6 +126,8 @@ func TestNetworkFirewallCreate_CreatesWhenMgmtCIDRsSet(t *testing.T) {
 	require.NoError(t, report.Error)
 	require.Equal(t, automa.StatusSuccess, report.Status)
 	require.FileExists(t, nftPath)
+	assert.Contains(t, report.Metadata[models.ReportMetaWarning],
+		firewall.AddInClusterPortCommand(models.NodeExporterPort), "a new table without 9100 hints at it")
 
 	// Create applies the ruleset via the (stubbed) systemd service, so the table
 	// is now present in the kernel — model that on the fake so Delete sees it.
@@ -203,6 +206,7 @@ func TestNetworkFirewallCreate_ReconcileReRendersExistingTable(t *testing.T) {
 	require.NoError(t, report.Error)
 	require.Equal(t, automa.StatusSuccess, report.Status)
 	require.FileExists(t, nftPath, "reconcile must re-render the artifact even when the table pre-existed")
+	assert.Empty(t, report.Metadata[models.ReportMetaWarning], "a re-render is not a new table, so no hint")
 
 	// The table pre-existed, so rollback must NOT delete it — a re-render is not
 	// a creation.
@@ -268,4 +272,23 @@ func TestNetworkFirewallCreate_UnanswerableProbeFailsBeforeApplying(t *testing.T
 	require.ErrorIs(t, report.Error, r.existsErr)
 	require.Equal(t, automa.StatusFailed, report.Status)
 	require.NoFileExists(t, nftPath, "nothing may be applied or persisted while presence is unknown")
+}
+
+// A new table that already admits node-exporter's port needs no hint.
+func TestNetworkFirewallCreate_NoHintWhenNodeExporterPortOpen(t *testing.T) {
+	r := &fakeFwRunner{exists: false}
+	withStubbedFirewall(t, r)
+	setHostConfig(t, models.HostConfig{
+		ManagementCIDRs: []string{"10.0.0.0/8"},
+		MgmtPorts:       []int{22},
+		PodCIDR:         models.DefaultClusterPodCIDR,
+		InClusterPorts:  []int{6443, models.NodeExporterPort},
+	})
+
+	step, err := NetworkFirewallCreate(false).Build()
+	require.NoError(t, err)
+
+	report := step.Execute(context.Background())
+	require.NoError(t, report.Error)
+	assert.Empty(t, report.Metadata[models.ReportMetaWarning])
 }

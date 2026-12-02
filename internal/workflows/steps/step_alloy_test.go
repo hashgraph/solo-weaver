@@ -39,7 +39,7 @@ func stepIds(t *testing.T, wb *automa.WorkflowBuilder) []string {
 // before any Alloy resource is written.
 func TestSetupAlloyStack_ChecksReleasesBeforeChangingAnything(t *testing.T) {
 	assert.Equal(t, []string{PreflightAlloyPhaseId, SetupPrometheusCRDsStepId, SetupAlloyStepId}, stepIds(t, SetupAlloyStack()))
-	assert.Equal(t, []string{PreCheckAlloyStepId, CheckAlloyReleasesStepId}, stepIds(t, PreflightAlloy()))
+	assert.Equal(t, []string{PreCheckAlloyStepId, CheckAlloyReleasesStepId, CheckNodeExporterPortStepId}, stepIds(t, PreflightAlloy()))
 }
 
 func TestCheckAlloyReleases(t *testing.T) {

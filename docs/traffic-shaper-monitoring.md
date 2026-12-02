@@ -44,8 +44,9 @@ Watch out for:
   List every remote every time. See [Changing remotes](commands/alloy.md#changing-remotes).
 - Passwords come from the `grafana-alloy-secrets` Secret. See
   [Secret key naming](commands/alloy.md#secret-key-naming).
-- If the host firewall is on, it drops new connections from pods to node-exporter on port
-  9100, so that target's `up` goes to 0. Open the port to the cluster:
+- If the host firewall is on, open node-exporter's port 9100 to the pod network, or that
+  target's `up` goes to 0. Weaver does not open it. `alloy cluster install` warns when the
+  firewall blocks it, and a new firewall without it prints the same command:
 
   ```bash
   sudo solo-provisioner network firewall add --in-cluster-port 9100
@@ -76,7 +77,7 @@ Expect `1` for each.
 | Daemon lines, but no tick lines | Traffic shaping is off on the host, or the daemon predates the tick line |
 | Lines with colour codes such as `[90m` and `INF` | The daemon predates JSON logging; upgrade it |
 | No block node `up` series | Block node monitoring is off (`--monitor-block-node`, `alloy.monitorBlockNode`), or no block node existed when Alloy was installed |
-| node-exporter `up` is `0` | The host firewall blocks port 9100 (above) |
+| node-exporter `up` is `0` | The host firewall blocks port 9100 (above). Check with `sudo nft list set inet weaver-host-firewall in_cluster_ports` |
 
 ## Labels
 
