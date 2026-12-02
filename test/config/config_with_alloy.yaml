@@ -10,7 +10,6 @@ blockNode:
   storage:
     basePath: "/mnt/fast-storage"
 alloy:
-  enabled: true
   monitorBlockNode: true
   prometheusUrl: "http://localhost:9090/api/v1/write"
   prometheusUsername: "local"
