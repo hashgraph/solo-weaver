@@ -533,18 +533,18 @@ sudo solo-provisioner daemon service install --from-config=/path/to/daemon.yaml
 
 - If `daemon.yaml` already exists, its values are kept and the command does not prompt.
 - Individual fields can still be overridden with the component-scoped flags above.
-- `--components block-node` can add block-node to a `daemon.yaml` that does not have it; pass
-  `--bn-orbit` with it.
 - If a component named in `--components` is missing from `daemon.yaml` or would not run (disabled,
   or with no monitor turned on), install stops before changing anything and prints how to fix it.
-  It never re-enables a component itself. For `block-node` the fix is
-  `block node reconfigure --traffic-shaping-enabled`, or `block node install
-  --traffic-shaping-enabled` when the block node is not installed, because turning traffic shaping
-  off also removed the block node's network policy. For `consensus-node` it is an edit to
-  `daemon.yaml`, which the error spells out.
+  It never adds or re-enables a component in an existing `daemon.yaml`. The `block node` commands
+  write the block-node component from the block node's traffic-shaping setting, so for
+  `block-node` the fix is `block node reconfigure --traffic-shaping-enabled`, or `block node install
+  --traffic-shaping-enabled` when the block node is not installed, after `daemon service stop` if
+  the daemon is running (and `daemon service start` if that command then fails). For
+  `consensus-node` it is an edit to `daemon.yaml`, which the error spells out.
 - An unknown name in `--components` fails the command.
-- With `--from-config`, the file is checked before it is copied into place: it must load, and when
-  `--components` is also given it must enable those components.
+- With `--from-config`, the file is checked before it is copied into place: it must exist and load, and
+  when `--components` is also given it must enable those components. A source that is not a regular
+  file, such as a pipe, can be read only once, so it is copied unchecked.
 
 **Removing a component:** run `daemon service uninstall` first, then re-run `install` with the
 new `--components` list. At least one component must be selected — RBAC and kubeconfigs are only

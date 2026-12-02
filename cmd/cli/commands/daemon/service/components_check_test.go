@@ -5,8 +5,11 @@
 package service
 
 import (
+	"fmt"
+	"io"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/automa-saga/errx"
@@ -52,6 +55,15 @@ func enabledConsensusNode() *daemon.ConsensusNodeComponentConfig {
 	}
 }
 
+// blockNodeHints are the hints for a block-node that would not be provisioned.
+var blockNodeHints = []string{
+	"For block-node, if the daemon is running, stop it first so the next command provisions block-node for it: " +
+		"sudo solo-provisioner daemon service stop",
+	"For block-node, if the block node is installed: sudo solo-provisioner block node reconfigure --profile=<profile> --traffic-shaping-enabled",
+	"For block-node, if it is not: sudo solo-provisioner block node install --profile=<profile> --traffic-shaping-enabled",
+	"For block-node, if you stopped the daemon and that command fails, start it again: sudo solo-provisioner daemon service start",
+}
+
 // problemNames runs componentProblems and returns "name (state)" per problem.
 func problemNames(cfg daemon.DaemonConfig, requested string) []string {
 	var got []string
@@ -66,7 +78,7 @@ func TestPrecheckRequestedComponents_DisabledBlockNodeFails(t *testing.T) {
 		Components: daemon.DaemonComponents{BlockNode: disabledBlockNode()},
 	})
 
-	err := precheckRequestedComponents(path, componentRequest{components: "block-node", bnOrbit: "block-node"})
+	err := precheckRequestedComponents(path, componentRequest{components: "block-node"})
 
 	require.Error(t, err)
 	assert.True(t, errorx.IsOfType(err, errorx.IllegalState), "want IllegalState, got %v", err)
@@ -76,10 +88,7 @@ func TestPrecheckRequestedComponents_DisabledBlockNodeFails(t *testing.T) {
 	assert.Contains(t, err.Error(), "block-node (disabled)")
 	assert.Contains(t, err.Error(), path)
 	hints, _ := errx.Hints(err)
-	assert.Equal(t, []string{
-		"For block-node, if the block node is installed: sudo solo-provisioner block node reconfigure --profile=<profile> --traffic-shaping-enabled",
-		"For block-node, if it is not: sudo solo-provisioner block node install --profile=<profile> --traffic-shaping-enabled",
-	}, hints)
+	assert.Equal(t, blockNodeHints, hints)
 }
 
 func TestComponentProblems_BlockNode(t *testing.T) {
@@ -92,6 +101,7 @@ func TestComponentProblems_BlockNode(t *testing.T) {
 		requested string
 		want      []string
 	}{
+		{"absent", nil, "block-node", []string{"block-node (absent)"}},
 		{"disabled", disabledBlockNode(), "block-node", []string{"block-node (disabled)"}},
 		{"enabled without traffic shaper", shaperOff, "block-node", []string{"block-node (traffic_shaper: false)"}},
 		{"enabled", enabledBlockNode(), "block-node", nil},
@@ -200,19 +210,72 @@ func TestPrecheckRequestedComponents_ConsensusNodeHints(t *testing.T) {
 	}
 }
 
-func TestPrecheckRequestedComponents_AbsentBlockNodeNeedsItsOrbit(t *testing.T) {
+func TestPrecheckRequestedComponents_AbsentBlockNodeFailsLikeDisabled(t *testing.T) {
 	cnOnly := writeDaemonYAML(t, daemon.DaemonConfig{Components: daemon.DaemonComponents{ConsensusNode: enabledConsensusNode()}})
 
 	err := precheckRequestedComponents(cnOnly, componentRequest{components: "block-node"})
 
 	require.Error(t, err)
+	reason, _ := errx.ReasonOf(err)
+	assert.Equal(t, reasons.PreconditionNotMet, reason)
 	assert.Contains(t, err.Error(), "block-node (absent)")
 	hints, _ := errx.Hints(err)
-	assert.Equal(t, []string{
-		"For block-node, re-run with its namespace: sudo solo-provisioner daemon service install --components=block-node --bn-orbit=<namespace>",
-	}, hints)
+	assert.Equal(t, blockNodeHints, hints)
+}
 
-	assert.NoError(t, precheckRequestedComponents(cnOnly, componentRequest{components: "block-node", bnOrbit: "block-node"}))
+func TestPrecheckRequestedComponents_FromConfigSourceThatCannotBeReadFails(t *testing.T) {
+	src := filepath.Join(t.TempDir(), "absent.yaml")
+
+	err := precheckRequestedComponents(src, componentRequest{fromConfig: true})
+
+	require.Error(t, err)
+	assert.True(t, errorx.IsOfType(err, errorx.IllegalArgument), "want IllegalArgument, got %v", err)
+	reason, _ := errx.ReasonOf(err)
+	assert.Equal(t, reasons.FileMissing, reason)
+	assert.Contains(t, err.Error(), "--from-config "+src+" cannot be read")
+	hints, _ := errx.Hints(err)
+	assert.Equal(t, []string{"Check that " + src + " exists and is readable: ls -la " + src +
+		", then re-run the same command"}, hints)
+}
+
+func TestPrecheckRequestedComponents_FromConfigDirectoryFails(t *testing.T) {
+	dir := t.TempDir()
+
+	err := precheckRequestedComponents(dir, componentRequest{fromConfig: true})
+
+	require.Error(t, err)
+	assert.True(t, errorx.IsOfType(err, errorx.IllegalArgument), "want IllegalArgument, got %v", err)
+	reason, _ := errx.ReasonOf(err)
+	assert.Equal(t, reasons.InvalidArgument, reason)
+	assert.Equal(t, 1, strings.Count(err.Error(), dir), "name the path once: %v", err)
+	assert.Contains(t, err.Error(), "--from-config "+dir+" is a directory")
+	hints, _ := errx.Hints(err)
+	assert.Equal(t, []string{"Pass the path of a daemon config file, then re-run the same command"}, hints)
+}
+
+// pipeSource returns a /dev/fd path to a pipe holding data, and the read end.
+func pipeSource(t *testing.T, data []byte) (string, *os.File) {
+	t.Helper()
+	r, w, err := os.Pipe()
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = r.Close() })
+	_, err = w.Write(data)
+	require.NoError(t, err)
+	require.NoError(t, w.Close())
+	return fmt.Sprintf("/dev/fd/%d", r.Fd()), r
+}
+
+func TestPrecheckRequestedComponents_PipedFromConfigIsNotRead(t *testing.T) {
+	data, err := os.ReadFile(writeDaemonYAML(t, disabledBlockNodeConfig()))
+	require.NoError(t, err)
+	src, r := pipeSource(t, data)
+
+	err = precheckRequestedComponents(src, componentRequest{components: "block-node", fromConfig: true})
+
+	require.NoError(t, err)
+	left, readErr := io.ReadAll(r)
+	require.NoError(t, readErr)
+	assert.Equal(t, string(data), string(left), "the pipe must still hold the whole source for the copy")
 }
 
 func TestPrecheckRequestedComponents_UnknownNamesFailFirst(t *testing.T) {

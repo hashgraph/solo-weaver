@@ -51,13 +51,13 @@ var installCmd = &cobra.Command{
 		"At least one component must be selected — RBAC and kubeconfigs are only provisioned for " +
 		"the chosen components.\n\n" +
 		"If daemon.yaml already exists its values are kept and nothing is prompted; individual fields can be " +
-		"overridden with --cn-node-id, --cn-orbit, --cn-upgrade-dir, and --bn-orbit. --components can add " +
-		"block-node to a daemon.yaml that does not have it (needs --bn-orbit). If a named component is missing " +
-		"from daemon.yaml, disabled, or has no monitor turned on, install stops before changing anything and " +
-		"prints how to fix it.\n\n" +
+		"overridden with --cn-node-id, --cn-orbit, --cn-upgrade-dir, and --bn-orbit. If a named component is " +
+		"missing from daemon.yaml, disabled, or has no monitor turned on, install stops before changing anything " +
+		"and prints how to fix it.\n\n" +
 		"Use --from-config to copy a pre-built daemon.yaml into place instead of prompting. The file is checked " +
-		"before it is copied: it must load, and when --components is also given it must enable those " +
-		"components.\n\n" +
+		"before it is copied: it must exist and load, and when --components is also given it must enable those " +
+		"components. A source that is not a regular file, such as a pipe, can be read only once, so it is copied " +
+		"unchecked.\n\n" +
 		"To remove a component, run 'daemon service uninstall' first, then re-run 'daemon service install' " +
 		"with the updated --components list.",
 	RunE: func(cmd *cobra.Command, args []string) error {
@@ -143,7 +143,7 @@ func init() {
 //
 //  1. --from-config: copy the given file to paths.DaemonConfigPath as-is, then load it.
 //  2. Existing daemon.yaml: load it, check the requested components against it,
-//     add block-node when requested and absent, and apply any flag overrides.
+//     and apply any flag overrides.
 //  3. No daemon.yaml: collect values via flags + interactive prompts, then write it.
 func resolveDaemonConfig(
 	cmd *cobra.Command,
@@ -179,22 +179,11 @@ func resolveDaemonConfig(
 			return daemon.DaemonConfig{}, err
 		}
 
-		// Merge any newly requested components, then apply flag overrides so
-		// they fill the new blocks too.
-		added := mergeRequestedComponents(&cfg, flagComponents, paths)
-		changed := applyFlagOverrides(&cfg) || len(added) > 0
-		if changed {
-			// componentProblemsError above has already refused requests that
-			// would leave the merged config invalid.
-			if err := cfg.Validate(); err != nil {
-				return daemon.DaemonConfig{}, errx.WithReason(
-					errorx.InternalError.Wrap(err, "merged daemon config is invalid"), reasons.Internal)
-			}
+		if applyFlagOverrides(&cfg) {
 			if err := daemon.WriteDaemonConfig(paths.DaemonConfigPath, cfg); err != nil {
 				return daemon.DaemonConfig{}, err
 			}
-			logx.As().Info().Str("path", paths.DaemonConfigPath).Strs("added_components", added).
-				Msg("daemon config updated with requested components and flag overrides")
+			logx.As().Info().Str("path", paths.DaemonConfigPath).Msg("daemon config updated with flag overrides")
 		}
 		return cfg, nil
 	}
@@ -281,24 +270,6 @@ func resolveDaemonConfig(
 	logx.As().Info().Str("path", paths.DaemonConfigPath).Msg("daemon config written")
 
 	return cfg, nil
-}
-
-// mergeRequestedComponents adds the block a fresh install would write when
-// --components requests block-node and cfg has none, and returns the names it
-// added. A consensus-node block is never added here; the component check
-// reports it instead.
-func mergeRequestedComponents(cfg *daemon.DaemonConfig, componentsFlag string, paths models.WeaverPaths) []string {
-	cs := prompt.ParseComponentsFlag(componentsFlag)
-	var added []string
-	if cs.Has(prompt.ComponentBlockNode) && cfg.Components.BlockNode == nil {
-		cfg.Components.BlockNode = &daemon.BlockNodeComponentConfig{
-			Enabled:    true,
-			Kubeconfig: paths.DaemonBNKubeconfigPath,
-			Monitors:   daemon.BlockNodeMonitors{TrafficShaper: true},
-		}
-		added = append(added, prompt.ComponentBlockNode)
-	}
-	return added
 }
 
 // applyFlagOverrides writes any explicitly-set flag values into cfg.
@@ -450,14 +421,13 @@ func resolutionHints(err error) []string {
 
 // componentsToCheck returns the daemon.yaml the pre-check reads and what the
 // install flags ask of it: the file --from-config is about to copy into place,
-// or the existing one. A --from-config file is copied as is, so --bn-orbit
-// cannot add block-node to it.
+// or the existing one.
 func componentsToCheck(paths models.WeaverPaths) (string, componentRequest) {
 	req := requestedComponents(paths)
 	if flagFromConfig == "" {
 		return paths.DaemonConfigPath, req
 	}
-	req.bnOrbit, req.fromConfig = "", true
+	req.fromConfig = true
 	src := flagFromConfig
 	if abs, err := filepath.Abs(src); err == nil {
 		src = abs
@@ -469,7 +439,6 @@ func componentsToCheck(paths models.WeaverPaths) (string, componentRequest) {
 func requestedComponents(paths models.WeaverPaths) componentRequest {
 	return componentRequest{
 		components:   flagComponents,
-		bnOrbit:      flagBNOrbit,
 		cnKubeconfig: paths.DaemonCNKubeconfigPath,
 	}
 }

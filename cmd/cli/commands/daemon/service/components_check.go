@@ -3,6 +3,9 @@
 package service
 
 import (
+	"errors"
+	"io/fs"
+	"os"
 	"strings"
 
 	"github.com/automa-saga/errx"
@@ -14,12 +17,10 @@ import (
 )
 
 // componentRequest is what install was asked for: the --components value, the
-// --bn-orbit that lets install add a block-node block daemon.yaml does not have
-// yet, the consensus-node kubeconfig path an added block must point at, and
-// whether the file checked is a --from-config source.
+// consensus-node kubeconfig path a hand-added block must point at, and whether
+// the file checked is a --from-config source.
 type componentRequest struct {
 	components   string
-	bnOrbit      string
 	cnKubeconfig string
 	fromConfig   bool
 }
@@ -46,7 +47,7 @@ func componentProblems(cfgPath string, cfg daemon.DaemonConfig, req componentReq
 		}
 	}
 	if cs.Has(prompt.ComponentBlockNode) {
-		if p, ok := blockNodeProblem(cfg.Components.BlockNode, req); ok {
+		if p, ok := blockNodeProblem(cfg.Components.BlockNode); ok {
 			problems = append(problems, p)
 		}
 	}
@@ -90,45 +91,44 @@ func consensusNodeProblem(cfgPath string, cn *daemon.ConsensusNodeComponentConfi
 	return p, true
 }
 
-// blockNodeProblem reports a block-node block that is missing without the
-// --bn-orbit install needs to add it, or present but not provisioned.
-func blockNodeProblem(bn *daemon.BlockNodeComponentConfig, req componentRequest) (componentProblem, bool) {
-	if bn == nil {
-		if req.bnOrbit != "" {
-			return componentProblem{}, false
-		}
-		return componentProblem{
-			name:  prompt.ComponentBlockNode,
-			state: "absent",
-			hints: []string{
-				"For block-node, re-run with its namespace: " +
-					"sudo solo-provisioner daemon service install --components=block-node --bn-orbit=<namespace>",
-			},
-		}, true
-	}
-	if bn.Enabled && bn.Monitors.TrafficShaper {
-		return componentProblem{}, false
-	}
-	state := "disabled"
-	if bn.Enabled {
+// blockNodeProblem reports a block-node block that is missing, or present but
+// not provisioned. block node install and reconfigure write this block from
+// the block node's traffic-shaping setting, so install never adds or enables
+// it in an existing daemon.yaml. Those commands provision block-node for the
+// daemon only when it is not running, hence the stop.
+func blockNodeProblem(bn *daemon.BlockNodeComponentConfig) (componentProblem, bool) {
+	var state string
+	switch {
+	case bn == nil:
+		state = "absent"
+	case !bn.Enabled:
+		state = "disabled"
+	case !bn.Monitors.TrafficShaper:
 		state = "traffic_shaper: false"
+	default:
+		return componentProblem{}, false
 	}
 	return componentProblem{
 		name:  prompt.ComponentBlockNode,
 		state: state,
 		hints: []string{
+			"For block-node, if the daemon is running, stop it first so the next command provisions block-node for it: " +
+				"sudo solo-provisioner daemon service stop",
 			"For block-node, if the block node is installed: sudo solo-provisioner block node reconfigure --profile=<profile> --traffic-shaping-enabled",
 			"For block-node, if it is not: sudo solo-provisioner block node install --profile=<profile> --traffic-shaping-enabled",
+			"For block-node, if you stopped the daemon and that command fails, start it again: sudo solo-provisioner daemon service start",
 		},
 	}, true
 }
 
 // precheckRequestedComponents fails when req names an unknown component, or a
-// component an existing daemon.yaml at cfgPath would leave unprovisioned. It
-// only reads the file. It skips the second check when the file is missing
-// (install builds a new one, or reports a missing --from-config source) or
-// malformed (resolveDaemonConfig reports it). A malformed --from-config source
-// fails here, before install copies it into place.
+// component the daemon config at cfgPath would leave unprovisioned. It only
+// reads the file. It skips the second check when an existing daemon.yaml is
+// missing (install builds a new one) or malformed (resolveDaemonConfig reports
+// it). A --from-config source that is missing, unreadable or malformed fails
+// here, with or without --components, before install copies it into place. A
+// source that is not a regular file, such as a pipe, can be read only once, so
+// it is left unchecked for the copy.
 func precheckRequestedComponents(cfgPath string, req componentRequest) error {
 	if unknown := prompt.ParseComponentsFlag(req.components).Unknown(); len(unknown) > 0 {
 		return errx.Decorate(
@@ -138,8 +138,31 @@ func precheckRequestedComponents(cfgPath string, req componentRequest) error {
 				prompt.KnownComponents().String()+"> (with any other flags you used)")
 	}
 
+	if req.fromConfig {
+		info, err := os.Stat(cfgPath)
+		if err != nil {
+			return fromConfigUnreadable(cfgPath, err)
+		}
+		if info.IsDir() {
+			return errx.Decorate(
+				errorx.IllegalArgument.New("--from-config %s is a directory", cfgPath),
+				reasons.InvalidArgument,
+				"Pass the path of a daemon config file, then re-run the same command")
+		}
+		if !info.Mode().IsRegular() {
+			logx.As().Warn().Str("path", cfgPath).Str("components", req.components).
+				Msg("--from-config is not a regular file and can be read only once, so it is copied without checking it")
+			return nil
+		}
+		f, err := os.Open(cfgPath)
+		if err != nil {
+			return fromConfigUnreadable(cfgPath, err)
+		}
+		_ = f.Close()
+	}
+
 	cfg, err := daemon.LoadDaemonConfig(cfgPath)
-	if err != nil && req.fromConfig && !daemon.IsConfigNotFound(err) {
+	if err != nil && req.fromConfig {
 		// Install would copy this file over daemon.yaml before loading it, so
 		// refuse it here, with or without --components.
 		return errx.Decorate(
@@ -153,6 +176,22 @@ func precheckRequestedComponents(cfgPath string, req componentRequest) error {
 		return nil
 	}
 	return componentProblemsError(cfgPath, cfg, req)
+}
+
+// fromConfigUnreadable is the error for a --from-config source at src that
+// cannot be read.
+func fromConfigUnreadable(src string, err error) error {
+	reason := reasons.InvalidArgument
+	switch {
+	case errors.Is(err, fs.ErrNotExist):
+		reason = reasons.FileMissing
+	case errors.Is(err, fs.ErrPermission):
+		reason = reasons.PermissionDenied
+	}
+	return errx.Decorate(
+		errorx.IllegalArgument.Wrap(err, "--from-config %s cannot be read", src),
+		reason,
+		"Check that "+src+" exists and is readable: ls -la "+src+", then re-run the same command")
 }
 
 // componentProblemsError returns the error for the components req names that

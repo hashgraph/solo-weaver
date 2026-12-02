@@ -156,7 +156,7 @@ func TestInstall_RunningServiceStillRefusedWhenComponentsAreFine(t *testing.T) {
 
 func TestInstall_FromConfigChecksTheSourceFile(t *testing.T) {
 	src := writeDaemonYAML(t, disabledBlockNodeConfig())
-	setInstallFlags(t, installFlags{components: "block-node", bnOrbit: "block-node", fromConfig: src})
+	setInstallFlags(t, installFlags{components: "block-node", fromConfig: src})
 	fakeServiceRunning(t, true)
 
 	err, before, after := runInstall(t, enabledBlockNodeConfig())
@@ -205,39 +205,51 @@ func TestInstall_FromConfigRejectsUnknownComponents(t *testing.T) {
 	assert.Equal(t, reasons.InvalidArgument, reason, "got %v", err)
 }
 
-func TestInstall_AbsentBlockNodeIsAddedAndInstalled(t *testing.T) {
+func TestInstall_AbsentBlockNodeLeavesDaemonYAMLUnchanged(t *testing.T) {
+	// --bn-orbit does not make an absent block-node acceptable.
 	setInstallFlags(t, installFlags{components: "block-node", bnOrbit: "bn-orbit"})
+	fakeServiceRunning(t, false)
+
+	err, before, after := runInstall(t, daemon.DaemonConfig{
+		Components: daemon.DaemonComponents{ConsensusNode: enabledConsensusNode()},
+	})
+
+	require.Error(t, err)
+	reason, _ := errx.ReasonOf(err)
+	assert.Equal(t, reasons.PreconditionNotMet, reason, "got %v", err)
+	assert.Contains(t, err.Error(), "block-node (absent)")
+	assert.Equal(t, string(before), string(after), "daemon.yaml must be unchanged")
+}
+
+func TestInstall_FromConfigSourceThatCannotBeReadFailsBeforeRunningCheck(t *testing.T) {
+	src := filepath.Join(t.TempDir(), "absent.yaml")
+	setInstallFlags(t, installFlags{fromConfig: src})
+	fakeServiceRunning(t, true)
+
+	err, before, after := runInstall(t, enabledBlockNodeConfig())
+
+	require.Error(t, err)
+	reason, _ := errx.ReasonOf(err)
+	assert.Equal(t, reasons.FileMissing, reason, "got %v", err)
+	assert.Contains(t, err.Error(), "--from-config "+src+" cannot be read")
+	assert.NotContains(t, err.Error(), "already running")
+	assert.Equal(t, string(before), string(after), "daemon.yaml must be unchanged")
+}
+
+func TestInstall_PipedFromConfigIsCopiedWhole(t *testing.T) {
+	data, err := os.ReadFile(writeDaemonYAML(t, enabledBlockNodeConfig()))
+	require.NoError(t, err)
+	src, _ := pipeSource(t, data)
+	setInstallFlags(t, installFlags{components: "block-node", fromConfig: src})
 	fakeServiceRunning(t, false)
 	workflowReturns(nil, nil)
 
-	err, _, _ := runInstall(t, daemon.DaemonConfig{
+	err, _, after := runInstall(t, daemon.DaemonConfig{
 		Components: daemon.DaemonComponents{ConsensusNode: enabledConsensusNode()},
 	})
 
 	require.NoError(t, err)
-	onDisk, loadErr := daemon.LoadDaemonConfig(models.Paths().DaemonConfigPath)
-	require.NoError(t, loadErr)
-	require.NotNil(t, onDisk.Components.BlockNode)
-	assert.Equal(t, "bn-orbit", onDisk.Components.BlockNode.Orbit)
-	assert.Equal(t, enabledConsensusNode(), onDisk.Components.ConsensusNode)
-}
-
-func TestResolveDaemonConfig_MergesAbsentBlockNodeWithItsOrbit(t *testing.T) {
-	setInstallFlags(t, installFlags{components: "block-node", bnOrbit: "bn-orbit"})
-
-	got, paths, err := resolveCase2(t, daemon.DaemonConfig{
-		Components: daemon.DaemonComponents{ConsensusNode: enabledConsensusNode()},
-	})
-
-	require.NoError(t, err)
-	assert.Equal(t, &daemon.BlockNodeComponentConfig{
-		Enabled:    true,
-		Orbit:      "bn-orbit",
-		Kubeconfig: paths.DaemonBNKubeconfigPath,
-		Monitors:   daemon.BlockNodeMonitors{TrafficShaper: true},
-	}, got.Components.BlockNode)
-	_, err = daemon.LoadDaemonConfig(paths.DaemonConfigPath)
-	assert.NoError(t, err, "daemon.yaml must stay loadable")
+	assert.Equal(t, string(data), string(after), "daemon.yaml must be the piped source")
 }
 
 func TestResolveDaemonConfig_RefusesAbsentConsensusNodeEvenWithItsFlags(t *testing.T) {
@@ -274,15 +286,6 @@ func TestInstall_ConfigWrittenAfterPrecheckIsCheckedAgain(t *testing.T) {
 	reason, _ := errx.ReasonOf(err)
 	assert.Equal(t, reasons.PreconditionNotMet, reason, "got %v", err)
 	assert.Contains(t, err.Error(), "consensus-node (absent)")
-}
-
-func TestMergeRequestedComponents_AddsOnlyBlockNode(t *testing.T) {
-	paths := *models.NewWeaverPaths(t.TempDir())
-
-	cfg := daemon.DaemonConfig{}
-	assert.Equal(t, []string{"block-node"}, mergeRequestedComponents(&cfg, "consensus-node,block-node", paths))
-	assert.Nil(t, cfg.Components.ConsensusNode)
-	assert.Empty(t, mergeRequestedComponents(&cfg, "consensus-node,block-node", paths), "a second merge adds nothing")
 }
 
 func TestApplyFlagOverrides_SameValueIsNoChange(t *testing.T) {
