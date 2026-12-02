@@ -47,6 +47,7 @@ func TestSetupBlockNode_FreshInstall(t *testing.T) {
 
 	testutil.Reset(t)
 	SetupPrerequisitesToLevel(t, SetupMetalLBLevel)
+	runSteps(t, "install-solo-operator", InstallSoloOperator("", false))
 	inputs := newTestBlockNodeInputs(models.ProfileMainnet)
 
 	wb := SetupBlockNode(inputs)
@@ -130,6 +131,7 @@ func TestSetupBlockNodeLocal_FreshInstall(t *testing.T) {
 
 	testutil.Reset(t)
 	SetupPrerequisitesToLevel(t, SetupMetalLBLevel)
+	runSteps(t, "install-solo-operator", InstallSoloOperator("", false))
 
 	inputs := newTestBlockNodeInputs(models.ProfileLocal)
 
@@ -261,6 +263,7 @@ func TestResetBlockNode_Success(t *testing.T) {
 
 	testutil.Reset(t)
 	SetupPrerequisitesToLevel(t, SetupMetalLBLevel)
+	runSteps(t, "install-solo-operator", InstallSoloOperator("", false))
 
 	// Install block node first
 	inputs := newTestBlockNodeInputs(models.ProfileLocal)
