@@ -1,0 +1,34 @@
+//go:build require_cluster
+
+// SPDX-License-Identifier: Apache-2.0
+
+package clusterupgrade
+
+import (
+	"os"
+	"testing"
+
+	"github.com/stretchr/testify/require"
+)
+
+// TestWithCluster_ApplyStructuralHop applies the structural hop for
+// HOP_COMPONENT (node-exporter or external-secrets) from HOP_FROM to HOP_TO to
+// the live cluster, against the real state directory. Run it as root on a VM:
+//
+//	HOP_COMPONENT=node-exporter HOP_FROM=4.4.9 HOP_TO=4.59.0 go test -tags require_cluster \
+//	  -run '^TestWithCluster_ApplyStructuralHop$' ./internal/bll/clusterupgrade/
+func TestWithCluster_ApplyStructuralHop(t *testing.T) {
+	component, from, to := os.Getenv("HOP_COMPONENT"), os.Getenv("HOP_FROM"), os.Getenv("HOP_TO")
+	if component == "" || from == "" || to == "" {
+		t.Skip("set HOP_COMPONENT, HOP_FROM and HOP_TO")
+	}
+	step := StepReplace
+	if component == "external-secrets" {
+		step = StepMigrate
+	}
+
+	ctx, src, locks, run := liveSourcesOnHost(t)
+
+	require.NoError(t, ApplyStructuralHop(ctx, src, locks, run,
+		Hop{Kind: KindStructural, Step: step, Component: component, From: from, To: to}))
+}
