@@ -5,11 +5,17 @@ package steps
 import (
 	"cmp"
 	"context"
+	"errors"
 	"fmt"
+	"io/fs"
 	"net"
+	"os"
 	"path"
 	"runtime"
+	"slices"
+	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/automa-saga/automa"
@@ -27,11 +33,13 @@ import (
 )
 
 // runBashScript, configureKubeconfig, restoreMissingKubeconfigs,
-// readRecordedVersion and criReachable are package vars so tests can stub
-// kubeadm, the admin kubeconfig copies, kubeadm's recorded version and CRI-O.
+// readRecordedVersion, criReachable and runningControlPlane are package vars so
+// tests can stub kubeadm, the admin kubeconfig copies, kubeadm's recorded
+// version, CRI-O and the host's processes.
 var (
 	runBashScript       = automa_steps.RunBashScript
 	readRecordedVersion = state.ReadSoftwareVersionFromDisk
+	runningControlPlane = func() ([]string, error) { return controlPlaneProcesses("/proc") }
 	criReachable        = func(socket string) error {
 		conn, err := net.DialTimeout("unix", socket, 2*time.Second)
 		if err != nil {
@@ -341,7 +349,9 @@ func kubeconfigCopyError(err error) error {
 // ResetCluster runs kubeadm reset to tear down the Kubernetes cluster. It
 // skips the reset when kubeadm is absent and no control plane is left on the
 // host, and refuses when kubeadm fails verification, or when kubeadm is missing
-// or CRI-O is down while a control plane is still on the host.
+// or CRI-O is down while a control plane is still on the host: its files, or
+// its processes still running. It fails when the reset fails or leaves a
+// control-plane process running.
 func ResetCluster() *automa.StepBuilder {
 	return automa.NewStepBuilder().WithId("reset-cluster").
 		WithPrepare(func(ctx context.Context, stp automa.Step) (context.Context, error) {
@@ -372,7 +382,8 @@ func ResetCluster() *automa.StepBuilder {
 				logx.As().Info().
 					Str("kubeadm", path.Join(models.Paths().SandboxBinDir, "kubeadm")).
 					Strs("checked", kubernetesConfigDirs()).
-					Msg("kubeadm binary not found and no Kubernetes control plane on this host, skipping kubeadm reset")
+					Str("processes_checked", controlPlaneProcessPattern()).
+					Msg("kubeadm binary not found and no Kubernetes control plane on this host, files or running processes, skipping kubeadm reset")
 				stp.State().Global().Set(clusterResetCompleted, true)
 				return automa.SkippedReport(stp,
 					automa.WithDetail("kubeadm is absent and no control plane was found; nothing to reset"))
@@ -382,6 +393,9 @@ func ResetCluster() *automa.StepBuilder {
 			}
 
 			if err := runKubeadmReset(); err != nil {
+				return automa.FailureReport(stp, automa.WithError(err))
+			}
+			if err := checkControlPlaneStopped(); err != nil {
 				return automa.FailureReport(stp, automa.WithError(err))
 			}
 
@@ -425,25 +439,70 @@ func AfterClusterReset(teardown ...automa.Builder) *automa.WorkflowBuilder {
 // teardown must not go on.
 func runKubeadmReset() error {
 	logsDir := models.Paths().LogsDir
-	logPath := path.Join(logsDir, "kubeadm-reset.log")
+	logPath := kubeadmResetLogPath()
 	script := fmt.Sprintf("mkdir -p %s && %s > %s 2>&1", logsDir, kubeadmResetCommand(), logPath)
 	if _, err := runBashScript([]string{script}, ""); err != nil {
 		return errx.Decorate(
 			errorx.ExternalError.Wrap(err, "kubeadm reset failed, so the rest of the uninstall was not run; the control plane on this host may be partly removed"),
 			ReasonHostCommandFailed,
 			fmt.Sprintf("Read kubeadm's output in %s: it says what failed", logPath),
+			"If it failed to unmount a path under /var/lib/kubelet, stop what holds it ('sudo fuser -vm <path>') or reboot the host, "+
+				"then re-run 'solo-provisioner kube cluster uninstall'",
 			"Fix what it reports, then re-run 'solo-provisioner kube cluster uninstall'")
 	}
 	return nil
 }
 
-// kubeadmResetCommand resets the control plane on this host through CRI-O.
-func kubeadmResetCommand() string {
-	return fmt.Sprintf("sudo %s/kubeadm reset --force --cri-socket unix://%s", models.Paths().SandboxBinDir, crioSocketPath())
+func kubeadmResetLogPath() string {
+	return path.Join(models.Paths().LogsDir, "kubeadm-reset.log")
 }
 
-func crioSocketPath() string {
-	return path.Join(models.Paths().SandboxDir, "var", "run", "crio", "crio.sock")
+// checkControlPlaneStopped fails a reset that exited 0 but left the control
+// plane running: through a CRI-O that does not know its containers (restarted
+// after a teardown wiped its state, or hung), kubeadm reset stops nothing.
+func checkControlPlaneStopped() error {
+	start := time.Now()
+	procs, scans, err := controlPlaneAfterReset()
+	if err != nil {
+		return errx.Decorate(
+			errorx.Decorate(err, "kubeadm reset finished but could not check for running Kubernetes control-plane processes, "+
+				"so the rest of the uninstall was not run"),
+			reasons.PreconditionNotMet,
+			"Check that /proc is readable, then re-run this command")
+	}
+	if len(procs) > 0 {
+		logx.As().Warn().Strs("processes", procs).Int("scans", scans).Dur("waited", time.Since(start)).
+			Msg("Kubernetes control-plane processes still running after kubeadm reset")
+		return errx.Decorate(
+			errorx.IllegalState.New("kubeadm reset finished but the control plane is still running (%s), "+
+				"so the rest of the uninstall was not run", strings.Join(procs, ", ")),
+			reasons.PreconditionNotMet,
+			fmt.Sprintf("Read kubeadm's output in %s: it shows whether it failed to remove containers", kubeadmResetLogPath()),
+			rebootForControlPlaneProcessesHint,
+			notThisClusterHint)
+	}
+	logx.As().Info().Str("processes_checked", controlPlaneProcessPattern()).Int("scans", scans).Dur("waited", time.Since(start)).
+		Msg("No Kubernetes control-plane process left running after kubeadm reset")
+	return nil
+}
+
+// controlPlaneAfterReset scans until no control-plane process is left or
+// postResetWait has passed, and returns the last scan and how many it took.
+func controlPlaneAfterReset() (procs []string, scans int, err error) {
+	deadline := time.Now().Add(postResetWait)
+	for {
+		scans++
+		procs, err = runningControlPlane()
+		if err != nil || len(procs) == 0 || !time.Now().Before(deadline) {
+			return procs, scans, err
+		}
+		time.Sleep(postResetPoll)
+	}
+}
+
+// kubeadmResetCommand resets the control plane on this host through CRI-O.
+func kubeadmResetCommand() string {
+	return fmt.Sprintf("sudo %s/kubeadm reset --force --cri-socket unix://%s", models.Paths().SandboxBinDir, software.SandboxCrioSocketPath())
 }
 
 // resetPlan is what ResetCluster does with this host. The zero value is no
@@ -483,45 +542,167 @@ func planClusterReset() (resetPlan, error) {
 
 	// Without kubeadm the reset cannot run, which is fine only when there is
 	// no cluster left to reset.
-	cp, cpErr := detectControlPlane(kubernetesConfigDirs())
-	if cpErr != nil {
-		return 0, controlPlaneCheckError(cpErr)
+	cp, procs, checkErr := findControlPlane()
+	if checkErr != nil {
+		return 0, checkErr
 	}
-	if len(cp.evidence) > 0 {
-		found := strings.Join(cp.evidence, ", ")
-		hints := append(kubeadmRestoreHints(kubeadmPath, recordedKubeadmVersion(), cp.version),
+	if len(cp.evidence) == 0 && len(procs) == 0 {
+		return resetSkip, nil
+	}
+	var hints []string
+	switch {
+	case len(cp.evidence) == 0:
+		// Left by a teardown that skipped the reset: nothing for kubeadm to read.
+		hints = []string{rebootForControlPlaneProcessesHint, notThisClusterHint}
+	case len(procs) > 0:
+		hints = kubeadmRestoreHints(kubeadmPath, recordedKubeadmVersion(), cp.version)
+	default:
+		hints = append(kubeadmRestoreHints(kubeadmPath, recordedKubeadmVersion(), cp.version),
 			fmt.Sprintf("If the cluster is already gone ('sudo kubectl --kubeconfig /etc/kubernetes/admin.conf get --raw /readyz' fails "+
-				"and 'sudo systemctl is-active kubelet crio' reports both inactive), remove %s, then re-run 'solo-provisioner kube cluster uninstall'", found))
-		return 0, errx.Decorate(
-			errorx.Decorate(err, "kubeadm is missing and a Kubernetes control plane is still on this host (%s), so the Kubernetes reset was not run", found),
-			reasons.PreconditionNotMet,
-			hints...)
+				"and 'sudo pgrep -x \"%s\"' prints nothing), remove %s, then re-run 'solo-provisioner kube cluster uninstall'",
+				controlPlaneProcessPattern(), strings.Join(cp.evidence, ", ")))
 	}
-	return resetSkip, nil
+	return 0, errx.Decorate(
+		errorx.Decorate(err, "kubeadm is missing and a Kubernetes control plane is still on this host (%s), so the Kubernetes reset was not run",
+			strings.Join(append(slices.Clone(cp.evidence), procs...), ", ")),
+		reasons.PreconditionNotMet,
+		hints...)
+}
+
+// findControlPlane returns the control plane's files and its running
+// processes, or the decorated error of the check that could not be made.
+func findControlPlane() (existingControlPlane, []string, error) {
+	cp, err := detectControlPlane(kubernetesConfigDirs())
+	if err != nil {
+		return cp, nil, controlPlaneCheckError(err)
+	}
+	procs, err := runningControlPlane()
+	if err != nil {
+		return cp, nil, errx.Decorate(
+			errorx.Decorate(err, "could not check for running Kubernetes control-plane processes, so the Kubernetes reset was not run"),
+			reasons.PreconditionNotMet,
+			"Check that /proc is readable, then re-run this command")
+	}
+	return cp, procs, nil
 }
 
 // checkCRIForReset refuses a reset that would leave the control plane running:
 // with CRI-O down, kubeadm reset cannot stop the containers yet exits 0.
 func checkCRIForReset() error {
-	socket := crioSocketPath()
+	socket := software.SandboxCrioSocketPath()
 	dialErr := criReachable(socket)
 	if dialErr == nil {
 		return nil
 	}
-	cp, err := detectControlPlane(kubernetesConfigDirs())
+	cp, procs, err := findControlPlane()
 	if err != nil {
-		return controlPlaneCheckError(errorx.Decorate(err, "CRI-O is not reachable at %s", socket))
+		return errorx.Decorate(err, "CRI-O is not reachable at %s", socket)
 	}
-	if len(cp.evidence) == 0 {
+	if len(cp.evidence) == 0 && len(procs) == 0 {
 		return nil
 	}
-	found := strings.Join(cp.evidence, ", ")
-	return errx.Decorate(
-		errorx.IllegalState.Wrap(dialErr, "CRI-O is not reachable at %s and a Kubernetes control plane is still on this host (%s), so the Kubernetes reset was not run", socket, found),
-		reasons.PreconditionNotMet,
+	hints := []string{
 		"Start CRI-O with 'sudo systemctl start crio', then re-run 'solo-provisioner kube cluster uninstall'",
 		"If it does not start, check 'sudo systemctl status crio' and 'sudo journalctl -u crio'",
-		fmt.Sprintf("If CRI-O cannot be started, reboot the host to stop the containers it left, remove %s, then re-run 'solo-provisioner kube cluster uninstall'", found))
+		fmt.Sprintf("If CRI-O cannot be started, reboot the host to stop the containers it left, remove %s, "+
+			"then re-run 'solo-provisioner kube cluster uninstall'", strings.Join(cp.evidence, ", ")),
+	}
+	if len(cp.evidence) == 0 {
+		// Left by a teardown that skipped the reset, which also removed CRI-O's
+		// state: a restarted CRI-O no longer knows these containers.
+		hints = []string{rebootForControlPlaneProcessesHint, notThisClusterHint}
+	}
+	return errx.Decorate(
+		errorx.IllegalState.Wrap(dialErr, "CRI-O is not reachable at %s and a Kubernetes control plane is still on this host (%s), so the Kubernetes reset was not run",
+			socket, strings.Join(append(slices.Clone(cp.evidence), procs...), ", ")),
+		reasons.PreconditionNotMet,
+		hints...)
+}
+
+// postResetPoll and postResetWait bound the re-scan after a reset: a killed
+// process may still be listed until it is reaped.
+var (
+	postResetPoll = 200 * time.Millisecond
+	postResetWait = 5 * time.Second
+)
+
+const (
+	rebootForControlPlaneProcessesHint = "Reboot the host to stop the control-plane processes left running, " +
+		"then re-run 'solo-provisioner kube cluster uninstall'"
+	// The scan matches names only, so another Kubernetes or etcd on the host
+	// counts too, and a reboot may restart it.
+	notThisClusterHint = "If these processes are not this cluster's (another Kubernetes or etcd on this host: " +
+		"check them with 'ps -o pid,ppid,args -p <pid>'), stop them, then re-run 'solo-provisioner kube cluster uninstall'"
+)
+
+// controlPlaneProcessNames are the control plane's names in /proc/<pid>/comm,
+// which the kernel cuts to 15 characters, and their full names.
+var controlPlaneProcessNames = []struct{ comm, name string }{
+	{"kube-apiserver", "kube-apiserver"},
+	{"etcd", "etcd"},
+	{"kube-controller", "kube-controller-manager"},
+	{"kube-scheduler", "kube-scheduler"},
+}
+
+// controlPlaneProcessPattern matches the control plane's comm names, for pgrep -x.
+func controlPlaneProcessPattern() string {
+	comms := make([]string, 0, len(controlPlaneProcessNames))
+	for _, p := range controlPlaneProcessNames {
+		comms = append(comms, p.comm)
+	}
+	return strings.Join(comms, "|")
+}
+
+// controlPlaneProcessName is the full name of a control-plane comm, or "".
+func controlPlaneProcessName(comm string) string {
+	for _, p := range controlPlaneProcessNames {
+		if p.comm == comm {
+			return p.name
+		}
+	}
+	return ""
+}
+
+// controlPlaneProcesses lists the control-plane processes under procDir as
+// "<name> (pid <pid>)", as 'pgrep -x' would. Containers outlive a stopped CRI-O
+// and removed files, so this finds a control plane the files no longer show.
+// Processes that exit mid-scan are skipped.
+func controlPlaneProcesses(procDir string) ([]string, error) {
+	entries, err := os.ReadDir(procDir)
+	if err != nil {
+		return nil, errorx.ExternalError.Wrap(err, "failed to list the processes in %s", procDir)
+	}
+	var found []string
+	for _, e := range entries {
+		pid := e.Name()
+		if _, err := strconv.Atoi(pid); err != nil {
+			continue
+		}
+		comm, running, err := readProcFile(procDir, pid, "comm")
+		if err != nil {
+			return nil, err
+		}
+		name := controlPlaneProcessName(strings.TrimSpace(comm))
+		if !running || name == "" {
+			continue
+		}
+		found = append(found, fmt.Sprintf("%s (pid %s)", name, pid))
+	}
+	return found, nil
+}
+
+// readProcFile reads one file of a process; running is false when the
+// process has exited.
+func readProcFile(procDir, pid, name string) (content string, running bool, err error) {
+	p := path.Join(procDir, pid, name)
+	b, err := os.ReadFile(p)
+	if errors.Is(err, fs.ErrNotExist) || errors.Is(err, syscall.ESRCH) {
+		return "", false, nil
+	}
+	if err != nil {
+		return "", false, errorx.ExternalError.Wrap(err, "failed to read %s", p)
+	}
+	return string(b), true, nil
 }
 
 func controlPlaneCheckError(err error) error {

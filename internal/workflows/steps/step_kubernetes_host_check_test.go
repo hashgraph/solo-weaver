@@ -293,6 +293,7 @@ func leftoverControlPlane(t *testing.T, version string, files ...string) string 
 	orig := kubernetesConfigDirs
 	kubernetesConfigDirs = func() []string { return []string{filepath.Join(t.TempDir(), "empty"), dir} }
 	t.Cleanup(func() { kubernetesConfigDirs = orig })
+	stubControlPlaneProcesses(t, nil, nil)
 	return dir
 }
 
@@ -301,6 +302,7 @@ func noControlPlane(t *testing.T) {
 	orig := kubernetesConfigDirs
 	kubernetesConfigDirs = func() []string { return []string{t.TempDir(), t.TempDir()} }
 	t.Cleanup(func() { kubernetesConfigDirs = orig })
+	stubControlPlaneProcesses(t, nil, nil)
 }
 
 // stubAPIServer makes the API probe answer err and records the kubeconfigs it

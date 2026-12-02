@@ -11,6 +11,7 @@ import (
 	"sort"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/automa-saga/automa"
 	"github.com/automa-saga/errx"
@@ -191,12 +192,97 @@ func TestResetCluster_RefusalSaysHowToRestoreKubeadm(t *testing.T) {
 			assert.Equal(t, []string{
 				tt.restoreHint,
 				"If the cluster is already gone ('sudo kubectl --kubeconfig /etc/kubernetes/admin.conf get --raw /readyz' fails " +
-					"and 'sudo systemctl is-active kubelet crio' reports both inactive), remove " +
+					"and 'sudo pgrep -x \"kube-apiserver|etcd|kube-controller|kube-scheduler\"' prints nothing), remove " +
 					filepath.Join(dir, "admin.conf") + ", " + filepath.Join(dir, "manifests/kube-apiserver.yaml") +
 					", then re-run 'solo-provisioner kube cluster uninstall'",
 			}, hints)
 		})
 	}
+}
+
+func TestResetCluster_RefusesWhenKubeadmIsAbsentAndTheControlPlaneStillRuns(t *testing.T) {
+	// A teardown that skipped the reset leaves no files, but the control
+	// plane's containers keep running and hold 6443.
+	noControlPlane(t)
+	scripts := stubKubeadm(t, nil)
+	stubControlPlaneProcesses(t, []string{"etcd (pid 790)", "kube-apiserver (pid 812)"}, nil)
+	stubVerifyExecutables(t, func(string) error {
+		return software.NewFileNotFoundError("/opt/solo/weaver/sandbox/bin/kubeadm")
+	})
+	stubRecordedKubeadm(t, "")
+
+	step, err := ResetCluster().Build()
+	require.NoError(t, err)
+
+	report := step.Execute(context.Background())
+	require.Error(t, report.Error)
+	assert.Equal(t, automa.StatusFailed, report.Status)
+	assert.Empty(t, *scripts, "kubeadm must not run")
+	assert.Contains(t, report.Error.Error(), "kubeadm is missing and a Kubernetes control plane is still on this host "+
+		"(etcd (pid 790), kube-apiserver (pid 812)), so the Kubernetes reset was not run")
+
+	reason, ok := errx.ReasonOf(report.Error)
+	require.True(t, ok)
+	assert.Equal(t, reasons.PreconditionNotMet, reason)
+	hints, ok := errx.Hints(report.Error)
+	require.True(t, ok)
+	assert.Equal(t, []string{
+		"Reboot the host to stop the control-plane processes left running, then re-run 'solo-provisioner kube cluster uninstall'",
+		"If these processes are not this cluster's (another Kubernetes or etcd on this host: check them with 'ps -o pid,ppid,args -p <pid>'), " +
+			"stop them, then re-run 'solo-provisioner kube cluster uninstall'",
+	}, hints)
+	assertCheckRefusesLikeTheStep(t, report.Error)
+}
+
+func TestResetCluster_RefusalWithFilesAndProcessesOnlySaysHowToRestoreKubeadm(t *testing.T) {
+	// The escape hint's "the cluster is already gone" is false while its
+	// processes run, and "remove" must never name a process.
+	listed := listedKubeadmVersions(t)[0]
+	dir := leftoverControlPlane(t, listed, "manifests/kube-apiserver.yaml")
+	stubControlPlaneProcesses(t, []string{"kube-apiserver (pid 812)"}, nil)
+	stubRecordedKubeadm(t, "")
+	stubVerifyExecutables(t, func(string) error {
+		return software.NewFileNotFoundError("/opt/solo/weaver/sandbox/bin/kubeadm")
+	})
+
+	_, err := planClusterReset()
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "("+filepath.Join(dir, "manifests/kube-apiserver.yaml")+", kube-apiserver (pid 812))")
+	hints, ok := errx.Hints(err)
+	require.True(t, ok)
+	assert.Equal(t, []string{
+		"Restore kubeadm " + listed + " with 'sudo curl -fL --create-dirs -o /opt/solo/weaver/sandbox/bin/kubeadm " +
+			"https://dl.k8s.io/release/v" + listed + "/bin/linux/" + runtime.GOARCH + "/kubeadm && " +
+			"sudo chmod 0755 /opt/solo/weaver/sandbox/bin/kubeadm', then re-run 'solo-provisioner kube cluster uninstall'",
+	}, hints)
+}
+
+func TestResetCluster_RefusesWhenTheProcessesCannotBeChecked(t *testing.T) {
+	// A scan that cannot see the processes is not proof that none run.
+	noControlPlane(t)
+	scripts := stubKubeadm(t, nil)
+	stubControlPlaneProcesses(t, nil, assert.AnError)
+	stubVerifyExecutables(t, func(string) error {
+		return software.NewFileNotFoundError("/opt/solo/weaver/sandbox/bin/kubeadm")
+	})
+
+	step, err := ResetCluster().Build()
+	require.NoError(t, err)
+
+	report := step.Execute(context.Background())
+	require.Error(t, report.Error)
+	assert.Equal(t, automa.StatusFailed, report.Status)
+	assert.Empty(t, *scripts, "kubeadm must not run")
+	assert.Contains(t, report.Error.Error(), "could not check for running Kubernetes control-plane processes, so the Kubernetes reset was not run")
+	assert.Contains(t, report.Error.Error(), assert.AnError.Error())
+
+	reason, ok := errx.ReasonOf(report.Error)
+	require.True(t, ok)
+	assert.Equal(t, reasons.PreconditionNotMet, reason)
+	hints, ok := errx.Hints(report.Error)
+	require.True(t, ok)
+	assert.Equal(t, []string{"Check that /proc is readable, then re-run this command"}, hints)
+	assertCheckRefusesLikeTheStep(t, report.Error)
 }
 
 func TestResetCluster_RefusesWhenTheControlPlaneCannotBeChecked(t *testing.T) {
@@ -251,6 +337,15 @@ func TestResetCluster_RunsKubeadmResetWhenKubeadmVerifies(t *testing.T) {
 	stubVerifyExecutables(t, func(string) error { return nil })
 	stubCRI(t, nil)
 	scripts := stubKubeadm(t, nil)
+	// A running control plane is what the reset stops through CRI-O.
+	scans := 0
+	runningControlPlane = func() ([]string, error) {
+		scans++
+		if len(*scripts) == 0 {
+			return []string{"kube-apiserver (pid 812)"}, nil
+		}
+		return nil, nil
+	}
 
 	step, err := ResetCluster().Build()
 	require.NoError(t, err)
@@ -264,7 +359,99 @@ func TestResetCluster_RunsKubeadmResetWhenKubeadmVerifies(t *testing.T) {
 		"the log dir exists before the redirect: %s", (*scripts)[0])
 	assert.True(t, strings.HasSuffix((*scripts)[0], " > /opt/solo/weaver/logs/kubeadm-reset.log 2>&1"),
 		"kubeadm's output is kept for the operator: %s", (*scripts)[0])
+	assert.Equal(t, 1, scans, "checked once, after the reset")
 	assert.NoError(t, CheckClusterResettable(), "a reset the step may run is not a refusal")
+}
+
+func TestResetCluster_FailsWhenTheControlPlaneOutlivesTheReset(t *testing.T) {
+	// A reset through a CRI-O that does not know the containers (restarted
+	// after a teardown wiped its state, or hung) exits 0 and stops nothing.
+	stubVerifyExecutables(t, func(string) error { return nil })
+	stubCRI(t, nil)
+	scripts := stubKubeadm(t, nil)
+	stubControlPlaneProcesses(t, []string{"kube-apiserver (pid 812)", "etcd (pid 790)"}, nil)
+	stubPostResetWait(t)
+
+	step, err := ResetCluster().Build()
+	require.NoError(t, err)
+
+	report := step.Execute(context.Background())
+	require.Error(t, report.Error)
+	assert.Equal(t, automa.StatusFailed, report.Status)
+	require.Len(t, *scripts, 1, "the reset ran")
+	assert.Contains(t, report.Error.Error(), "kubeadm reset finished but the control plane is still running "+
+		"(kube-apiserver (pid 812), etcd (pid 790)), so the rest of the uninstall was not run")
+
+	reason, ok := errx.ReasonOf(report.Error)
+	require.True(t, ok)
+	assert.Equal(t, reasons.PreconditionNotMet, reason)
+	hints, ok := errx.Hints(report.Error)
+	require.True(t, ok)
+	assert.Equal(t, []string{
+		"Read kubeadm's output in /opt/solo/weaver/logs/kubeadm-reset.log: it shows whether it failed to remove containers",
+		"Reboot the host to stop the control-plane processes left running, then re-run 'solo-provisioner kube cluster uninstall'",
+		"If these processes are not this cluster's (another Kubernetes or etcd on this host: check them with 'ps -o pid,ppid,args -p <pid>'), " +
+			"stop them, then re-run 'solo-provisioner kube cluster uninstall'",
+	}, hints)
+	assert.NoError(t, CheckClusterResettable(), "only the reset's outcome shows it")
+}
+
+func TestResetCluster_WaitsForTheControlPlaneToExitAfterTheReset(t *testing.T) {
+	// A killed process may still be listed for a moment after the reset.
+	stubVerifyExecutables(t, func(string) error { return nil })
+	stubCRI(t, nil)
+	stubKubeadm(t, nil)
+	scans := 0
+	orig := runningControlPlane
+	runningControlPlane = func() ([]string, error) {
+		scans++
+		if scans < 3 {
+			return []string{"kube-apiserver (pid 812)"}, nil
+		}
+		return nil, nil
+	}
+	t.Cleanup(func() { runningControlPlane = orig })
+	stubPostResetWait(t)
+
+	step, err := ResetCluster().Build()
+	require.NoError(t, err)
+
+	report := step.Execute(context.Background())
+	require.NoError(t, report.Error)
+	assert.Equal(t, automa.StatusSuccess, report.Status)
+	assert.Equal(t, 3, scans)
+}
+
+func TestResetCluster_FailsWhenTheProcessesCannotBeCheckedAfterTheReset(t *testing.T) {
+	stubVerifyExecutables(t, func(string) error { return nil })
+	stubCRI(t, nil)
+	stubKubeadm(t, nil)
+	stubControlPlaneProcesses(t, nil, assert.AnError)
+
+	step, err := ResetCluster().Build()
+	require.NoError(t, err)
+
+	report := step.Execute(context.Background())
+	require.Error(t, report.Error)
+	assert.Equal(t, automa.StatusFailed, report.Status)
+	assert.Contains(t, report.Error.Error(), "kubeadm reset finished but could not check for running Kubernetes "+
+		"control-plane processes, so the rest of the uninstall was not run")
+	assert.Contains(t, report.Error.Error(), assert.AnError.Error())
+
+	reason, ok := errx.ReasonOf(report.Error)
+	require.True(t, ok)
+	assert.Equal(t, reasons.PreconditionNotMet, reason)
+	hints, ok := errx.Hints(report.Error)
+	require.True(t, ok)
+	assert.Equal(t, []string{"Check that /proc is readable, then re-run this command"}, hints)
+}
+
+// stubPostResetWait makes the re-scan after a reset short.
+func stubPostResetWait(t *testing.T) {
+	t.Helper()
+	origPoll, origWait := postResetPoll, postResetWait
+	postResetPoll, postResetWait = time.Millisecond, 50*time.Millisecond
+	t.Cleanup(func() { postResetPoll, postResetWait = origPoll, origWait })
 }
 
 func TestResetCluster_FailsWhenKubeadmResetFails(t *testing.T) {
@@ -290,6 +477,8 @@ func TestResetCluster_FailsWhenKubeadmResetFails(t *testing.T) {
 	require.True(t, ok)
 	assert.Equal(t, []string{
 		"Read kubeadm's output in /opt/solo/weaver/logs/kubeadm-reset.log: it says what failed",
+		"If it failed to unmount a path under /var/lib/kubelet, stop what holds it ('sudo fuser -vm <path>') or reboot the host, " +
+			"then re-run 'solo-provisioner kube cluster uninstall'",
 		"Fix what it reports, then re-run 'solo-provisioner kube cluster uninstall'",
 	}, hints)
 }
@@ -408,6 +597,9 @@ func stubKubeadm(t *testing.T, copyErr error) *[]string {
 	}
 	configureKubeconfig = func() error { return copyErr }
 	t.Cleanup(func() { runBashScript, configureKubeconfig = origRun, origCopy })
+	// A stubbed reset leaves no control-plane process running; tests that need
+	// one stub the scan after this.
+	stubControlPlaneProcesses(t, nil, nil)
 	return scripts
 }
 
@@ -668,6 +860,13 @@ func TestAfterClusterReset_TearsDownOnlyAfterACompletedReset(t *testing.T) {
 			stubCRI(t, nil)
 			stubKubeadm(t, nil)
 		}, true},
+		"reset leaves the control plane running": {func(t *testing.T) {
+			stubVerifyExecutables(t, func(string) error { return nil })
+			stubCRI(t, nil)
+			stubKubeadm(t, nil)
+			stubControlPlaneProcesses(t, []string{"kube-apiserver (pid 812)"}, nil)
+			stubPostResetWait(t)
+		}, false},
 		"reset skipped": {func(t *testing.T) {
 			stubVerifyExecutables(t, func(string) error { return software.NewFileNotFoundError(kubeadmPath) })
 			noControlPlane(t)
@@ -814,6 +1013,57 @@ func TestResetCluster_RefusesWhenCRIOIsDownAndAControlPlaneIsOnHost(t *testing.T
 	assertCheckRefusesLikeTheStep(t, report.Error)
 }
 
+func TestResetCluster_RefusesWhenCRIOIsDownAndTheControlPlaneStillRuns(t *testing.T) {
+	noControlPlane(t)
+	scripts := stubKubeadm(t, nil)
+	stubControlPlaneProcesses(t, []string{"kube-apiserver (pid 812)"}, nil)
+	stubVerifyExecutables(t, func(string) error { return nil })
+	stubCRI(t, assert.AnError)
+
+	step, err := ResetCluster().Build()
+	require.NoError(t, err)
+
+	report := step.Execute(context.Background())
+	require.Error(t, report.Error)
+	assert.Empty(t, *scripts, "kubeadm must not run")
+	assert.Contains(t, report.Error.Error(), "CRI-O is not reachable at /opt/solo/weaver/sandbox/var/run/crio/crio.sock "+
+		"and a Kubernetes control plane is still on this host (kube-apiserver (pid 812)), so the Kubernetes reset was not run")
+	hints, ok := errx.Hints(report.Error)
+	require.True(t, ok)
+	// The teardown that left these removed CRI-O's state, so a restarted CRI-O
+	// would not know them and the reset would stop nothing.
+	assert.Equal(t, []string{
+		"Reboot the host to stop the control-plane processes left running, then re-run 'solo-provisioner kube cluster uninstall'",
+		"If these processes are not this cluster's (another Kubernetes or etcd on this host: check them with 'ps -o pid,ppid,args -p <pid>'), " +
+			"stop them, then re-run 'solo-provisioner kube cluster uninstall'",
+	}, hints)
+	assertCheckRefusesLikeTheStep(t, report.Error)
+}
+
+func TestResetCluster_RefusesWithCRIODownWhenTheProcessesCannotBeChecked(t *testing.T) {
+	noControlPlane(t)
+	scripts := stubKubeadm(t, nil)
+	stubControlPlaneProcesses(t, nil, assert.AnError)
+	stubVerifyExecutables(t, func(string) error { return nil })
+	stubCRI(t, assert.AnError)
+
+	step, err := ResetCluster().Build()
+	require.NoError(t, err)
+
+	report := step.Execute(context.Background())
+	require.Error(t, report.Error)
+	assert.Empty(t, *scripts, "kubeadm must not run")
+	assert.Contains(t, report.Error.Error(), "could not check for running Kubernetes control-plane processes, so the Kubernetes reset was not run")
+	assert.Contains(t, report.Error.Error(), "CRI-O is not reachable at /opt/solo/weaver/sandbox/var/run/crio/crio.sock")
+	reason, ok := errx.ReasonOf(report.Error)
+	require.True(t, ok)
+	assert.Equal(t, reasons.PreconditionNotMet, reason)
+	hints, ok := errx.Hints(report.Error)
+	require.True(t, ok)
+	assert.Equal(t, []string{"Check that /proc is readable, then re-run this command"}, hints)
+	assertCheckRefusesLikeTheStep(t, report.Error)
+}
+
 func TestResetCluster_RunsResetWithCRIODownWhenNoControlPlaneIsLeft(t *testing.T) {
 	// An uninstall stopped after its reset left CRI-O stopped and nothing to
 	// stop, so its re-run must still reset and tear down.
@@ -882,4 +1132,67 @@ func stubCRI(t *testing.T, err error) {
 	orig := criReachable
 	criReachable = func(string) error { return err }
 	t.Cleanup(func() { criReachable = orig })
+}
+
+func TestControlPlaneProcesses_FindsTheControlPlaneByProcessName(t *testing.T) {
+	procDir := t.TempDir()
+	fakeProcess(t, procDir, "1", "systemd")
+	fakeProcess(t, procDir, "790", "etcd")
+	fakeProcess(t, procDir, "801", "kube-controller") // the kernel cuts kube-controller-manager to 15 chars
+	fakeProcess(t, procDir, "805", "kube-scheduler")
+	fakeProcess(t, procDir, "812", "kube-apiserver")
+	fakeProcess(t, procDir, "950", "etcdctl") // only the exact names count
+	require.NoError(t, os.MkdirAll(filepath.Join(procDir, "sys"), 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(procDir, "uptime"), []byte("1.0 1.0\n"), 0o600))
+
+	found, err := controlPlaneProcesses(procDir)
+	require.NoError(t, err)
+	assert.Equal(t, []string{
+		"etcd (pid 790)",
+		"kube-controller-manager (pid 801)",
+		"kube-scheduler (pid 805)",
+		"kube-apiserver (pid 812)",
+	}, found)
+}
+
+func TestControlPlaneProcesses_SkipsAProcessThatExitedDuringTheScan(t *testing.T) {
+	procDir := t.TempDir()
+	// Exited before its comm was read.
+	require.NoError(t, os.MkdirAll(filepath.Join(procDir, "700"), 0o755))
+
+	found, err := controlPlaneProcesses(procDir)
+	require.NoError(t, err)
+	assert.Empty(t, found)
+}
+
+func TestControlPlaneProcesses_FailsWhenProcessesCannotBeRead(t *testing.T) {
+	// A scan that cannot see a process is not proof that none is running.
+	t.Run("no proc dir", func(t *testing.T) {
+		_, err := controlPlaneProcesses(filepath.Join(t.TempDir(), "proc"))
+		require.Error(t, err)
+	})
+	t.Run("unreadable comm", func(t *testing.T) {
+		procDir := t.TempDir()
+		require.NoError(t, os.MkdirAll(filepath.Join(procDir, "812", "comm"), 0o755))
+		_, err := controlPlaneProcesses(procDir)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), filepath.Join(procDir, "812", "comm"))
+	})
+}
+
+// stubControlPlaneProcesses makes the process scan answer procs and err.
+func stubControlPlaneProcesses(t *testing.T, procs []string, err error) {
+	t.Helper()
+	orig := runningControlPlane
+	runningControlPlane = func() ([]string, error) { return procs, err }
+	t.Cleanup(func() { runningControlPlane = orig })
+}
+
+// fakeProcess writes the comm file of a process under procDir, as /proc
+// shows it.
+func fakeProcess(t *testing.T, procDir, pid, comm string) {
+	t.Helper()
+	dir := filepath.Join(procDir, pid)
+	require.NoError(t, os.MkdirAll(dir, 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "comm"), []byte(comm+"\n"), 0o600))
 }

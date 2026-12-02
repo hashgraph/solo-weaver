@@ -300,15 +300,22 @@ once that command finishes.
 It resets the cluster with `kubeadm reset` before anything else, and refuses before tearing anything
 down when that reset cannot run: kubeadm fails verification or cannot be verified, or kubeadm is
 missing from `/opt/solo/weaver/sandbox/bin` or CRI-O is not running while a control plane is still
-on the host (`admin.conf` or a control-plane static pod manifest under `/etc/kubernetes` or its
-sandbox copy `/opt/solo/weaver/sandbox/etc/kubernetes`), or those directories cannot be checked. The
-refusal holds with `--force` and with `--continue-on-error`, so no flag tears down a cluster whose
-reset cannot run. The error names the files it found and how to fix it (put kubeadm back, or start
-CRI-O); do that, then re-run the uninstall. When kubeadm is missing and no control plane is left,
-the reset is skipped and the teardown goes on. A `kubeadm reset` that runs and fails also stops the
-uninstall before the teardown, in every error mode, and is recorded as a failed uninstall. kubeadm
-may already have deleted etcd's data by then; its output is in
-`/opt/solo/weaver/logs/kubeadm-reset.log`. Fix what it reports, then re-run the uninstall.
+on the host. A control plane is `admin.conf` or a control-plane static pod manifest under
+`/etc/kubernetes` or its sandbox copy `/opt/solo/weaver/sandbox/etc/kubernetes`, or a running
+`kube-apiserver`, `etcd`, `kube-controller-manager` or `kube-scheduler` process; one that cannot be
+checked counts as present. The refusal holds with `--force` and with `--continue-on-error`, so no
+flag tears down a cluster whose reset cannot run. The error names the files and processes it found
+and how to fix it (put kubeadm back, start CRI-O, or reboot the host when only processes are left);
+do that, then re-run the uninstall. When kubeadm is missing and no control plane is left, the reset
+is skipped and the teardown goes on.
+
+A `kubeadm reset` that runs and fails, or that exits 0 but leaves a control-plane process running,
+also stops the uninstall before the teardown, in every error mode, and is recorded as a failed
+uninstall. kubeadm may already have deleted etcd's data by then; its output is in
+`/opt/solo/weaver/logs/kubeadm-reset.log`. The error says what to do: free a busy mount under
+`/var/lib/kubelet`, or reboot the host to stop processes left running, then re-run the uninstall.
+The process check goes by name, so another Kubernetes or etcd running on the same host counts too;
+stop it before uninstalling.
 
 The action history survives the uninstall and gains one `uninstall` / `cluster` entry naming
 every state file it removed, even when the uninstall fails. An uninstall refused before the
