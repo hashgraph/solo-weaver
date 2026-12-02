@@ -12,6 +12,7 @@ import (
 	"testing"
 
 	fw "github.com/hashgraph/solo-weaver/internal/network/firewall"
+	"github.com/hashgraph/solo-weaver/pkg/models"
 	"github.com/spf13/cobra"
 	"github.com/spf13/pflag"
 	"github.com/stretchr/testify/require"
@@ -714,4 +715,41 @@ func TestSetCmd_EmptyingMgmtPortsIsRefused(t *testing.T) {
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "refusing to empty the management port list")
 	require.Contains(t, readFile(t, nftPath), "elements = { 22 }")
+}
+
+// runErr is run() with stderr captured, for the hints a verb prints there.
+func runErr(t *testing.T, args ...string) (string, error) {
+	t.Helper()
+	resetFlagState(t)
+
+	var errOut bytes.Buffer
+	root := &cobra.Command{Use: "test"}
+	root.PersistentFlags().Bool("force", false, "force")
+	root.AddCommand(GetCmd())
+	root.SetArgs(append([]string{"firewall"}, args...))
+	root.SetOut(io.Discard)
+	root.SetErr(&errOut)
+	err := root.Execute()
+	return errOut.String(), err
+}
+
+// A new table without node-exporter's port hints at the command that opens it;
+// one that covers the port, or a create that changes nothing, does not.
+func TestCreateCmd_NodeExporterPortHint(t *testing.T) {
+	add := fw.AddInClusterPortCommand(models.NodeExporterPort)
+
+	stubManager(t)
+	errOut, err := runErr(t, "create", "--mgmt-cidrs", "10.0.0.0/8", "--pod-cidr", models.DefaultClusterPodCIDR)
+	require.NoError(t, err)
+	require.Contains(t, errOut, add, "default ports leave node-exporter's port closed")
+
+	errOut, err = runErr(t, "create", "--mgmt-cidrs", "10.0.0.0/8", "--pod-cidr", models.DefaultClusterPodCIDR)
+	require.NoError(t, err)
+	require.NotContains(t, errOut, add, "the table exists and nothing changed")
+
+	stubManager(t)
+	errOut, err = runErr(t, "create", "--mgmt-cidrs", "10.0.0.0/8", "--pod-cidr", models.DefaultClusterPodCIDR,
+		"--in-cluster-ports", "6443,9100")
+	require.NoError(t, err)
+	require.NotContains(t, errOut, add)
 }

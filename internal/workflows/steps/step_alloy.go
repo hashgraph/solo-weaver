@@ -83,6 +83,7 @@ func PreflightAlloy() *automa.WorkflowBuilder {
 	return automa.NewWorkflowBuilder().WithId(PreflightAlloyPhaseId).Steps(
 		preCheckAlloy(),
 		checkAlloyReleases(newHelmManager),
+		checkNodeExporterPort(newFirewallReader),
 	).
 		WithPrepare(func(ctx context.Context, stp automa.Step) (context.Context, error) {
 			notify.As().PhaseStart(ctx, stp, "Preflight Checks")

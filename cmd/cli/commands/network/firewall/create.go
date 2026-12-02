@@ -74,6 +74,9 @@ var createCmd = &cobra.Command{
 
 		if changed {
 			logx.As().Info().Msg("inet weaver-host-firewall firewall is in the desired state")
+			if hint := fw.NodeExporterPortHint(t); hint != "" {
+				common.PrintWarnings(cmd.ErrOrStderr(), []string{hint})
+			}
 		}
 		return nil
 	},

@@ -296,6 +296,9 @@ Worth knowing:
   take names, but an unresolvable one is refused on every path in the block list rather than
   warned about — losing an entry there stops denying a host instead of stopping admitting one.
   See [Domain names in address lists](network/firewall.md#domain-names-in-address-lists).
+- **node-exporter's port 9100 is not in the in-cluster defaults.** If the host runs
+  `alloy cluster install`, add it to `--in-cluster-ports` or run `sudo solo-provisioner network firewall add --in-cluster-port 9100`.
+  A new table without it prints that command.
 
 Full command surface: [Network commands](network/) — [firewall](network/firewall.md), [policy](network/policy.md), [shape](network/shape.md).
 
