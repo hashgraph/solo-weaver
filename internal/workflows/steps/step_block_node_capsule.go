@@ -4,6 +4,7 @@ package steps
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"sort"
 	"strings"
@@ -79,7 +80,7 @@ func resolveCapsuleTimeout(inputs models.BlockNodeInputs) time.Duration {
 }
 
 // buildBlockNodeHelmCapsule builds the HelmCapsule from inputs and the rendered values YAML.
-func buildBlockNodeHelmCapsule(inputs models.BlockNodeInputs, valuesYAML []byte) (*operatorv1alpha1.HelmCapsule, error) {
+func buildBlockNodeHelmCapsule(inputs models.BlockNodeInputs, valuesYAML []byte, valuesMode operatorv1alpha1.HelmValuesMode) (*operatorv1alpha1.HelmCapsule, error) {
 	repo, chart := splitBlockNodeChart(inputs)
 	component := operatorv1alpha1.HelmComponentBlockNode
 
@@ -96,6 +97,7 @@ func buildBlockNodeHelmCapsule(inputs models.BlockNodeInputs, valuesYAML []byte)
 		Atomic:      true,
 		Wait:        true,
 		MaxAttempts: 1,
+		ValuesMode:  valuesMode,
 		Timeout:     &metav1.Duration{Duration: resolveCapsuleTimeout(inputs)},
 	}
 
@@ -113,9 +115,8 @@ func buildBlockNodeHelmCapsule(inputs models.BlockNodeInputs, valuesYAML []byte)
 			Kind:       string(kube.KindHelmCapsule),
 		},
 		ObjectMeta: metav1.ObjectMeta{
-			Name:        blockNodeCapsuleName(inputs),
-			Namespace:   inputs.Namespace,
-			Annotations: freshRetryAnnotation(),
+			Name:      blockNodeCapsuleName(inputs),
+			Namespace: inputs.Namespace,
 		},
 		Spec: spec,
 	}, nil
@@ -273,10 +274,7 @@ func CreateBlockNodeCapsule(inputs models.BlockNodeInputs, valuesFn func(context
 
 			// --no-restart: keep the deployed config-hash so the pod template does not change.
 			if inputs.NoRestart {
-				apiVersion := kube.SoloOperatorAPIVersion
-				name := blockNodeCapsuleName(inputs)
-				deployedHash, _ := kc.GetResourceNestedString(ctx, apiVersion, string(kube.KindHelmCapsule), inputs.Namespace, name, "spec", "values", "podAnnotations", blocknode.ConfigHashAnnotation)
-				valuesYAML, err = blocknode.SetConfigHash(valuesYAML, deployedHash)
+				valuesYAML, err = blocknode.SetConfigHash(valuesYAML, deployedConfigHash(previous))
 				if err != nil {
 					return automa.StepFailureReport(stp.Id(), automa.WithError(errx.Decorate(
 						errorx.IllegalState.Wrap(err, "failed to preserve deployed config hash for --no-restart"),
@@ -285,17 +283,18 @@ func CreateBlockNodeCapsule(inputs models.BlockNodeInputs, valuesFn func(context
 				}
 			}
 
-			capsule, err := buildBlockNodeHelmCapsule(inputs, valuesYAML)
+			valuesMode := operatorv1alpha1.HelmValuesModeReset
+			if reuseValues {
+				valuesMode = operatorv1alpha1.HelmValuesModeReuse
+			}
+			capsule, err := buildBlockNodeHelmCapsule(inputs, valuesYAML, valuesMode)
 			if err != nil {
 				return automa.StepFailureReport(stp.Id(), automa.WithError(errx.Decorate(
 					err, reasons.InvalidArgument,
 					"Check the rendered block node values and --chart-repo/--chart-version")))
 			}
 
-			capsule.Spec.ValuesMode = operatorv1alpha1.HelmValuesModeReset
-			if reuseValues {
-				capsule.Spec.ValuesMode = operatorv1alpha1.HelmValuesModeReuse
-			}
+			capsule.Annotations = freshRetryAnnotation()
 
 			if err := kc.ApplyTyped(ctx, capsule); err != nil {
 				return automa.StepFailureReport(stp.Id(), automa.WithError(errx.Decorate(
@@ -320,6 +319,21 @@ func CreateBlockNodeCapsule(inputs models.BlockNodeInputs, valuesFn func(context
 		WithOnCompletion(func(ctx context.Context, stp automa.Step, rpt *automa.Report) {
 			notify.As().StepCompletion(ctx, stp, rpt, "Block node HelmCapsule applied")
 		})
+}
+
+// deployedConfigHash is the config-hash pod annotation of the previous spec, or empty.
+func deployedConfigHash(spec *operatorv1alpha1.HelmCapsuleSpec) string {
+	if spec == nil || spec.Values == nil {
+		return ""
+	}
+	var values struct {
+		PodAnnotations map[string]any `json:"podAnnotations"`
+	}
+	if err := json.Unmarshal(spec.Values.Raw, &values); err != nil {
+		return ""
+	}
+	hash, _ := values.PodAnnotations[blocknode.ConfigHashAnnotation].(string)
+	return hash
 }
 
 // getBlockNodeCapsule reads the whole HelmCapsule in one GET; nil when absent.
@@ -357,7 +371,7 @@ func previousBlockNodeCapsuleSpec(ctx context.Context, kc CapsuleKubeClient, inp
 			return nil, errorx.IllegalFormat.Wrap(err, "failed to encode the Helm release values")
 		}
 	}
-	adopted, err := buildBlockNodeHelmCapsule(prev, valuesYAML)
+	adopted, err := buildBlockNodeHelmCapsule(prev, valuesYAML, operatorv1alpha1.HelmValuesModeReset)
 	if err != nil {
 		return nil, err
 	}
@@ -387,6 +401,8 @@ func (r *blockNodeCapsuleRestore) apply(ctx context.Context, kc CapsuleKubeClien
 		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: inputs.Namespace, Annotations: freshRetryAnnotation()},
 		Spec:       *r.spec,
 	}
+	// Reuse would merge the previous values over the failed release's, which cannot unset keys.
+	capsule.Spec.ValuesMode = operatorv1alpha1.HelmValuesModeReset
 	if err := kc.ApplyTyped(ctx, capsule); err != nil {
 		return err
 	}
@@ -474,26 +490,25 @@ func waitForBlockNodeCapsule(ctx context.Context, kc CapsuleKubeClient, inputs m
 	}
 }
 
-func capsuleReadyMessage(capsule map[string]any) string {
+func readyCondition(capsule map[string]any) map[string]any {
 	conditions, _, _ := unstructured.NestedSlice(capsule, "status", "conditions")
 	for _, c := range conditions {
 		if cond, ok := c.(map[string]any); ok && cond["type"] == "Ready" {
-			reason, _ := cond["reason"].(string)
-			message, _ := cond["message"].(string)
-			return strings.TrimSpace(reason + " " + message)
+			return cond
 		}
 	}
-	return ""
+	return nil
 }
 
 func capsuleReady(capsule map[string]any) bool {
-	conditions, _, _ := unstructured.NestedSlice(capsule, "status", "conditions")
-	for _, c := range conditions {
-		if cond, ok := c.(map[string]any); ok && cond["type"] == "Ready" {
-			return cond["status"] == string(metav1.ConditionTrue)
-		}
-	}
-	return false
+	return readyCondition(capsule)["status"] == string(metav1.ConditionTrue)
+}
+
+func capsuleReadyMessage(capsule map[string]any) string {
+	cond := readyCondition(capsule)
+	reason, _ := cond["reason"].(string)
+	message, _ := cond["message"].(string)
+	return strings.TrimSpace(reason + " " + message)
 }
 
 // DeleteBlockNodeCapsule deletes only the CR (the operator uninstalls the release); PVs and PVCs stay.

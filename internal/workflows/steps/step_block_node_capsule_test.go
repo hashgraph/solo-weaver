@@ -249,7 +249,7 @@ func (r readyOnApply) ApplyTyped(ctx context.Context, obj runtime.Object) error 
 
 func TestWaitForBlockNodeCapsuleReady_FailureRestoresPreviousSpec(t *testing.T) {
 	fake := capsuleStatus(string(operatorv1alpha1.PhaseFailed), "False", 2, 2)
-	previous := &operatorv1alpha1.HelmCapsuleSpec{Chart: operatorv1alpha1.HelmChartSpec{Chart: "block-node-server", Version: "0.40.0"}}
+	previous := &operatorv1alpha1.HelmCapsuleSpec{Chart: operatorv1alpha1.HelmChartSpec{Chart: "block-node-server", Version: "0.40.0"}, ValuesMode: operatorv1alpha1.HelmValuesModeReuse}
 	restore := &blockNodeCapsuleRestore{captured: true, spec: previous}
 	provider := func(context.Context) (CapsuleKubeClient, error) { return readyOnApply{fake}, nil }
 
@@ -259,7 +259,9 @@ func TestWaitForBlockNodeCapsuleReady_FailureRestoresPreviousSpec(t *testing.T) 
 	require.Len(t, fake.appliedObjs, 1)
 	capsule, ok := fake.appliedObjs[0].(*operatorv1alpha1.HelmCapsule)
 	require.True(t, ok)
-	assert.Equal(t, *previous, capsule.Spec)
+	want := *previous
+	want.ValuesMode = operatorv1alpha1.HelmValuesModeReset
+	assert.Equal(t, want, capsule.Spec, "restore resets values: Reuse would merge the failed release's values back in")
 }
 
 func TestWaitForBlockNodeCapsuleReady_FailureWithoutPreviousDeletesCapsule(t *testing.T) {
@@ -344,7 +346,7 @@ func TestSplitBlockNodeChart(t *testing.T) {
 
 // buildBlockNodeHelmCapsule sets the required HelmCapsule fields from inputs.
 func TestBuildBlockNodeHelmCapsule(t *testing.T) {
-	capsule, err := buildBlockNodeHelmCapsule(bnCapsuleInputs(), []byte("service:\n  type: LoadBalancer\n"))
+	capsule, err := buildBlockNodeHelmCapsule(bnCapsuleInputs(), []byte("service:\n  type: LoadBalancer\n"), operatorv1alpha1.HelmValuesModeReuse)
 	require.NoError(t, err)
 
 	assert.Equal(t, kube.SoloOperatorAPIVersion, capsule.APIVersion)

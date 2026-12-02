@@ -10,6 +10,7 @@ import (
 	"github.com/automa-saga/automa"
 	"github.com/automa-saga/errx"
 	"github.com/automa-saga/logx"
+	operatorv1alpha1 "github.com/hashgraph/solo-operator/api/v1alpha1"
 	"github.com/hashgraph/solo-weaver/internal/blocknode"
 	"github.com/hashgraph/solo-weaver/internal/kube"
 	"github.com/hashgraph/solo-weaver/pkg/models"
@@ -532,7 +533,7 @@ func setBlockNodeReplicas(ctx context.Context, inputs models.BlockNodeInputs, ma
 	if err != nil {
 		return err
 	}
-	capsule, err := buildBlockNodeHelmCapsule(inputs, valuesYAML)
+	capsule, err := buildBlockNodeHelmCapsule(inputs, valuesYAML, operatorv1alpha1.HelmValuesModeReset)
 	if err != nil {
 		return err
 	}
