@@ -49,7 +49,7 @@ Needed only when you configure remotes (`--add-prometheus-remote` / `--add-loki-
 | The `grafana-alloy-secrets` Secret | In the `grafana-alloy` namespace, with a password key per remote |
 | Reachable remote endpoints | The Prometheus/Loki URLs must be reachable from inside the cluster |
 | A block node (optional) | Only if you pass `--monitor-block-node` |
-| node-exporter's port open (host firewall only) | Alloy scrapes node-exporter at `<node IP>:9100` from the pod network. Weaver does not open the port: the install warns when the host firewall blocks it. Open it with `sudo solo-provisioner network firewall add --in-cluster-port 9100` |
+| node-exporter's port open (host firewall only) | Alloy scrapes node-exporter at `<node IP>:9100` from the pod network. Weaver does not open the port: the install warns when the host firewall blocks it. Open it with `sudo solo-provisioner network firewall add --in-cluster-port 9100`. Not needed when a remote URL is on localhost: Alloy then runs on the host network, which the firewall does not filter |
 
 > **Without any remote flags, Alloy installs with no remotes and needs no Secret.** That is a
 > valid way to start.

@@ -34,6 +34,8 @@ func inClusterTable(cidrs []string, ports ...string) *firewall.Table {
 	return t
 }
 
+func podNetwork() (bool, error) { return false, nil }
+
 func TestCheckNodeExporterPort(t *testing.T) {
 	pod := []string{models.DefaultClusterPodCIDR}
 	add := firewall.AddInClusterPortCommand(models.NodeExporterPort)
@@ -78,25 +80,26 @@ func TestCheckNodeExporterPort(t *testing.T) {
 			wantWarning: []string{"Could not check", "nft: permission denied", add},
 		},
 		{
-			name:        "cannot read the config",
+			name:        "firewall on, config unreadable",
 			reader:      fakeFirewallReader{active: true, tableErr: errors.New("config unreadable")},
-			verdict:     nodeExporterPortUnchecked,
-			wantWarning: []string{"Could not check", "config unreadable", add},
+			verdict:     nodeExporterPortConfigUnreadable,
+			wantWarning: []string{"The host firewall is on", "config unreadable", "sudo nft list set inet weaver-host-firewall in_cluster_ports"},
 		},
 		{
-			name:        "invalid port spec in the config",
+			name:        "firewall on, invalid port spec in the config",
 			reader:      fakeFirewallReader{active: true, table: inClusterTable(pod, "9100", "abc")},
-			verdict:     nodeExporterPortUnchecked,
-			wantWarning: []string{"Could not check", add},
+			verdict:     nodeExporterPortConfigUnreadable,
+			wantWarning: []string{"The host firewall is on", "sudo nft list set inet weaver-host-firewall in_cluster_ports"},
 		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			v, err := checkNodeExporterPortVerdict(context.Background(), tc.reader)
 			assert.Equal(t, tc.verdict, v)
-			assert.Equal(t, tc.verdict == nodeExporterPortUnchecked, err != nil, "an error comes only with Unchecked")
+			wantErr := tc.verdict == nodeExporterPortUnchecked || tc.verdict == nodeExporterPortConfigUnreadable
+			assert.Equal(t, wantErr, err != nil, "an error comes only with Unchecked or ConfigUnreadable")
 
-			step, err := checkNodeExporterPort(func() firewallReader { return tc.reader }).Build()
+			step, err := checkNodeExporterPort(func() firewallReader { return tc.reader }, podNetwork).Build()
 			require.NoError(t, err)
 			report := step.Execute(context.Background())
 			require.NoError(t, report.Error, "the check never fails the install")
@@ -111,4 +114,53 @@ func TestCheckNodeExporterPort(t *testing.T) {
 			}
 		})
 	}
+}
+
+// On the host network Alloy's scrape stays on the host, which the firewall's
+// loopback accept admits, so a closed port is no reason to warn. If Alloy's
+// network cannot be told, the firewall is still checked.
+func TestCheckNodeExporterPort_HostNetwork(t *testing.T) {
+	closed := fakeFirewallReader{active: true, table: inClusterTable([]string{models.DefaultClusterPodCIDR}, "6443")}
+	read := false
+	reader := func() firewallReader { read = true; return closed }
+
+	cases := []struct {
+		name          string
+		onHostNetwork func() (bool, error)
+		wantWarning   bool
+	}{
+		{"host network", func() (bool, error) { return true, nil }, false},
+		{"pod network", podNetwork, true},
+		{"unknown", func() (bool, error) { return false, errors.New("bad config") }, true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			read = false
+			step, err := checkNodeExporterPort(reader, tc.onHostNetwork).Build()
+			require.NoError(t, err)
+			report := step.Execute(context.Background())
+			require.NoError(t, report.Error)
+			assert.Equal(t, tc.wantWarning, report.Metadata[models.ReportMetaWarning] != "")
+			assert.Equal(t, tc.wantWarning, read, "the firewall is read only when Alloy is on the pod network or unknown")
+		})
+	}
+}
+
+// No nft binary means no host firewall can exist, so the reader reports it off
+// without running nft and the install gets no "could not check" warning.
+func TestHostFirewallReader_NoNftIsOff(t *testing.T) {
+	orig := nftInstalled
+	t.Cleanup(func() { nftInstalled = orig })
+
+	failing := fakeFirewallReader{activeErr: errors.New("exec: nft: not found")}
+
+	nftInstalled = func() bool { return false }
+	v, err := checkNodeExporterPortVerdict(context.Background(), hostFirewallReader{failing})
+	require.NoError(t, err)
+	assert.Equal(t, nodeExporterPortFirewallOff, v)
+
+	nftInstalled = func() bool { return true }
+	v, err = checkNodeExporterPortVerdict(context.Background(), hostFirewallReader{failing})
+	require.Error(t, err)
+	assert.Equal(t, nodeExporterPortUnchecked, v)
 }

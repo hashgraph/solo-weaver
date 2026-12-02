@@ -734,7 +734,8 @@ func runErr(t *testing.T, args ...string) (string, error) {
 }
 
 // A new table without node-exporter's port hints at the command that opens it;
-// one that covers the port, or a create that changes nothing, does not.
+// one that covers the port, a create that changes nothing, and a --force
+// re-render of an existing table do not.
 func TestCreateCmd_NodeExporterPortHint(t *testing.T) {
 	add := fw.AddInClusterPortCommand(models.NodeExporterPort)
 
@@ -746,6 +747,10 @@ func TestCreateCmd_NodeExporterPortHint(t *testing.T) {
 	errOut, err = runErr(t, "create", "--mgmt-cidrs", "10.0.0.0/8", "--pod-cidr", models.DefaultClusterPodCIDR)
 	require.NoError(t, err)
 	require.NotContains(t, errOut, add, "the table exists and nothing changed")
+
+	errOut, err = runErr(t, "create", "--mgmt-cidrs", "10.0.0.0/8", "--pod-cidr", models.DefaultClusterPodCIDR, "--force")
+	require.NoError(t, err)
+	require.NotContains(t, errOut, add, "--force re-renders the existing table, which is not new")
 
 	stubManager(t)
 	errOut, err = runErr(t, "create", "--mgmt-cidrs", "10.0.0.0/8", "--pod-cidr", models.DefaultClusterPodCIDR,

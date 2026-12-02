@@ -62,6 +62,10 @@ var createCmd = &cobra.Command{
 		// already existed and --force was not passed): "this host wants a host
 		// firewall" is true either way, and it is the decision — not the ruleset —
 		// that a later `block node reconfigure` seeds its enable/disable choice from.
+		// The hint is for a new table only; --force re-renders an existing one.
+		// A probe that cannot answer gives no hint, since the table may not be new.
+		existedBefore, probeErr := newManager().IsActive(cmd.Context())
+
 		var changed bool
 		inputs := map[string]any{"config": fw.FileConfigFromTable(t), "force": force}
 		if err := applyHostFirewallChange(cmd.Context(), false, inputs, func() error {
@@ -74,7 +78,7 @@ var createCmd = &cobra.Command{
 
 		if changed {
 			logx.As().Info().Msg("inet weaver-host-firewall firewall is in the desired state")
-			if hint := fw.NodeExporterPortHint(t); hint != "" {
+			if hint := fw.NodeExporterPortHint(t); hint != "" && probeErr == nil && !existedBefore {
 				common.PrintWarnings(cmd.ErrOrStderr(), []string{hint})
 			}
 		}
