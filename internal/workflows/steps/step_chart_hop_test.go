@@ -258,7 +258,7 @@ func TestChartHop_FailedUpgradeStopsTheHop(t *testing.T) {
 
 	require.Len(t, reports, 2, "alloy and metrics-server are not touched")
 	assert.Equal(t, automa.StatusFailed, reports[1].Status)
-	assert.Contains(t, hintsOf(reports[1].Error), "To go back: helm rollback prometheus-operator-crds -n "+spec.Namespace)
+	assert.Contains(t, errorHints(reports[1].Error), "To go back: helm rollback prometheus-operator-crds -n "+spec.Namespace)
 }
 
 func TestChartHop_UnhealthyAfterFails(t *testing.T) {
