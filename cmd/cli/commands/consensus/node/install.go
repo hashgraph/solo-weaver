@@ -186,29 +186,25 @@ var installCmd = &cobra.Command{
 			Str("namespace", inputs.Custom.Namespace).
 			Msg("Installing consensus node")
 
-		// The PVC prompts run before the TUI starts. The install handler sets OrbitName the same way.
-		lookup := inputs.Custom
-		lookup.OrbitName = lookup.Namespace
-		// #1360, #1471: without a prompt, the precheck step stops instead.
-		confirmed, err := checkRecreatePVCs(flagRecreatePVCs, force, prompt.CanConfirm(), flagNodeId, flagNamespace, func() ([]string, error) {
-			ctx, cancel := context.WithTimeout(cmd.Context(), unmountedPVCLookupTimeout)
+		// The PVC prompts run before the TUI starts. The steps delete only the PVCs confirmed here.
+		gates := pvcPromptGates{
+			recreate:     flagRecreatePVCs,
+			force:        force,
+			canConfirm:   prompt.CanConfirm(),
+			shouldPrompt: prompt.ShouldPrompt(force),
+			nodeId:       flagNodeId,
+			namespace:    flagNamespace,
+		}
+		confirmed, accepted, err := checkPVCPrompts(gates, func() (steps.ConsensusPVCPreview, error) {
+			ctx, cancel := context.WithTimeout(cmd.Context(), pvcLookupTimeout)
 			defer cancel()
-			return steps.RecreatedConsensusPVCs(ctx, lookup, steps.DefaultConsensusPVCProvider)
+			return steps.PreviewConsensusPVCs(ctx, pvcLookupInputs(inputs.Custom), steps.DefaultConsensusPVCProvider)
 		}, prompt.RunConfirm)
 		if err != nil {
 			return err
 		}
-		inputs.Custom.ConfirmRecreatePVCs = confirmed
-
-		accepted, err := checkUnmountedPVCs(prompt.ShouldPrompt(force), flagNodeId, func() ([]string, string, error) {
-			ctx, cancel := context.WithTimeout(cmd.Context(), unmountedPVCLookupTimeout)
-			defer cancel()
-			return steps.UnmountedConsensusPVCs(ctx, lookup, steps.DefaultConsensusPVCProvider)
-		}, prompt.RunConfirm)
-		if err != nil {
-			return err
-		}
-		inputs.Custom.AcceptUnmountedPVCs = accepted
+		inputs.Custom.ConfirmedPVCRemovals = confirmed
+		inputs.Custom.AcceptedUnmountedPVCs = accepted
 
 		ac, err := handler.ForAction(intent.Action)
 		if err != nil {
@@ -383,74 +379,103 @@ func checkNodeAdminKeys(pkgDir string, allow, interactive bool, confirm func() (
 	return nil
 }
 
-// checkRecreatePVCs asks the user to confirm the PVCs that --recreate-pvcs deletes.
-// It returns true when the user confirms. --force skips the prompt. No prompt or a
-// failed lookup returns false: the precheck step then stops before a delete.
-func checkRecreatePVCs(recreate, force, canConfirm bool, nodeId int64, namespace string, find func() ([]string, error),
-	confirm func(title, description string, defaultValue bool) (bool, error)) (bool, error) {
-	if !recreate || force || !canConfirm {
-		return false, nil
+// pvcLookupTimeout bounds the PVC lookup before the PVC prompts.
+const pvcLookupTimeout = 15 * time.Second
+
+// pvcLookupInputs returns the inputs for the PVC lookup, with the OrbitName that the
+// install handler also sets.
+func pvcLookupInputs(custom models.ConsensusNodeInputs) models.ConsensusNodeInputs {
+	custom.OrbitName = models.ConsensusOrbitName(custom.Namespace)
+	return custom
+}
+
+// pvcPromptGates says which PVC prompts can run.
+type pvcPromptGates struct {
+	recreate, force, canConfirm, shouldPrompt bool
+	nodeId                                    int64
+	namespace                                 string
+}
+
+// askRecreate: --force is the consent, so the delete prompt does not run.
+func (g pvcPromptGates) askRecreate() bool { return g.recreate && !g.force && g.canConfirm }
+
+// checkPVCPrompts does one PVC lookup and runs the PVC prompts. It returns the PVCs that
+// the user confirmed to delete and the PVCs the user accepted to leave unmounted.
+// #1360, #1471: without a prompt, the precheck step stops instead.
+func checkPVCPrompts(g pvcPromptGates, find func() (steps.ConsensusPVCPreview, error),
+	confirm func(title, description string, defaultValue bool) (bool, error)) (confirmed, accepted []models.ConsensusPVCRef, err error) {
+	if !g.askRecreate() && !g.shouldPrompt {
+		return nil, nil, nil
 	}
-	pvcs, err := find()
+	preview, err := find()
 	if err != nil {
-		logx.As().Warn().Err(err).Msg("Skipping the --recreate-pvcs prompt: the PVC lookup failed, so no PVC is deleted without --force")
-		return false, nil
+		// #1473: a delete prompt that cannot name the PVCs, or that names a plan that cannot run, is not asked.
+		if g.askRecreate() {
+			return nil, nil, err
+		}
+		logx.As().Debug().Err(err).Msg("Skipping the unmounted PVC prompt: the PVC lookup failed")
+		return nil, nil, nil
 	}
-	if len(pvcs) == 0 {
-		return false, nil
+	if g.askRecreate() {
+		if confirmed, err = checkRecreatePVCs(g.nodeId, g.namespace, preview, confirm); err != nil {
+			return nil, nil, err
+		}
+	}
+	if g.shouldPrompt {
+		if accepted, err = checkUnmountedPVCs(g.nodeId, preview, confirm); err != nil {
+			return nil, nil, err
+		}
+	}
+	return confirmed, accepted, nil
+}
+
+// checkRecreatePVCs asks the user to confirm the PVCs that --recreate-pvcs deletes.
+// It returns the confirmed PVCs; the steps delete no other PVC.
+func checkRecreatePVCs(nodeId int64, namespace string, preview steps.ConsensusPVCPreview,
+	confirm func(title, description string, defaultValue bool) (bool, error)) ([]models.ConsensusPVCRef, error) {
+	if len(preview.Remove) == 0 {
+		return nil, nil
 	}
 	ok, err := confirm(
 		fmt.Sprintf("Delete kept PVCs of consensus node %d in namespace %s?", nodeId, namespace),
-		"--recreate-pvcs deletes these PVCs and their data: "+strings.Join(pvcs, ", ")+
+		"--recreate-pvcs deletes these PVCs and their data: "+strings.Join(preview.RemoveLines, ", ")+
 			". PVCs that match the requested volume settings are kept.",
 		false)
 	if err != nil {
-		return false, err
+		return nil, err
 	}
 	if !ok {
-		return false, errx.Decorate(
+		return nil, errx.Decorate(
 			errorx.RejectedOperation.New("aborted: --recreate-pvcs was not confirmed"),
 			reasons.PreconditionNotMet,
 			"Run install again without --recreate-pvcs to keep the PVCs")
 	}
-	return true, nil
+	return preview.Remove, nil
 }
 
-// unmountedPVCLookupTimeout bounds the PVC lookup before each PVC prompt.
-const unmountedPVCLookupTimeout = 15 * time.Second
-
 // checkUnmountedPVCs asks the user to confirm an install that does not mount kept PVCs
-// with data. It returns true when the user accepts. A failed lookup skips the prompt:
-// the precheck step reports the error.
-func checkUnmountedPVCs(shouldPrompt bool, nodeId int64, find func() ([]string, string, error),
-	confirm func(title, description string, defaultValue bool) (bool, error)) (bool, error) {
-	if !shouldPrompt {
-		return false, nil
-	}
-	lines, keep, err := find()
-	if err != nil {
-		logx.As().Debug().Err(err).Msg("Skipping the unmounted PVC prompt: the PVC lookup failed")
-		return false, nil
-	}
-	if len(lines) == 0 {
-		return false, nil
+// with data. It returns the accepted PVCs.
+func checkUnmountedPVCs(nodeId int64, preview steps.ConsensusPVCPreview,
+	confirm func(title, description string, defaultValue bool) (bool, error)) ([]models.ConsensusPVCRef, error) {
+	if len(preview.Unmounted) == 0 {
+		return nil, nil
 	}
 	ok, err := confirm(
 		fmt.Sprintf("Install consensus node %d without the data in its kept PVCs?", nodeId),
-		"Existing PVCs hold data that this install will not mount: "+strings.Join(lines, "; ")+
+		"Existing PVCs hold data that this install will not mount: "+strings.Join(preview.UnmountedLines, "; ")+
 			". The PVCs and their data are kept. Choose No to stop and keep the data.",
 		false)
 	if err != nil {
-		return false, err
+		return nil, err
 	}
 	if !ok {
-		return false, errx.Decorate(
+		return nil, errx.Decorate(
 			errorx.RejectedOperation.New("aborted: consensus node %d not installed, because it would not mount its kept PVCs", nodeId),
 			reasons.PreconditionNotMet,
-			"To keep the data, back the volumes with their PVCs again: "+keep,
+			"To keep the data, back the volumes with their PVCs again: "+preview.Keep,
 			"Pass --recreate-pvcs to delete these PVCs (this deletes their data)")
 	}
-	return true, nil
+	return preview.Unmounted, nil
 }
 
 func confirmGenesisAdminKey() (bool, error) {

@@ -9,6 +9,8 @@ import (
 	"testing"
 
 	"github.com/automa-saga/errx"
+	"github.com/hashgraph/solo-weaver/internal/workflows/steps"
+	"github.com/hashgraph/solo-weaver/pkg/models"
 	"github.com/hashgraph/solo-weaver/pkg/reasons"
 	"github.com/joomcode/errorx"
 	"github.com/stretchr/testify/assert"
@@ -85,7 +87,7 @@ func TestCheckNodeAdminKeys_MissingInteractive(t *testing.T) {
 	require.ErrorIs(t, checkNodeAdminKeys(dir, false, true, failing), boom)
 }
 
-// recreateConfirm records whether the --recreate-pvcs prompt ran and returns the given answer.
+// recreateConfirm records whether a PVC prompt ran and returns the given answer.
 func recreateConfirm(answer bool) (func(string, string, bool) (bool, error), *bool) {
 	called := false
 	return func(string, string, bool) (bool, error) {
@@ -94,89 +96,100 @@ func recreateConfirm(answer bool) (func(string, string, bool) (bool, error), *bo
 	}, &called
 }
 
-// recreateFinder returns the given PVC lines and records whether the lookup ran.
-func recreateFinder(pvcs []string, err error) (func() ([]string, error), *bool) {
+// previewFinder returns the given lookup result and records whether the lookup ran.
+func previewFinder(p steps.ConsensusPVCPreview, err error) (func() (steps.ConsensusPVCPreview, error), *bool) {
 	called := false
-	return func() ([]string, error) {
+	return func() (steps.ConsensusPVCPreview, error) {
 		called = true
-		return pvcs, err
+		return p, err
 	}, &called
 }
 
-var recreateLine = []string{"orbit-consensus-0-saved (500Gi)"}
+var savedRef = models.ConsensusPVCRef{Name: "orbit-consensus-0-saved", UID: "uid-saved"}
 
-func TestCheckRecreatePVCs_FlagNotSetDoesNotPrompt(t *testing.T) {
-	find, looked := recreateFinder(recreateLine, nil)
-	confirm, called := recreateConfirm(false)
-	ok, err := checkRecreatePVCs(false, false, true, 0, "ns", find, confirm)
-	require.NoError(t, err)
-	assert.False(t, ok)
-	assert.False(t, *looked)
-	assert.False(t, *called)
+var removePreview = steps.ConsensusPVCPreview{
+	Remove:      []models.ConsensusPVCRef{savedRef},
+	RemoveLines: []string{"orbit-consensus-0-saved (500Gi)"},
 }
 
-func TestCheckRecreatePVCs_NoPromptModeDoesNotConfirm(t *testing.T) {
-	find, looked := recreateFinder(recreateLine, nil)
-	confirm, called := recreateConfirm(false)
-	ok, err := checkRecreatePVCs(true, false, false, 0, "ns", find, confirm)
-	require.NoError(t, err, "the precheck step stops the install")
-	assert.False(t, ok, "--non-interactive or no terminal is not a confirmation")
-	assert.False(t, *looked)
-	assert.False(t, *called)
+var unmountedPreview = steps.ConsensusPVCPreview{
+	Unmounted:      []models.ConsensusPVCRef{savedRef},
+	UnmountedLines: []string{"saved is emptydir, but PVC orbit-consensus-0-saved exists"},
+	Keep:           "--volume name=saved,type=pvc,size=1Gi",
 }
 
-// #1471: --force is the consent, so the prompt does not run.
-func TestCheckRecreatePVCs_ForceSkipsPrompt(t *testing.T) {
-	for _, canConfirm := range []bool{true, false} {
-		find, looked := recreateFinder(recreateLine, nil)
-		confirm, called := recreateConfirm(false)
-		ok, err := checkRecreatePVCs(true, true, canConfirm, 0, "ns", find, confirm)
-		require.NoError(t, err)
-		assert.False(t, ok, "the precheck step reads --force, not the prompt result")
-		assert.False(t, *looked)
-		assert.False(t, *called)
+// recreateGates: --recreate-pvcs in a terminal, without --force.
+var recreateGates = pvcPromptGates{recreate: true, canConfirm: true, namespace: "ns"}
+
+// unmountedGates: an interactive install without --recreate-pvcs.
+var unmountedGates = pvcPromptGates{canConfirm: true, shouldPrompt: true, namespace: "ns"}
+
+// #1473: the CLI lookup uses the same OrbitName as the install handler.
+func TestPVCLookupInputs_UsesSharedOrbitName(t *testing.T) {
+	in := pvcLookupInputs(models.ConsensusNodeInputs{Namespace: "orbit-ns", OrbitName: "stale"})
+	assert.Equal(t, models.ConsensusOrbitName("orbit-ns"), in.OrbitName)
+}
+
+func TestCheckPVCPrompts_NoPromptSkipsLookup(t *testing.T) {
+	for name, g := range map[string]pvcPromptGates{
+		"flag not set":                  {canConfirm: true},
+		"--non-interactive or no TTY":   {recreate: true},
+		"--force is the consent":        {recreate: true, force: true, canConfirm: true},
+		"--force with no prompt either": {recreate: true, force: true},
+	} {
+		find, looked := previewFinder(removePreview, nil)
+		confirm, called := recreateConfirm(true)
+		confirmed, accepted, err := checkPVCPrompts(g, find, confirm)
+		require.NoError(t, err, name)
+		assert.Empty(t, confirmed, "%s: the precheck step reads --force, not a prompt result", name)
+		assert.Empty(t, accepted, name)
+		assert.False(t, *looked, name)
+		assert.False(t, *called, name)
 	}
 }
 
-func TestCheckRecreatePVCs_NothingToDeleteDoesNotPrompt(t *testing.T) {
-	find, _ := recreateFinder(nil, nil)
-	confirm, called := recreateConfirm(false)
-	ok, err := checkRecreatePVCs(true, false, true, 0, "ns", find, confirm)
+func TestCheckPVCPrompts_NothingToDeleteDoesNotPrompt(t *testing.T) {
+	find, _ := previewFinder(steps.ConsensusPVCPreview{}, nil)
+	confirm, called := recreateConfirm(true)
+	confirmed, _, err := checkPVCPrompts(recreateGates, find, confirm)
 	require.NoError(t, err)
-	assert.False(t, ok)
+	assert.Empty(t, confirmed)
 	assert.False(t, *called)
 }
 
-func TestCheckRecreatePVCs_ConfirmedNamesPVCs(t *testing.T) {
-	find, _ := recreateFinder(recreateLine, nil)
+func TestCheckPVCPrompts_ConfirmedReturnsNamedPVCs(t *testing.T) {
+	find, _ := previewFinder(removePreview, nil)
 	var desc string
 	var def bool
 	confirm := func(_ string, description string, defaultValue bool) (bool, error) {
 		desc, def = description, defaultValue
 		return true, nil
 	}
-	ok, err := checkRecreatePVCs(true, false, true, 0, "ns", find, confirm)
+	confirmed, _, err := checkPVCPrompts(recreateGates, find, confirm)
 	require.NoError(t, err)
-	assert.True(t, ok)
+	assert.Equal(t, []models.ConsensusPVCRef{savedRef}, confirmed, "the consent covers only the named PVCs")
 	assert.Contains(t, desc, "orbit-consensus-0-saved (500Gi)", "the prompt names each PVC it deletes")
 	assert.False(t, def, "the safe answer is the default")
 }
 
-func TestCheckRecreatePVCs_LookupErrorSkipsPrompt(t *testing.T) {
-	find, _ := recreateFinder(nil, errors.New("no cluster"))
+// #1473: a lookup error or a plan that cannot run (capsule exists, expand blocked) stops before the prompt.
+func TestCheckPVCPrompts_RecreateLookupErrorStopsWithoutPrompt(t *testing.T) {
+	lookupErr := errx.Decorate(errorx.IllegalState.New("consensus node 0: --recreate-pvcs cannot delete PVCs while ConsensusCapsule exists"),
+		reasons.PreconditionNotMet, "Uninstall the node first")
+	find, _ := previewFinder(steps.ConsensusPVCPreview{}, lookupErr)
 	confirm, called := recreateConfirm(true)
-	ok, err := checkRecreatePVCs(true, false, true, 0, "ns", find, confirm)
-	require.NoError(t, err, "the precheck step reports the lookup error")
-	assert.False(t, ok, "a prompt that cannot name the PVCs is not a confirmation")
+	confirmed, _, err := checkPVCPrompts(recreateGates, find, confirm)
+	require.ErrorIs(t, err, lookupErr)
+	assert.Empty(t, confirmed)
 	assert.False(t, *called)
 }
 
-func TestCheckRecreatePVCs_DeclinedAborts(t *testing.T) {
-	find, _ := recreateFinder(recreateLine, nil)
+func TestCheckPVCPrompts_DeclinedDeleteAborts(t *testing.T) {
+	find, _ := previewFinder(removePreview, nil)
 	confirm, called := recreateConfirm(false)
-	ok, err := checkRecreatePVCs(true, false, true, 0, "ns", find, confirm)
+	confirmed, _, err := checkPVCPrompts(recreateGates, find, confirm)
 	require.Error(t, err)
-	assert.False(t, ok)
+	assert.Empty(t, confirmed)
 	assert.True(t, *called)
 	assert.True(t, errorx.IsOfType(err, errorx.RejectedOperation))
 	reason, _ := errx.ReasonOf(err)
@@ -185,82 +198,77 @@ func TestCheckRecreatePVCs_DeclinedAborts(t *testing.T) {
 	assert.Contains(t, hints, "Run install again without --recreate-pvcs to keep the PVCs")
 }
 
-func TestCheckRecreatePVCs_PromptErrorReturns(t *testing.T) {
-	find, _ := recreateFinder(recreateLine, nil)
+func TestCheckPVCPrompts_PromptErrorReturns(t *testing.T) {
 	boom := errors.New("prompt failed")
-	ok, err := checkRecreatePVCs(true, false, true, 0, "ns", find, func(string, string, bool) (bool, error) { return true, boom })
-	require.ErrorIs(t, err, boom)
-	assert.False(t, ok)
+	for name, tc := range map[string]struct {
+		g pvcPromptGates
+		p steps.ConsensusPVCPreview
+	}{
+		"delete prompt":    {recreateGates, removePreview},
+		"unmounted prompt": {unmountedGates, unmountedPreview},
+	} {
+		find, _ := previewFinder(tc.p, nil)
+		_, _, err := checkPVCPrompts(tc.g, find, func(string, string, bool) (bool, error) { return true, boom })
+		require.ErrorIs(t, err, boom, name)
+	}
 }
 
-// unmountedFinder returns the given lookup result and records whether the lookup ran.
-func unmountedFinder(lines []string, err error) (func() ([]string, string, error), *bool) {
-	called := false
-	return func() ([]string, string, error) {
-		called = true
-		return lines, "--volume name=saved,type=pvc,size=1Gi", err
-	}, &called
-}
-
-var unmountedLine = []string{"saved is emptydir, but PVC orbit-consensus-0-saved exists"}
-
-func TestCheckUnmountedPVCs_NoPromptModeSkipsLookup(t *testing.T) {
-	find, looked := unmountedFinder(unmountedLine, nil)
-	confirm, asked := recreateConfirm(true)
-	ok, err := checkUnmountedPVCs(false, 0, find, confirm)
-	require.NoError(t, err)
-	assert.False(t, ok, "--force / --non-interactive / no TTY: the precheck step decides")
-	assert.False(t, *looked)
-	assert.False(t, *asked)
-}
-
-func TestCheckUnmountedPVCs_NoUnmountedPVCsDoesNotPrompt(t *testing.T) {
-	find, _ := unmountedFinder(nil, nil)
-	confirm, asked := recreateConfirm(true)
-	ok, err := checkUnmountedPVCs(true, 0, find, confirm)
-	require.NoError(t, err)
-	assert.False(t, ok)
-	assert.False(t, *asked)
-}
-
-func TestCheckUnmountedPVCs_LookupErrorSkipsPrompt(t *testing.T) {
-	find, _ := unmountedFinder(nil, errors.New("no cluster"))
-	confirm, asked := recreateConfirm(true)
-	ok, err := checkUnmountedPVCs(true, 0, find, confirm)
+func TestCheckPVCPrompts_UnmountedLookupErrorSkipsPrompt(t *testing.T) {
+	find, _ := previewFinder(steps.ConsensusPVCPreview{}, errors.New("no cluster"))
+	confirm, called := recreateConfirm(true)
+	_, accepted, err := checkPVCPrompts(unmountedGates, find, confirm)
 	require.NoError(t, err, "the precheck step reports lookup errors")
-	assert.False(t, ok)
-	assert.False(t, *asked)
+	assert.Empty(t, accepted)
+	assert.False(t, *called)
 }
 
-func TestCheckUnmountedPVCs_ConfirmedAccepts(t *testing.T) {
-	find, _ := unmountedFinder(unmountedLine, nil)
+func TestCheckPVCPrompts_NoUnmountedPVCsDoesNotPrompt(t *testing.T) {
+	find, looked := previewFinder(steps.ConsensusPVCPreview{}, nil)
+	confirm, called := recreateConfirm(true)
+	_, accepted, err := checkPVCPrompts(unmountedGates, find, confirm)
+	require.NoError(t, err)
+	assert.Empty(t, accepted)
+	assert.True(t, *looked)
+	assert.False(t, *called)
+}
+
+func TestCheckPVCPrompts_UnmountedConfirmedReturnsNamedPVCs(t *testing.T) {
+	find, _ := previewFinder(unmountedPreview, nil)
 	var desc string
 	var def bool
 	confirm := func(_ string, description string, defaultValue bool) (bool, error) {
 		desc, def = description, defaultValue
 		return true, nil
 	}
-	ok, err := checkUnmountedPVCs(true, 0, find, confirm)
+	_, accepted, err := checkPVCPrompts(unmountedGates, find, confirm)
 	require.NoError(t, err)
-	assert.True(t, ok)
+	assert.Equal(t, []models.ConsensusPVCRef{savedRef}, accepted)
 	assert.Contains(t, desc, "PVC orbit-consensus-0-saved", "the prompt names the PVC")
 	assert.False(t, def, "the safe answer is the default")
 }
 
-func TestCheckUnmountedPVCs_DeclinedStopsWithKeepHint(t *testing.T) {
-	find, _ := unmountedFinder(unmountedLine, nil)
+func TestCheckPVCPrompts_UnmountedDeclinedStopsWithKeepHint(t *testing.T) {
+	find, _ := previewFinder(unmountedPreview, nil)
 	confirm, _ := recreateConfirm(false)
-	ok, err := checkUnmountedPVCs(true, 0, find, confirm)
+	_, accepted, err := checkPVCPrompts(unmountedGates, find, confirm)
 	require.Error(t, err)
-	assert.False(t, ok)
+	assert.Empty(t, accepted)
 	assert.Contains(t, err.Error(), "aborted")
 	hints, _ := errx.Hints(err)
 	assert.Contains(t, hints, "To keep the data, back the volumes with their PVCs again: --volume name=saved,type=pvc,size=1Gi")
 }
 
-func TestCheckUnmountedPVCs_PromptErrorReturns(t *testing.T) {
-	find, _ := unmountedFinder(unmountedLine, nil)
-	boom := errors.New("prompt failed")
-	_, err := checkUnmountedPVCs(true, 0, find, func(string, string, bool) (bool, error) { return false, boom })
-	require.ErrorIs(t, err, boom)
+// One lookup feeds both prompts.
+func TestCheckPVCPrompts_OneLookupForBothPrompts(t *testing.T) {
+	calls := 0
+	find := func() (steps.ConsensusPVCPreview, error) {
+		calls++
+		return steps.ConsensusPVCPreview{}, nil
+	}
+	confirm, _ := recreateConfirm(true)
+	g := recreateGates
+	g.shouldPrompt = true
+	_, _, err := checkPVCPrompts(g, find, confirm)
+	require.NoError(t, err)
+	assert.Equal(t, 1, calls)
 }

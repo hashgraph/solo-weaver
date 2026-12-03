@@ -52,7 +52,7 @@ func TestUninstall_PrepareEffectiveInputs_OrbitIsNamespace(t *testing.T) {
 	eff, err := h.PrepareEffectiveInputs(models.Intent{}, uninstallInputs())
 
 	require.NoError(t, err)
-	assert.Equal(t, "hiero-network-1", eff.Custom.OrbitName)
+	assert.Equal(t, models.ConsensusOrbitName("hiero-network-1"), eff.Custom.OrbitName)
 	assert.Equal(t, int64(2), eff.Custom.NodeId)
 }
 

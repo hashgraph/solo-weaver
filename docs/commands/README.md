@@ -627,6 +627,10 @@ The flags follow these rules:
   the install stops before it changes anything, and the error names the PVCs. A pipe on the output,
   such as `| tee install.log`, keeps the prompt, because the prompt reads stdin and writes to stderr.
   If stderr also goes to a pipe or a file (`2>&1 | tee` or `> install.log 2>&1`), there is no prompt.
+- The install deletes only the PVCs that you confirmed. If a PVC that will be deleted is not in the
+  list that you confirmed (it was created or created again after the prompt), the install stops
+  and changes no PVC. Run install again to confirm the new list. If the node is still installed, or
+  a PVC cannot grow, the install stops before the prompt.
 - The summary at the end of the install names each PVC that `--expand-pvcs` expanded or
   `--recreate-pvcs` deleted. If the install fails, the summary names the PVCs that were deleted
   before the failure. If a delete fails, the summary also names that PVC and each PVC that the
