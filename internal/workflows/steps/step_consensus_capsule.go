@@ -6,6 +6,7 @@ import (
 	"context"
 	"fmt"
 	cnkeys "github.com/hashgraph/solo-weaver/internal/consensus/keys"
+	"github.com/hashgraph/solo-weaver/internal/consensus/pvcplan"
 	"os"
 	"sort"
 	"strconv"
@@ -466,7 +467,7 @@ var capsuleApplyBackoff = wait.Backoff{Steps: 4, Duration: 500 * time.Millisecon
 
 // CreateConsensusCapsule creates the ConsensusCapsule CR. deleted holds the PVCs that
 // the reconcile step deleted; a failure report names them. It can be nil.
-func CreateConsensusCapsule(inputs models.ConsensusNodeInputs, provider CapsuleKubeProvider, deleted *DeletedPVCs) automa.Builder {
+func CreateConsensusCapsule(inputs models.ConsensusNodeInputs, provider CapsuleKubeProvider, deleted *pvcplan.Deleted) automa.Builder {
 	return automa.NewStepBuilder().WithId(CreateConsensusCapsuleStepId).
 		WithExecute(func(ctx context.Context, stp automa.Step) *automa.Report {
 			fail := func(err error) *automa.Report {

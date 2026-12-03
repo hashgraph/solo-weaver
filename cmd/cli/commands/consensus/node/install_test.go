@@ -9,7 +9,8 @@ import (
 	"testing"
 
 	"github.com/automa-saga/errx"
-	"github.com/hashgraph/solo-weaver/internal/workflows/steps"
+	"github.com/hashgraph/solo-weaver/internal/consensus/pvcplan"
+	"github.com/hashgraph/solo-weaver/internal/ui"
 	"github.com/hashgraph/solo-weaver/pkg/models"
 	"github.com/hashgraph/solo-weaver/pkg/reasons"
 	"github.com/joomcode/errorx"
@@ -97,9 +98,9 @@ func recreateConfirm(answer bool) (func(string, string, bool) (bool, error), *bo
 }
 
 // previewFinder returns the given lookup result and records whether the lookup ran.
-func previewFinder(p steps.ConsensusPVCPreview, err error) (func() (steps.ConsensusPVCPreview, error), *bool) {
+func previewFinder(p pvcplan.Preview, err error) (func() (pvcplan.Preview, error), *bool) {
 	called := false
-	return func() (steps.ConsensusPVCPreview, error) {
+	return func() (pvcplan.Preview, error) {
 		called = true
 		return p, err
 	}, &called
@@ -107,12 +108,12 @@ func previewFinder(p steps.ConsensusPVCPreview, err error) (func() (steps.Consen
 
 var savedRef = models.ConsensusPVCRef{Name: "orbit-consensus-0-saved", UID: "uid-saved"}
 
-var removePreview = steps.ConsensusPVCPreview{
+var removePreview = pvcplan.Preview{
 	Remove:      []models.ConsensusPVCRef{savedRef},
 	RemoveLines: []string{"orbit-consensus-0-saved (500Gi)"},
 }
 
-var unmountedPreview = steps.ConsensusPVCPreview{
+var unmountedPreview = pvcplan.Preview{
 	Unmounted:      []models.ConsensusPVCRef{savedRef},
 	UnmountedLines: []string{"saved is emptydir, but PVC orbit-consensus-0-saved exists"},
 	Keep:           "--volume name=saved,type=pvc,size=1Gi",
@@ -149,7 +150,7 @@ func TestCheckPVCPrompts_NoPromptSkipsLookup(t *testing.T) {
 }
 
 func TestCheckPVCPrompts_NothingToDeleteDoesNotPrompt(t *testing.T) {
-	find, _ := previewFinder(steps.ConsensusPVCPreview{}, nil)
+	find, _ := previewFinder(pvcplan.Preview{}, nil)
 	confirm, called := recreateConfirm(true)
 	confirmed, _, err := checkPVCPrompts(recreateGates, find, confirm)
 	require.NoError(t, err)
@@ -176,7 +177,7 @@ func TestCheckPVCPrompts_ConfirmedReturnsNamedPVCs(t *testing.T) {
 func TestCheckPVCPrompts_RecreateLookupErrorStopsWithoutPrompt(t *testing.T) {
 	lookupErr := errx.Decorate(errorx.IllegalState.New("consensus node 0: --recreate-pvcs cannot delete PVCs while ConsensusCapsule exists"),
 		reasons.PreconditionNotMet, "Uninstall the node first")
-	find, _ := previewFinder(steps.ConsensusPVCPreview{}, lookupErr)
+	find, _ := previewFinder(pvcplan.Preview{}, lookupErr)
 	confirm, called := recreateConfirm(true)
 	confirmed, _, err := checkPVCPrompts(recreateGates, find, confirm)
 	require.ErrorIs(t, err, lookupErr)
@@ -202,7 +203,7 @@ func TestCheckPVCPrompts_PromptErrorReturns(t *testing.T) {
 	boom := errors.New("prompt failed")
 	for name, tc := range map[string]struct {
 		g pvcPromptGates
-		p steps.ConsensusPVCPreview
+		p pvcplan.Preview
 	}{
 		"delete prompt":    {recreateGates, removePreview},
 		"unmounted prompt": {unmountedGates, unmountedPreview},
@@ -214,7 +215,7 @@ func TestCheckPVCPrompts_PromptErrorReturns(t *testing.T) {
 }
 
 func TestCheckPVCPrompts_UnmountedLookupErrorSkipsPrompt(t *testing.T) {
-	find, _ := previewFinder(steps.ConsensusPVCPreview{}, errors.New("no cluster"))
+	find, _ := previewFinder(pvcplan.Preview{}, errors.New("no cluster"))
 	confirm, called := recreateConfirm(true)
 	_, accepted, err := checkPVCPrompts(unmountedGates, find, confirm)
 	require.NoError(t, err, "the precheck step reports lookup errors")
@@ -223,7 +224,7 @@ func TestCheckPVCPrompts_UnmountedLookupErrorSkipsPrompt(t *testing.T) {
 }
 
 func TestCheckPVCPrompts_NoUnmountedPVCsDoesNotPrompt(t *testing.T) {
-	find, looked := previewFinder(steps.ConsensusPVCPreview{}, nil)
+	find, looked := previewFinder(pvcplan.Preview{}, nil)
 	confirm, called := recreateConfirm(true)
 	_, accepted, err := checkPVCPrompts(unmountedGates, find, confirm)
 	require.NoError(t, err)
@@ -261,9 +262,9 @@ func TestCheckPVCPrompts_UnmountedDeclinedStopsWithKeepHint(t *testing.T) {
 // One lookup feeds both prompts.
 func TestCheckPVCPrompts_OneLookupForBothPrompts(t *testing.T) {
 	calls := 0
-	find := func() (steps.ConsensusPVCPreview, error) {
+	find := func() (pvcplan.Preview, error) {
 		calls++
-		return steps.ConsensusPVCPreview{}, nil
+		return pvcplan.Preview{}, nil
 	}
 	confirm, _ := recreateConfirm(true)
 	g := recreateGates
@@ -271,4 +272,60 @@ func TestCheckPVCPrompts_OneLookupForBothPrompts(t *testing.T) {
 	_, _, err := checkPVCPrompts(g, find, confirm)
 	require.NoError(t, err)
 	assert.Equal(t, 1, calls)
+}
+
+// testRunner returns an installRunner with an interactive terminal and the given lookup and
+// answer. The inputs that reach the workflow go into *got; *ran is false if it did not run.
+func testRunner(p pvcplan.Preview, answer bool) (installRunner, *models.UserInputs[models.ConsensusNodeInputs], *bool) {
+	got := &models.UserInputs[models.ConsensusNodeInputs]{}
+	ran := false
+	confirm, _ := recreateConfirm(answer)
+	return installRunner{
+		canConfirm:   func() bool { return true },
+		shouldPrompt: func(force bool) bool { return !force },
+		confirm:      confirm,
+		preview:      func(models.ConsensusNodeInputs) (pvcplan.Preview, error) { return p, nil },
+		run: func(in models.UserInputs[models.ConsensusNodeInputs]) error {
+			ran = true
+			*got = in
+			return nil
+		},
+	}, got, &ran
+}
+
+// #1475: the prompt answers reach the inputs of the workflow, where the PVC steps read them.
+func TestInstallRunner_PromptAnswersReachWorkflow(t *testing.T) {
+	other := models.ConsensusPVCRef{Name: "other", UID: "uid-other"}
+	r, got, ran := testRunner(pvcplan.Preview{
+		Remove:    []models.ConsensusPVCRef{savedRef},
+		Unmounted: []models.ConsensusPVCRef{other},
+	}, true)
+
+	require.NoError(t, r.install(false, models.ConsensusNodeInputs{NodeId: 3, Namespace: "ns", RecreatePVCs: true}))
+	require.True(t, *ran)
+	assert.Equal(t, []models.ConsensusPVCRef{savedRef}, got.Custom.ConfirmedPVCRemovals)
+	assert.Equal(t, []models.ConsensusPVCRef{other}, got.Custom.AcceptedUnmountedPVCs)
+	assert.Equal(t, int64(3), got.Custom.NodeId)
+	assert.Equal(t, models.NodeTypeConsensus, got.Common.NodeType)
+}
+
+func TestInstallRunner_DeclinedPromptDoesNotRun(t *testing.T) {
+	r, _, ran := testRunner(removePreview, false)
+
+	require.Error(t, r.install(false, models.ConsensusNodeInputs{RecreatePVCs: true}))
+	assert.False(t, *ran)
+}
+
+// #1475: --force and --non-interactive reach the inputs of the workflow.
+func TestInstallRunner_ForceAndNonInteractiveReachWorkflow(t *testing.T) {
+	orig := ui.NonInteractive
+	t.Cleanup(func() { ui.NonInteractive = orig })
+
+	for _, tc := range []struct{ force, nonInteractive bool }{{true, true}, {false, false}, {true, false}, {false, true}} {
+		ui.NonInteractive = tc.nonInteractive
+		r, got, _ := testRunner(pvcplan.Preview{}, true)
+		require.NoError(t, r.install(tc.force, models.ConsensusNodeInputs{}))
+		assert.Equal(t, tc.force, got.Common.Force, "force=%v nonInteractive=%v", tc.force, tc.nonInteractive)
+		assert.Equal(t, tc.nonInteractive, got.Common.NonInteractive, "force=%v nonInteractive=%v", tc.force, tc.nonInteractive)
+	}
 }

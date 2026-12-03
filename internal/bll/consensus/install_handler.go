@@ -14,6 +14,7 @@ import (
 	"github.com/automa-saga/errx"
 	"github.com/automa-saga/logx"
 	"github.com/hashgraph/solo-weaver/internal/bll"
+	"github.com/hashgraph/solo-weaver/internal/consensus/pvcplan"
 	"github.com/hashgraph/solo-weaver/internal/rsl"
 	"github.com/hashgraph/solo-weaver/internal/state"
 	"github.com/hashgraph/solo-weaver/internal/workflows/notify"
@@ -214,6 +215,9 @@ func validateConsensusPullSecretHosts(c *models.ConsensusNodeInputs) error {
 	return nil
 }
 
+// consensusPVCProvider gives the PVC steps their kube client. Tests replace it.
+var consensusPVCProvider = pvcplan.DefaultProvider
+
 // BuildWorkflow constructs the install workflow from resolved inputs.
 func (h *InstallHandler) BuildWorkflow(
 	currentState state.State,
@@ -247,7 +251,7 @@ func (h *InstallHandler) BuildWorkflow(
 		steps.PrecheckConsensusSecrets(ins, steps.DefaultCapsuleKubeProvider),
 		steps.PrecheckOperatorCRDs(steps.ConsensusNodeCRDs...),
 		steps.PrecheckConsensusNotInstalled(ins, inputs.Common.Force, steps.DefaultCapsuleKubeProvider),
-		steps.PrecheckConsensusPVCs(ins, inputs.Common.Force, inputs.Common.NonInteractive, steps.DefaultConsensusPVCProvider),
+		steps.PrecheckConsensusPVCs(ins, inputs.Common.Force, inputs.Common.NonInteractive, consensusPVCProvider),
 		steps.PrecheckOperatorRunning(),
 		steps.PrecheckOperatorVersion(),
 	}
@@ -270,10 +274,10 @@ func (h *InstallHandler) BuildWorkflow(
 	}
 	// Expand or delete kept PVCs last, so a failed earlier step deletes no data. A capsule
 	// dry-run runs first, so a capsule the cluster rejects changes no PVC.
-	deletedPVCs := &steps.DeletedPVCs{}
+	deletedPVCs := &pvcplan.Deleted{}
 	if ins.ExpandPVCs || ins.RecreatePVCs {
 		deploySteps = append(deploySteps, steps.ReconcileConsensusPVCs(ins, inputs.Common.Force,
-			steps.DefaultConsensusPVCProvider, steps.DefaultCapsuleKubeProvider, deletedPVCs))
+			consensusPVCProvider, steps.DefaultCapsuleKubeProvider, deletedPVCs))
 	}
 	deploySteps = append(deploySteps,
 		steps.CreateConsensusCapsule(ins, steps.DefaultCapsuleKubeProvider, deletedPVCs),

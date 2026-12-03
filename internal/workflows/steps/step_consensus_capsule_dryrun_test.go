@@ -10,6 +10,7 @@ import (
 
 	"github.com/automa-saga/automa"
 	"github.com/automa-saga/errx"
+	"github.com/hashgraph/solo-weaver/internal/consensus/pvcplan"
 	"github.com/hashgraph/solo-weaver/internal/doctor"
 	"github.com/hashgraph/solo-weaver/internal/ui"
 	"github.com/hashgraph/solo-weaver/pkg/models"
@@ -81,10 +82,10 @@ func TestConsensusCapsuleDryRun_SameCapsuleAsCreate(t *testing.T) {
 	assert.Equal(t, findCapsule(t, live.appliedObjs), findCapsule(t, dry.dryRunObjs))
 }
 
-func deletedRecord(names ...string) *DeletedPVCs {
-	d := &DeletedPVCs{}
+func deletedRecord(names ...string) *pvcplan.Deleted {
+	d := &pvcplan.Deleted{}
 	for _, n := range names {
-		d.add(n)
+		d.Add(n)
 	}
 	return d
 }
@@ -102,7 +103,7 @@ func TestCreateConsensusCapsule_ApplyFailureAfterDeleteNamesLostPVCs(t *testing.
 
 // --recreate-pvcs without a deleted PVC must not claim lost data.
 func TestCreateConsensusCapsule_ApplyFailureWithNoDeletedPVCHasNoLostDataHint(t *testing.T) {
-	for name, deleted := range map[string]*DeletedPVCs{"nil record": nil, "empty record": {}} {
+	for name, deleted := range map[string]*pvcplan.Deleted{"nil record": nil, "empty record": {}} {
 		t.Run(name, func(t *testing.T) {
 			in := secretInputs()
 			in.RecreatePVCs = true
@@ -151,7 +152,7 @@ func runCreateCapsule(t *testing.T, fake *fakeCapsuleClient, in models.Consensus
 	return runCreateCapsuleWithDeleted(t, fake, in, nil)
 }
 
-func runCreateCapsuleWithDeleted(t *testing.T, fake *fakeCapsuleClient, in models.ConsensusNodeInputs, deleted *DeletedPVCs) *automa.Report {
+func runCreateCapsuleWithDeleted(t *testing.T, fake *fakeCapsuleClient, in models.ConsensusNodeInputs, deleted *pvcplan.Deleted) *automa.Report {
 	t.Helper()
 	step, err := CreateConsensusCapsule(in, fake.provider(), deleted).Build()
 	require.NoError(t, err)
@@ -188,7 +189,7 @@ func recreateInputs() models.ConsensusNodeInputs {
 func TestReconcileConsensusPVCs_RejectedDryRunDeletesNothing(t *testing.T) {
 	pvc := &fakePVCClient{pvcs: []unstructured.Unstructured{savedPVCObj("500Gi", "standard")}}
 	capsule := &fakeCapsuleClient{existing: map[string]string{}, dryRunErr: errorx.RejectedOperation.New("spec.orbit must match the namespace")}
-	deleted := &DeletedPVCs{}
+	deleted := &pvcplan.Deleted{}
 
 	step, err := ReconcileConsensusPVCs(recreateInputs(), true, pvc.provider(), capsule.provider(), deleted).Build()
 	require.NoError(t, err)
@@ -208,7 +209,7 @@ func TestConsensusInstall_SummaryNamesDeletedPVCsWhenCreateFails(t *testing.T) {
 	pvc := &fakePVCClient{pvcs: []unstructured.Unstructured{savedPVCObj("500Gi", "standard")}}
 	capsule := &fakeCapsuleClient{existing: map[string]string{}, applyErrs: []error{errors.New("connection refused")}}
 
-	deleted := &DeletedPVCs{}
+	deleted := &pvcplan.Deleted{}
 	deploy := automa.NewWorkflowBuilder().WithId("deploy").Steps(
 		ReconcileConsensusPVCs(in, true, pvc.provider(), capsule.provider(), deleted),
 		CreateConsensusCapsule(in, capsule.provider(), deleted),

@@ -606,8 +606,8 @@ sudo solo-provisioner consensus node install --experimental --namespace hiero-ne
 
 | Flag | What it does |
 |---|---|
-| `--expand-pvcs` | Grow a kept PVC that is smaller than the requested size; size must be the only difference, the PVC must be Bound and its StorageClass must allow volume expansion. The data is kept |
-| `--recreate-pvcs` | Delete each kept PVC that differs from the requested volume settings (the operator then creates it again) or that this install will not mount (emptydir/hostpath). DELETES THE DATA in those PVCs. The node must be uninstalled. Asks for confirmation; without a prompt (--non-interactive, --output=json or no terminal), needs --force |
+| `--expand-pvcs` | Grow a kept PVC that is smaller than the requested size; size must be the only difference, the PVC must be Bound and its StorageClass must allow volume expansion. A PVC that solo-operator did not create for this node needs --force. The data is kept |
+| `--recreate-pvcs` | Delete each kept PVC that differs from the requested volume settings (the operator then creates it again) or that this install will not mount (emptydir/hostpath). DELETES THE DATA in those PVCs. The node must be uninstalled. A PVC that solo-operator did not create for this node needs --force. Asks for confirmation; without a prompt (--non-interactive, --output=json or no terminal), needs --force |
 
 The flags follow these rules:
 
@@ -620,6 +620,20 @@ The flags follow these rules:
   PVCs that match. For an `emptydir` or `hostpath` volume, it only deletes the PVC.
 - `--recreate-pvcs` stops if the node is still installed, because its pod uses the PVCs. Run
   `consensus node uninstall` first.
+- Without `--force`, `--expand-pvcs` and `--recreate-pvcs` change only the PVCs that solo-operator
+  created for this node. Such a PVC has the labels `app.kubernetes.io/managed-by=solo-operator`,
+  `operator.solo.hiero.org/orbit=<orbit>`, `operator.solo.hiero.org/node-id=<id>` and
+  `volume-type=<volume>`. If a PVC that a flag would change does not have these labels (for example,
+  you or another tool created it), the install stops before the prompt and changes no PVC. To see
+  the labels, run `kubectl -n <namespace> get pvc --show-labels`. If the PVC is for this node, run
+  install again with `--force`. The install then changes the PVC and the summary shows a warning.
+  `--force` also skips the delete prompt.
+- The flags never change a PVC whose UID, size or access modes cannot be read. If
+  `--recreate-pvcs` would delete such a PVC, or `--expand-pvcs` would grow it, the install stops
+  and changes no PVC, also with `--force`. In all other cases, the install handles such a PVC as
+  before.
+- If the install mounts a kept PVC that solo-operator did not create for this node, the summary
+  shows a warning. The install continues.
 - `--recreate-pvcs` names each PVC that it will delete, with its size, and asks for confirmation. If
   no PVC will be deleted, it does not ask. `--force` skips the prompt and deletes the PVCs. With
   `--non-interactive`, `--output=json` or no terminal (for example cron, CI, `ssh` without `-t`, or
@@ -653,7 +667,9 @@ The flags follow these rules:
 > old PersistentVolume stays `Released` and the new PVC gets a new PersistentVolume.
 >
 > The new size of an expanded PVC can show in `status.capacity` only after the node pod mounts the
-> volume. The install does not wait for it.
+> volume. The install does not wait for it. If a later install finds a mounted PVC whose
+> `status.capacity` is smaller than its requested size, the summary shows a warning that the
+> expansion is not finished, with a `kubectl describe pvc` command.
 
 ### Uninstall
 
