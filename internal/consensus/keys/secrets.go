@@ -14,6 +14,7 @@ import (
 	"github.com/automa-saga/logx"
 	"github.com/hashgraph/solo-weaver/internal/kube"
 	corekeys "github.com/hashgraph/solo-weaver/pkg/consensus/keys"
+	"github.com/hashgraph/solo-weaver/pkg/fsx"
 	"github.com/joomcode/errorx"
 )
 
@@ -225,12 +226,28 @@ type ExportResult struct {
 // Export reads the selected per-node secrets from the cluster and writes their
 // contents to a folder (a backup). The admin secret holds only the public key,
 // so a full round-trip of the admin private key is not possible from the cluster.
+// A FileSyncError comes with the result: every file was written but may not
+// survive a power cut.
 func Export(ctx context.Context, client SecretClient, opts ExportOptions) (*ExportResult, error) {
 	sel := NormalizeSelectors(opts.Selectors)
 	result := &ExportResult{}
 
 	if err := os.MkdirAll(opts.OutDir, dirPerm); err != nil {
 		return nil, errorx.ExternalError.Wrap(err, "create export directory %q", opts.OutDir)
+	}
+
+	// As in WriteToDir: a failed directory sync leaves its file in place, so keep
+	// writing the rest of the set and return the first sync error at the end.
+	var syncErr error
+	guarded := func(name string, payload []byte, perm os.FileMode) (bool, error) {
+		changed, err := writeFileGuarded(opts.OutDir, name, payload, perm, opts.Overwrite)
+		if errorx.IsOfType(err, fsx.FileSyncError) {
+			if syncErr == nil {
+				syncErr = err
+			}
+			return true, nil
+		}
+		return changed, err
 	}
 
 	targets := []struct {
@@ -279,7 +296,7 @@ func Export(ctx context.Context, client SecretClient, opts ExportOptions) (*Expo
 					return nil, err
 				}
 			}
-			changed, err := writeFileGuarded(opts.OutDir, f.name, value, f.perm, opts.Overwrite)
+			changed, err := guarded(f.name, value, f.perm)
 			if err != nil {
 				return nil, err
 			}
@@ -290,7 +307,7 @@ func Export(ctx context.Context, client SecretClient, opts ExportOptions) (*Expo
 			if err != nil {
 				return nil, errorx.Decorate(err, "secret %q", secret.Name)
 			}
-			changed, err := writeFileGuarded(opts.OutDir, FileGossipCertDER, cert.Raw, publicPerm, opts.Overwrite)
+			changed, err := guarded(FileGossipCertDER, cert.Raw, publicPerm)
 			if err != nil {
 				return nil, err
 			}
@@ -305,7 +322,7 @@ func Export(ctx context.Context, client SecretClient, opts ExportOptions) (*Expo
 		}
 	}
 
-	return result, nil
+	return result, syncErr
 }
 
 // writeFileGuarded writes payload to dir/name and reports whether it changed the
