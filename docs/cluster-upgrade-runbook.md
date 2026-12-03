@@ -1,4 +1,4 @@
-# Upgrading the Kubernetes cluster
+# Cluster upgrade runbook
 
 `kube cluster upgrade` moves a single-node cluster to the Kubernetes, cri-o, Cilium and chart versions that
 this solo-provisioner release installs, one step at a time. This page covers what to expect and what to do

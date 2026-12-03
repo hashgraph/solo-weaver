@@ -249,7 +249,7 @@ sudo solo-provisioner kube operator uninstall             # idempotent; also cle
 installs, one step at a time. Each run reads the live cluster, plans the steps left, and applies
 the next one. `--all` applies every remaining step, reading the cluster again after each. How the
 plan is built and what each step does is in [docs/dev/cluster-upgrade.md](../dev/cluster-upgrade.md). What to
-expect on the node, and what to do when a step fails, is in [Upgrading the cluster](../upgrading-the-cluster.md).
+expect on the node, and what to do when a step fails, is in the [cluster upgrade runbook](../cluster-upgrade-runbook.md).
 
 ```bash
 sudo solo-provisioner kube cluster upgrade --plan --experimental
