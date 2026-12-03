@@ -12,12 +12,16 @@ import (
 	"strings"
 
 	"github.com/automa-saga/automa"
+	"github.com/automa-saga/errx"
 	"github.com/automa-saga/logx"
 	"github.com/automa-saga/version"
 	"github.com/hashgraph/solo-weaver/internal/doctor"
 	"github.com/hashgraph/solo-weaver/internal/templates"
 	"github.com/hashgraph/solo-weaver/internal/workflows/notify"
+	"github.com/hashgraph/solo-weaver/pkg/fsx"
+	"github.com/hashgraph/solo-weaver/pkg/models"
 	pkgos "github.com/hashgraph/solo-weaver/pkg/os"
+	"github.com/hashgraph/solo-weaver/pkg/reasons"
 	"github.com/hashgraph/solo-weaver/pkg/security/sudoers"
 	"github.com/hashgraph/solo-weaver/pkg/software"
 	"github.com/joomcode/errorx"
@@ -26,6 +30,44 @@ import (
 const weaverBinaryName = "solo-provisioner"
 
 var errWeaverInstallationRequired = errorx.IllegalState.New("solo-provisioner installation or re-installation required")
+
+// syncDir fsyncs a directory; a var so tests can make it fail.
+var syncDir = fsx.SyncDir
+
+// executable is os.Executable; a var so tests can place a co-located daemon binary.
+var executable = os.Executable
+
+// reinstallHint is the next step after a failed self-install sync: the install
+// writes and syncs every file again.
+const reinstallHint = "re-run 'sudo solo-provisioner install'"
+
+// notSyncedWarning tells the operator that what landed in dir but the directory
+// sync failed, and what to do about it. The caller logs the error.
+func notSyncedWarning(what, dir string) string {
+	return fmt.Sprintf("%s was installed in %s but not synced to disk; see the log for the error. Check the disk (dmesg | tail), then %s.",
+		what, dir, reinstallHint)
+}
+
+// syncBinParent syncs binDir's parent best-effort, which makes binDir's entry in
+// it durable. A failure is logged and returned as a warning for the summary; the
+// text is the same from every step, so the summary shows it once.
+func syncBinParent(binDir string) string {
+	parent := filepath.Dir(binDir)
+	if err := syncDir(parent); err != nil {
+		logx.As().Warn().Err(err).Str("bin_dir", binDir).Msgf("Could not sync %s after installing to %s", parent, binDir)
+		return fmt.Sprintf("Could not sync %s after installing to %s; see the log for the error, then %s.", parent, binDir, reinstallHint)
+	}
+	return ""
+}
+
+// warningMetadata carries warnings for the command summary, one per line.
+func warningMetadata(warnings []string) automa.ReportOption {
+	meta := automa.StringMap{}
+	if len(warnings) > 0 {
+		meta[models.ReportMetaWarning] = strings.Join(warnings, "\n")
+	}
+	return automa.WithMetadata(meta)
+}
 
 // CheckWeaverInstallation checks if solo-provisioner is installed at the given binDir.
 func CheckWeaverInstallation(binDir string) *automa.StepBuilder {
@@ -99,9 +141,11 @@ func CheckWeaverInstallation(binDir string) *automa.StepBuilder {
 //     removed without corrupting the installation.
 //   - Running processes remain valid: on Unix, processes holding the old inode
 //     continue to run unaffected after the file at the destination is replaced.
-//   - Correct final state: permissions and any finalization (e.g. fsync if added)
-//     can be applied to the temp file before it becomes visible at the final
-//     path.
+//   - Correct final state: permissions are applied and the temp file is fsynced
+//     before it becomes visible at the final path.
+//   - Durability: `binDir` is fsynced after the rename and its parent
+//     best-effort. A failed sync leaves the binary in place and adds a warning
+//     to the command summary instead of failing the step.
 //
 // Implementation notes
 //   - The temp file is created inside `binDir` to ensure the rename is a same-
@@ -154,6 +198,14 @@ func InstallWeaver(binDir string) *automa.StepBuilder {
 					automa.WithError(errorx.InternalError.Wrap(err, "failed to copy binary")))
 			}
 
+			if err := tmpFile.Sync(); err != nil {
+				_ = tmpFile.Close()
+				_ = os.Remove(tmpPath)
+				return automa.StepFailureReport(stp.Id(),
+					automa.WithError(errx.Decorate(errorx.InternalError.Wrap(err, "failed to finalize temp file"),
+						reasons.Internal, "Check the disk (dmesg | tail), then "+reinstallHint)))
+			}
+
 			if err := tmpFile.Close(); err != nil {
 				_ = os.Remove(tmpPath)
 				return automa.StepFailureReport(stp.Id(),
@@ -176,6 +228,16 @@ func InstallWeaver(binDir string) *automa.StepBuilder {
 						Wrap(err, "failed to install binary to %s", destPath)))
 			}
 
+			var warnings []string
+			if err := syncDir(binDir); err != nil {
+				logx.As().Warn().Err(err).Str("weaver_path", destPath).
+					Msg("Installed solo-provisioner, but could not sync it to disk")
+				warnings = append(warnings, notSyncedWarning(weaverBinaryName, binDir))
+			}
+			if w := syncBinParent(binDir); w != "" {
+				warnings = append(warnings, w)
+			}
+
 			// create a symlink to usr/local/bin if possible
 			symlinkPath := filepath.Join("/usr/local/bin", weaverBinaryName)
 			_ = os.Remove(symlinkPath) // ignore error
@@ -196,7 +258,7 @@ func InstallWeaver(binDir string) *automa.StepBuilder {
 				Str("weaver_path", destPath).
 				Msg("Solo Provisioner installed successfully")
 
-			return automa.StepSuccessReport(stp.Id())
+			return automa.StepSuccessReport(stp.Id(), warningMetadata(warnings))
 		}).
 		WithPrepare(func(ctx context.Context, stp automa.Step) (context.Context, error) {
 			notify.As().StepStart(ctx, stp, "Installing solo-provisioner")
@@ -229,7 +291,7 @@ func InstallWeaver(binDir string) *automa.StepBuilder {
 func InstallColocatedDaemonBinary(binDir string) *automa.StepBuilder {
 	return automa.NewStepBuilder().WithId("install-colocated-daemon-binary").
 		WithExecute(func(ctx context.Context, stp automa.Step) *automa.Report {
-			exePath, err := os.Executable()
+			exePath, err := executable()
 			if err != nil {
 				logx.As().Warn().Err(err).Msg(
 					"could not locate the current executable; skipping co-located daemon binary install")
@@ -258,12 +320,18 @@ func InstallColocatedDaemonBinary(binDir string) *automa.StepBuilder {
 			// Atomic copy, not copyBinaryFile: this step swallows its own errors, so a
 			// half-written destination would be left behind AND reported as success,
 			// corrupting a daemon binary that was working before self-install ran.
+			var warnings []string
 			if err := copyBinaryAtomic(srcPath, dstPath); err != nil {
-				logx.As().Warn().Err(err).
-					Str("src", srcPath).
-					Str("dst", dstPath).
-					Msg("Failed to install co-located solo-provisioner-daemon binary; it will be downloaded when needed")
-				return automa.StepSuccessReport(stp.Id())
+				if !errorx.IsOfType(err, fsx.FileSyncError) {
+					logx.As().Warn().Err(err).
+						Str("src", srcPath).
+						Str("dst", dstPath).
+						Msg("Failed to install co-located solo-provisioner-daemon binary; it will be downloaded when needed")
+					return automa.StepSuccessReport(stp.Id())
+				}
+				logx.As().Warn().Err(err).Str("dst", dstPath).
+					Msg("Installed the co-located solo-provisioner-daemon binary, but could not sync it to disk")
+				warnings = append(warnings, notSyncedWarning(software.DaemonBinaryName, binDir))
 			}
 
 			logx.As().Info().
@@ -279,7 +347,10 @@ func InstallColocatedDaemonBinary(binDir string) *automa.StepBuilder {
 					"solo-provisioner-daemon is running and keeps its current binary; " +
 						"restart the service to run the newly installed one")
 			}
-			return automa.StepSuccessReport(stp.Id())
+			if w := syncBinParent(binDir); w != "" {
+				warnings = append(warnings, w)
+			}
+			return automa.StepSuccessReport(stp.Id(), warningMetadata(warnings))
 		}).
 		WithPrepare(func(ctx context.Context, stp automa.Step) (context.Context, error) {
 			notify.As().StepStart(ctx, stp, "Installing co-located solo-provisioner-daemon binary")
@@ -315,6 +386,9 @@ const (
 	sudoersDstPath      = "/etc/sudoers.d/solo-provisioner"
 )
 
+// writeSudoersEntry is sudoers.WriteEntry; a var so tests stay out of /etc.
+var writeSudoersEntry = sudoers.WriteEntry
+
 // InstallSudoersStep writes the weaver sudoers entry to /etc/sudoers.d/solo-provisioner.
 func InstallSudoersStep() *automa.StepBuilder {
 	return automa.NewStepBuilder().WithId("install-sudoers").
@@ -325,13 +399,18 @@ func InstallSudoersStep() *automa.StepBuilder {
 					automa.WithError(errorx.InternalError.Wrap(err, "failed to read sudoers template")))
 			}
 
-			if err := sudoers.WriteEntry(sudoersDstPath, content); err != nil {
-				return automa.StepFailureReport(stp.Id(),
-					automa.WithError(errorx.InternalError.Wrap(err, "failed to install sudoers entry")))
+			var warnings []string
+			if err := writeSudoersEntry(sudoersDstPath, content); err != nil {
+				if !errorx.IsOfType(err, fsx.FileSyncError) {
+					return automa.StepFailureReport(stp.Id(),
+						automa.WithError(errorx.InternalError.Wrap(err, "failed to install sudoers entry")))
+				}
+				logx.As().Warn().Err(err).Str("path", sudoersDstPath).Msg("Sudoers entry installed but not synced")
+				warnings = append(warnings, notSyncedWarning("The sudoers entry", filepath.Dir(sudoersDstPath)))
 			}
 
 			logx.As().Info().Str("path", sudoersDstPath).Msg("Sudoers entry installed")
-			return automa.StepSuccessReport(stp.Id())
+			return automa.StepSuccessReport(stp.Id(), warningMetadata(warnings))
 		}).
 		WithPrepare(func(ctx context.Context, stp automa.Step) (context.Context, error) {
 			notify.As().StepStart(ctx, stp, "Installing sudoers entry")
