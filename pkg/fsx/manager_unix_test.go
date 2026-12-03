@@ -1262,6 +1262,48 @@ func TestUnixManager_AppendToFile_DirectorySyncFailure(t *testing.T) {
 	assert.Equal("---\nfirst\n", string(got))
 }
 
+func TestUnixManager_AtomicWriteFile_SyncsDirectory(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	defer ctrl.Finish()
+	pm := setupMockPrincipalManager(t, ctrl)
+
+	assert, manager := setupTest(t, pm)
+	synced := recordDirSyncs(manager, nil)
+	dir := t.TempDir()
+	path := filepath.Join(dir, "sudoers")
+
+	assert.NoError(manager.AtomicWriteFile(path, []byte("new"), 0o440))
+
+	got, err := os.ReadFile(path)
+	assert.NoError(err)
+	assert.Equal("new", string(got))
+	assert.Equal([]string{dir}, *synced)
+}
+
+func TestUnixManager_AtomicWriteFile_DirectorySyncFailure(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	defer ctrl.Finish()
+	pm := setupMockPrincipalManager(t, ctrl)
+
+	assert, manager := setupTest(t, pm)
+	syncErr := FileSyncError.New("disk gone")
+	recordDirSyncs(manager, syncErr)
+	dir := t.TempDir()
+	path := filepath.Join(dir, "sudoers")
+	assert.NoError(os.WriteFile(path, []byte("old"), 0o440))
+
+	err := manager.AtomicWriteFile(path, []byte("new"), 0o440)
+
+	assert.True(errorx.IsOfType(err, FileSyncError), "got %v", err)
+	// The new content is in place; only its durability is in doubt.
+	got, readErr := os.ReadFile(path)
+	assert.NoError(readErr)
+	assert.Equal("new", string(got))
+	entries, readErr := os.ReadDir(dir)
+	assert.NoError(readErr)
+	assert.Len(entries, 1, "no temp file is left next to %s", path)
+}
+
 func TestRemoveSymbolicLinkIfTarget(t *testing.T) {
 	fm, err := NewManager()
 	require.NoError(t, err)
