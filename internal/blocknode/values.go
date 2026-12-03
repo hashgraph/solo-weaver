@@ -4,6 +4,8 @@ package blocknode
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	oslib "os"
 	"path"
@@ -11,6 +13,7 @@ import (
 	"strings"
 
 	"github.com/automa-saga/logx"
+	"github.com/hashgraph/solo-weaver/internal/kube"
 	"github.com/hashgraph/solo-weaver/internal/templates"
 	"github.com/hashgraph/solo-weaver/pkg/models"
 	"github.com/hashgraph/solo-weaver/pkg/sanity"
@@ -18,6 +21,9 @@ import (
 	"gopkg.in/yaml.v3"
 	"helm.sh/helm/v3/pkg/chartutil"
 )
+
+// ConfigHashAnnotation is the pod annotation whose value changes with the config, so the StatefulSet rolls on a config change (#1319).
+const ConfigHashAnnotation = kube.SoloOperatorGroup + "/config-hash"
 
 // ComputeValuesFile generates the values file for helm installation based on profile and version.
 // It writes the result to a temp file and returns the path.
@@ -34,56 +40,9 @@ import (
 //
 // NOTE: Defense-in-depth path validation is applied even though the CLI layer also validates.
 func (m *Manager) ComputeValuesFile(ctx context.Context, profile string, valuesFile string) (string, error) {
-	// Resolve the plugin list first: a chart-backed preset (tier1-lfh/tier1-rfh) is
-	// read from the pulled chart's plugin-profile override, unless the operator
-	// overrode it via --plugins or a --values plugins.names. This must run before
-	// renderDefaultValues, whose storage decision keys off the resolved PluginList.
-	if err := m.resolvePluginList(ctx, valuesFile); err != nil {
-		return "", err
-	}
-
-	valuesContent, err := m.renderDefaultValues(profile)
+	valuesContent, err := m.ComputeValues(ctx, profile, valuesFile)
 	if err != nil {
 		return "", err
-	}
-
-	if valuesFile != "" {
-		operatorContent, err := m.readCustomValues(valuesFile)
-		if err != nil {
-			return "", err
-		}
-		// Return mergeValues' typed error directly so an IllegalFormat from a malformed
-		// operator YAML stays IllegalFormat — wrapping it as InternalError would
-		// misattribute the failure to weaver instead of the operator's --values file.
-		valuesContent, err = mergeValues(valuesContent, operatorContent)
-		if err != nil {
-			return "", err
-		}
-	}
-
-	// Force weaver-managed PVC references regardless of what the operator file said.
-	valuesContent, err = m.injectPersistenceOverrides(valuesContent)
-	if err != nil {
-		return "", errorx.InternalError.Wrap(err, "failed to inject persistence overrides into values file")
-	}
-
-	// Merge effective retention thresholds into blockNode.config when non-empty.
-	valuesContent, err = m.injectRetentionConfig(valuesContent)
-	if err != nil {
-		return "", errorx.InternalError.Wrap(err, "failed to inject retention config into values file")
-	}
-
-	// Inject resolved plugin list into plugins.names when set.
-	valuesContent, err = m.injectPluginsConfig(valuesContent)
-	if err != nil {
-		return "", errorx.InternalError.Wrap(err, "failed to inject plugins config into values file")
-	}
-
-	// Inject MetalLB service annotation into Helm values when LoadBalancerEnabled is set so that
-	// the annotation is managed natively by Helm across install and upgrade.
-	valuesContent, err = m.injectServiceAnnotations(valuesContent)
-	if err != nil {
-		return "", errorx.InternalError.Wrap(err, "failed to inject service annotations into values file")
 	}
 
 	// Write temporary copy to weaver's temp directory.
@@ -93,6 +52,138 @@ func (m *Manager) ComputeValuesFile(ctx context.Context, profile string, valuesF
 	}
 
 	return valuesFilePath, nil
+}
+
+// ComputeValues renders the effective chart values as YAML: profile base, then --values on top, then weaver-managed overrides.
+func (m *Manager) ComputeValues(ctx context.Context, profile string, valuesFile string) ([]byte, error) {
+	// Resolve the plugin list first: a chart-backed preset (tier1-lfh/tier1-rfh) is
+	// read from the pulled chart's plugin-profile override, unless the operator
+	// overrode it via --plugins or a --values plugins.names. This must run before
+	// renderDefaultValues, whose storage decision keys off the resolved PluginList.
+	if err := m.resolvePluginList(ctx, valuesFile); err != nil {
+		return nil, err
+	}
+
+	valuesContent, err := m.renderDefaultValues(profile)
+	if err != nil {
+		return nil, err
+	}
+
+	if valuesFile != "" {
+		operatorContent, err := m.readCustomValues(valuesFile)
+		if err != nil {
+			return nil, err
+		}
+		// Return mergeValues' typed error directly so an IllegalFormat from a malformed
+		// operator YAML stays IllegalFormat — wrapping it as InternalError would
+		// misattribute the failure to weaver instead of the operator's --values file.
+		valuesContent, err = mergeValues(valuesContent, operatorContent)
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	// Force weaver-managed PVC references regardless of what the operator file said.
+	valuesContent, err = m.injectPersistenceOverrides(valuesContent)
+	if err != nil {
+		return nil, errorx.InternalError.Wrap(err, "failed to inject persistence overrides into values file")
+	}
+
+	// Merge effective retention thresholds into blockNode.config when non-empty.
+	valuesContent, err = m.injectRetentionConfig(valuesContent)
+	if err != nil {
+		return nil, errorx.InternalError.Wrap(err, "failed to inject retention config into values file")
+	}
+
+	// Inject resolved plugin list into plugins.names when set.
+	valuesContent, err = m.injectPluginsConfig(valuesContent)
+	if err != nil {
+		return nil, errorx.InternalError.Wrap(err, "failed to inject plugins config into values file")
+	}
+
+	// Inject MetalLB service annotation into Helm values when LoadBalancerEnabled is set so that
+	// the annotation is managed natively by Helm across install and upgrade.
+	valuesContent, err = m.injectServiceAnnotations(valuesContent)
+	if err != nil {
+		return nil, errorx.InternalError.Wrap(err, "failed to inject service annotations into values file")
+	}
+
+	// Pin replicaCount: 0 for --no-scale-up; the operator would revert an out-of-band scale.
+	valuesContent, err = m.injectReplicaCount(valuesContent)
+	if err != nil {
+		return nil, errorx.InternalError.Wrap(err, "failed to inject replicaCount into values file")
+	}
+
+	// Config-hash annotation, computed last; --no-restart preserves the deployed hash at apply time.
+	hash := configHash(valuesContent)
+	valuesContent, err = SetConfigHash(valuesContent, hash)
+	if err != nil {
+		return nil, errorx.InternalError.Wrap(err, "failed to inject config hash into values file")
+	}
+
+	return valuesContent, nil
+}
+
+// configHash returns the sha256 hex digest of the rendered values, used as the
+// pod config-hash annotation value.
+func configHash(valuesContent []byte) string {
+	sum := sha256.Sum256(valuesContent)
+	return hex.EncodeToString(sum[:])
+}
+
+// SetConfigHash sets the config-hash annotation, or removes it when hash is empty.
+func SetConfigHash(valuesContent []byte, hash string) ([]byte, error) {
+	var vals map[string]interface{}
+	if err := yaml.Unmarshal(valuesContent, &vals); err != nil {
+		return nil, errorx.IllegalFormat.Wrap(err, "failed to parse values YAML for config-hash annotation")
+	}
+	if vals == nil {
+		vals = make(map[string]interface{})
+	}
+
+	ann, _ := vals["podAnnotations"].(map[string]interface{})
+	if ann == nil {
+		ann = make(map[string]interface{})
+	}
+	if hash == "" {
+		delete(ann, ConfigHashAnnotation)
+	} else {
+		ann[ConfigHashAnnotation] = hash
+	}
+
+	if len(ann) == 0 {
+		delete(vals, "podAnnotations")
+	} else {
+		vals["podAnnotations"] = ann
+	}
+
+	out, err := yaml.Marshal(vals)
+	if err != nil {
+		return nil, errorx.InternalError.Wrap(err, "failed to re-marshal values after config-hash annotation")
+	}
+	return out, nil
+}
+
+// injectReplicaCount always sets replicaCount (0 for --no-scale-up, else 1) so a Reuse merge can override a deployed value.
+func (m *Manager) injectReplicaCount(valuesContent []byte) ([]byte, error) {
+	var vals map[string]interface{}
+	if err := yaml.Unmarshal(valuesContent, &vals); err != nil {
+		return nil, errorx.IllegalFormat.Wrap(err, "failed to parse values YAML for replicaCount injection")
+	}
+	if vals == nil {
+		vals = make(map[string]interface{})
+	}
+	if m.blockNodeInputs.LeaveScaledDown {
+		vals["replicaCount"] = 0
+	} else {
+		vals["replicaCount"] = 1
+	}
+
+	out, err := yaml.Marshal(vals)
+	if err != nil {
+		return nil, errorx.InternalError.Wrap(err, "failed to re-marshal values after replicaCount injection")
+	}
+	return out, nil
 }
 
 // renderDefaultValues selects and renders the built-in Helm values template for the given profile.

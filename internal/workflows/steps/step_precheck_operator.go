@@ -49,6 +49,21 @@ var ConsensusNodeCRDs = []string{
 	"networkupgradeexecutes",
 }
 
+// BlockNodeCRDs are the solo-operator CRDs the block node needs: Orbit and HelmCapsule.
+var BlockNodeCRDs = []string{
+	"orbits",
+	"helmcapsules",
+}
+
+// OperatorPrechecks checks the given CRDs exist and solo-operator runs at a supported version.
+func OperatorPrechecks(crdNames ...string) []automa.Builder {
+	return []automa.Builder{
+		PrecheckOperatorCRDs(crdNames...),
+		PrecheckOperatorRunning(),
+		PrecheckOperatorVersion(),
+	}
+}
+
 // PrecheckOperatorCRDs verifies that the Kubernetes cluster is reachable and
 // that the given solo-operator CRDs are installed. Each component workflow
 // passes in the CRD names it needs (e.g. "orbits", "consensuscapsules").

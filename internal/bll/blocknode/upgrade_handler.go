@@ -133,7 +133,8 @@ func (h *UpgradeHandler) BuildWorkflow(
 		return nil, err
 	}
 
-	stepList := networkSteps
+	stepList := append(steps.OperatorPrechecks(steps.BlockNodeCRDs...), networkSteps...)
+
 	workflowId := "block-node-upgrade"
 	switch {
 	case plan.recreate:
@@ -146,13 +147,9 @@ func (h *UpgradeHandler) BuildWorkflow(
 		workflowId = "block-node-upgrade-with-reset"
 		stepList = append(stepList, steps.PurgeBlockNodeStorage(plan.purgeIns))
 	}
-	stepList = append(stepList, steps.UpgradeBlockNode(ins))
 
-	// --no-scale-up must be the last word: the helm upgrade above re-asserts
-	// the chart's replica default.
-	if ins.LeaveScaledDown {
-		stepList = append(stepList, steps.ScaleDownBlockNodeAfterUpgrade(ins))
-	}
+	// --no-scale-up pins replicaCount: 0 in the values; an imperative scale-down would be reverted.
+	stepList = append(stepList, steps.UpgradeBlockNode(ins))
 
 	return automa.NewWorkflowBuilder().WithId(workflowId).Steps(stepList...), nil
 }

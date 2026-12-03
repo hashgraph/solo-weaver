@@ -113,7 +113,7 @@ cluster:
   # `task bump:solo-operator VERSION=x`. The version key must equal
   # deps.SOLO_OPERATOR_VERSION or the catalog fails to load.
   versions:
-    0.11.0:
+    0.12.0:
       algorithm: 'sha256'
       # Private chart — regenerate with `task registry:login:ghcr && task chart-checksums`.
-      checksum: 'e4abbee4b0290a3ebb96be12f7d05893101b8fb06485b97650519f980c0d15ba'
+      checksum: '40b8a776c22cc77f6e77f0440b6456180cdaea1911007d1cd45b774f99ac2e48'
