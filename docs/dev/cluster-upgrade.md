@@ -413,3 +413,4 @@ only with `--experimental` or `SOLO_PROVISIONER_ENABLE_KUBE_CLUSTER_UPGRADE=1`.
 - On a VM, as root, against the live cluster (`require_cluster` tag): `TestWithCluster_ApplyNextHop` runs
   the engine (one hop, or every hop with `HOP_ALL=1`); `TestWithCluster_ApplyCiliumHop`,
   `TestWithCluster_ApplyKubernetesHop` and `TestWithCluster_ApplyStructuralHop` run one executor.
+- Scenarios on VMs, from a cluster an older release installed: [cluster-upgrade-uat.md](cluster-upgrade-uat.md).
