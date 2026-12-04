@@ -60,13 +60,20 @@ func ValidateContent(content []byte) error {
 	return nil
 }
 
+// atomicWriteFile is fsx.AtomicWriteFile; a var so tests can make the sync fail.
+var atomicWriteFile = fsx.AtomicWriteFile
+
 // WriteEntry validates content then atomically installs it at dst with mode 0o440.
 // Delegates to fsx.AtomicWriteFile so partial writes are never visible to sudo.
+// A FileSyncError means the entry is in place but may not survive a power cut.
 func WriteEntry(dst string, content []byte) error {
 	if err := ValidateContent(content); err != nil {
 		return errorx.IllegalFormat.Wrap(err, "sudoers content failed validation")
 	}
-	if err := fsx.AtomicWriteFile(dst, content, 0o440); err != nil {
+	if err := atomicWriteFile(dst, content, 0o440); err != nil {
+		if errorx.IsOfType(err, fsx.FileSyncError) {
+			return errorx.Decorate(err, "sudoers entry written at %s but not synced", dst)
+		}
 		return errorx.ExternalError.Wrap(err, "failed to write sudoers entry at %s", dst)
 	}
 	return nil

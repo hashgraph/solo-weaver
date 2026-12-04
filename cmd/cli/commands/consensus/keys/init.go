@@ -89,8 +89,9 @@ func runInit(cmd *cobra.Command, _ []string) error {
 			return errx.Decorate(err, reasons.Internal)
 		}
 		if err := set.WriteToDir(flagInitKeysDir); err != nil {
-			return errx.Decorate(err, reasons.Internal,
-				fmt.Sprintf("ensure %q is writable and has enough space", flagInitKeysDir))
+			return writeKeysError(err, flagInitKeysDir,
+				fmt.Sprintf("The keys were not imported; once the disk is checked, run 'solo-provisioner consensus keys import --experimental --keys-dir %s --namespace %s --node-id %d'",
+					flagInitKeysDir, namespace, nodeID))
 		}
 	}
 

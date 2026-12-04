@@ -10,6 +10,7 @@ import (
 	"github.com/automa-saga/logx"
 	"github.com/hashgraph/solo-weaver/pkg/fsx"
 	"github.com/hashgraph/solo-weaver/pkg/models"
+	"github.com/joomcode/errorx"
 	"golang.org/x/sys/unix"
 )
 
@@ -122,7 +123,12 @@ func writeBashCompletionLoader(fm fsx.Manager, cmd string) error {
 
 	if err := fm.AtomicWriteFile(loaderPath, []byte(bashCompletionLoader),
 		models.DefaultFilePerm); err != nil {
-		return NewConfigurationError(err, cmd)
+		if !errorx.IsOfType(err, fsx.FileSyncError) {
+			return NewConfigurationError(err, cmd)
+		}
+		// The loader is in place; only its directory sync failed.
+		logx.As().Warn().Err(err).Str("path", loaderPath).
+			Msgf("bash completion loader written but not synced to disk; check the disk (dmesg | tail), then run 'sudo sync %s'", bashCompletionDir)
 	}
 
 	return nil

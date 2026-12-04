@@ -89,8 +89,7 @@ func runGenerate(cmd *cobra.Command, _ []string) error {
 	}
 
 	if err := set.WriteToDir(flagKeysDir); err != nil {
-		return errx.Decorate(err, reasons.Internal,
-			fmt.Sprintf("ensure %q is writable and has enough space", flagKeysDir))
+		return writeKeysError(err, flagKeysDir)
 	}
 
 	logx.As().Info().Str("keysDir", flagKeysDir).Msg("Generated consensus node key material")

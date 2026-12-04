@@ -309,6 +309,9 @@ func sameFile(src, dst string) bool {
 // Renaming over a running executable succeeds on Linux: the running process keeps
 // its own inode, so it is unaffected and picks up the new binary only when it next
 // restarts. Callers that need the running process to match dst must restart it.
+//
+// dst's directory is fsynced after the rename. A FileSyncError means dst is in
+// place but may not survive a power cut; any other error leaves dst unchanged.
 func copyBinaryAtomic(src, dst string) error {
 	dstDir := filepath.Dir(dst)
 	if err := os.MkdirAll(dstDir, 0o755); err != nil {
@@ -351,7 +354,7 @@ func copyBinaryAtomic(src, dst string) error {
 		_ = os.Remove(tmpPath)
 		return err
 	}
-	return nil
+	return syncDir(dstDir)
 }
 
 // copyBinaryFile copies src to dst with executable permissions (0755).

@@ -15,6 +15,7 @@ import (
 
 	"github.com/hashgraph/solo-weaver/internal/templates"
 	"github.com/hashgraph/solo-weaver/internal/tomlx"
+	"github.com/hashgraph/solo-weaver/pkg/fsx"
 	"github.com/hashgraph/solo-weaver/pkg/hardware"
 	"github.com/hashgraph/solo-weaver/pkg/models"
 	"github.com/joomcode/errorx"
@@ -781,7 +782,13 @@ func (ci *crioInstaller) configureCrioSocketDropIn() error {
 	}
 	dropInPath := getCrioSocketDropInPath()
 	if err := ci.fileManager.AtomicWriteFile(dropInPath, []byte(dropInContent), models.DefaultFilePerm); err != nil {
-		return errorx.IllegalState.Wrap(err, "failed to write crio socket drop-in at %s", dropInPath)
+		if !errorx.IsOfType(err, fsx.FileSyncError) {
+			return errorx.IllegalState.Wrap(err, "failed to write crio socket drop-in at %s", dropInPath)
+		}
+		// The drop-in is in place; only its directory sync failed. Configure's
+		// callers treat any error as "not configured", so this only warns.
+		logx.As().Warn().Err(err).Str("dir", dropInDir).
+			Msgf("cri-o socket-bridge drop-in written but not synced to disk; check the disk (dmesg | tail), then run 'sudo sync %s'", dropInDir)
 	}
 
 	// Create the host drop-in directory and symlink the drop-in file into it

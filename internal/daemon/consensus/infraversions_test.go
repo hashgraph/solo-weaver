@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"github.com/automa-saga/errx"
+	"github.com/hashgraph/solo-weaver/pkg/fsx"
 	"github.com/joomcode/errorx"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -115,4 +116,85 @@ func TestPlaceInfraVersions_SymlinkSourceIsFatal(t *testing.T) {
 	assert.False(t, errorx.IsTemporary(err), "a symlinked manifest is fatal, not retried")
 	r, _ := errx.ReasonOf(err)
 	assert.Equal(t, ReasonConfigFileSymlink, r)
+}
+
+// failDirSyncs replaces syncDir with one that records each directory it is asked
+// to sync and fails for the directories in failFor.
+func failDirSyncs(t *testing.T, failFor ...string) *[]string {
+	t.Helper()
+	synced := &[]string{}
+	orig := syncDir
+	t.Cleanup(func() { syncDir = orig })
+	syncDir = func(dir string) error {
+		*synced = append(*synced, dir)
+		for _, f := range failFor {
+			if dir == f {
+				return fsx.FileSyncError.New("failed to fsync directory %s", dir)
+			}
+		}
+		return nil
+	}
+	return synced
+}
+
+func TestPlaceInfraVersions_UnchangedResyncsDirectory(t *testing.T) {
+	pkg := t.TempDir()
+	writeInfraVersions(t, pkg, "x: 1\n")
+	dest := filepath.Join(t.TempDir(), "infrastructure-versions.yaml")
+	require.NoError(t, placeInfraVersions(pkg, dest))
+
+	// A retry after a failed sync finds identical bytes; it must still sync,
+	// and report a failure as retryable.
+	synced := failDirSyncs(t, filepath.Dir(dest))
+	err := placeInfraVersions(pkg, dest)
+
+	require.Error(t, err)
+	assert.True(t, errorx.IsOfType(err, ErrInfraVersionsPlace), "got %v", err)
+	assert.True(t, errorx.IsTemporary(err), "a failed sync is retried until the deadline")
+	assert.Equal(t, []string{filepath.Dir(dest)}, *synced)
+}
+
+func TestPlaceInfraVersions_ParentSyncFailureIsBestEffort(t *testing.T) {
+	pkg := t.TempDir()
+	writeInfraVersions(t, pkg, "x: 1\n")
+	dest := filepath.Join(t.TempDir(), "config", "infrastructure-versions.yaml")
+	parent := filepath.Dir(filepath.Dir(dest))
+	synced := failDirSyncs(t, parent)
+
+	require.NoError(t, placeInfraVersions(pkg, dest), "a failed parent sync only logs")
+
+	got, err := os.ReadFile(dest)
+	require.NoError(t, err)
+	assert.Equal(t, "x: 1\n", string(got))
+	assert.Contains(t, *synced, parent)
+}
+
+func TestPlaceInfraVersions_WriteFailureIsTemporary(t *testing.T) {
+	pkg := t.TempDir()
+	writeInfraVersions(t, pkg, "x: 1\n")
+	// A non-empty directory at the destination makes the rename fail, as root too.
+	dest := filepath.Join(t.TempDir(), "infrastructure-versions.yaml")
+	require.NoError(t, os.MkdirAll(filepath.Join(dest, "blocker"), 0o755))
+
+	err := placeInfraVersions(pkg, dest)
+
+	require.Error(t, err)
+	assert.True(t, errorx.IsOfType(err, ErrInfraVersionsPlace), "got %v", err)
+	assert.True(t, errorx.IsTemporary(err), "a failed write is retried until the deadline")
+	reason, ok := errx.ReasonOf(err)
+	assert.True(t, ok)
+	assert.Equal(t, ReasonInfraVersionsPlaceFailed, reason)
+}
+
+func TestPlaceInfraVersions_FailedWriteStillSyncsTheParent(t *testing.T) {
+	pkg := t.TempDir()
+	writeInfraVersions(t, pkg, "x: 1\n")
+	// MkdirAll creates config/; the write then fails. A retry that finds
+	// identical bytes syncs only config/, so the parent must be synced now.
+	dest := filepath.Join(t.TempDir(), "config", "infrastructure-versions.yaml")
+	require.NoError(t, os.MkdirAll(filepath.Join(dest, "blocker"), 0o755))
+	synced := failDirSyncs(t)
+
+	require.Error(t, placeInfraVersions(pkg, dest))
+	assert.Contains(t, *synced, filepath.Dir(filepath.Dir(dest)))
 }
