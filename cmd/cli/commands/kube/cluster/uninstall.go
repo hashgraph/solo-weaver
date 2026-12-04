@@ -3,6 +3,8 @@
 package cluster
 
 import (
+	"context"
+
 	"github.com/automa-saga/automa"
 	"github.com/automa-saga/logx"
 	"github.com/hashgraph/solo-weaver/cmd/cli/commands/common"
@@ -48,45 +50,58 @@ var uninstallCmd = &cobra.Command{
 		opts := workflows.DefaultWorkflowExecutionOptions()
 		opts.ExecutionMode = execMode
 
-		logx.As().Debug().
-			Strs("args", args).
-			Any("opts", opts).
-			Msg("Uninstalling Kubernetes Cluster")
-
-		// The teardown deletes every state file (CleanupWeaverFiles), so it
-		// holds every state lock while it runs. Cleanup keeps the action history
-		// and the .lock files: a command started meanwhile waits on the same
-		// locks instead of writing a state file RecordAround would credit to
-		// this uninstall.
-		dir := models.Paths().StateDir
-		release, err := lockAllState(dir)
-		if err != nil {
-			return err
-		}
-		defer release()
-
-		wf, err := workflows.WithWorkflowExecutionMode(workflows.UninstallClusterWorkflow(), opts).Build()
-		if err != nil {
-			return err
-		}
-		entry := state.NewEntry(cmd.Context(), models.Intent{Action: models.ActionUninstall, Target: models.TargetCluster}, nil)
-		// Record inside the run, before its report is saved and summarised, so
-		// a warning about recording it reaches both. RecordAround returns the
-		// workflow's failure, which the report already carries.
-		if err := common.RunWorkflow(cmd.Context(), func() (*automa.Report, error) {
-			var report *automa.Report
-			_ = state.RecordAround(dir, entry, func() (state.Outcome, error) {
-				report = wf.Execute(cmd.Context())
-				return steps.OutcomeOf(report), steps.FailureOf(report)
-			})
-			return report, nil
-		}); err != nil {
-			return err
-		}
-
-		logx.As().Info().Msg("Successfully uninstalled Kubernetes Cluster")
-		return nil
+		return uninstallCluster(cmd.Context(), models.Paths().StateDir, opts, workflows.UninstallClusterWorkflow())
 	},
+}
+
+// checkClusterResettable is a var so tests can stub the kubeadm check.
+var checkClusterResettable = steps.CheckClusterResettable
+
+// uninstallCluster runs the teardown wb against the state in dir.
+func uninstallCluster(ctx context.Context, dir string, opts *models.WorkflowExecutionOptions, wb *automa.WorkflowBuilder) error {
+	logx.As().Debug().
+		Any("opts", opts).
+		Msg("Uninstalling Kubernetes Cluster")
+
+	// The teardown deletes every state file (CleanupWeaverFiles), so it
+	// holds every state lock while it runs. Cleanup keeps the action history
+	// and the .lock files: a command started meanwhile waits on the same
+	// locks instead of writing a state file RecordAround would credit to
+	// this uninstall.
+	release, err := lockAllState(dir)
+	if err != nil {
+		return err
+	}
+	defer release()
+
+	// Checked before the workflow, so a reset that cannot run is refused with
+	// nothing changed and nothing recorded. A reset that fails once running
+	// stops the teardown through the workflow's own gate.
+	if err := checkClusterResettable(); err != nil {
+		return err
+	}
+
+	wf, err := workflows.WithWorkflowExecutionMode(wb, opts).Build()
+	if err != nil {
+		return err
+	}
+	entry := state.NewEntry(ctx, models.Intent{Action: models.ActionUninstall, Target: models.TargetCluster}, nil)
+	// Record inside the run, before its report is saved and summarised, so
+	// a warning about recording it reaches both. RecordAround returns the
+	// workflow's failure, which the report already carries.
+	if err := common.RunWorkflow(ctx, func() (*automa.Report, error) {
+		var report *automa.Report
+		_ = state.RecordAround(dir, entry, func() (state.Outcome, error) {
+			report = wf.Execute(ctx)
+			return steps.OutcomeOf(report), steps.FailureOf(report)
+		})
+		return report, nil
+	}); err != nil {
+		return err
+	}
+
+	logx.As().Info().Msg("Successfully uninstalled Kubernetes Cluster")
+	return nil
 }
 
 // lockAllState takes, failing fast, every lock that guards a state file: each

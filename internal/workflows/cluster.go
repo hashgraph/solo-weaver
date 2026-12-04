@@ -150,12 +150,12 @@ func WithWorkflowExecutionMode(wf *automa.WorkflowBuilder, opts *models.Workflow
 	return wf.WithExecutionMode(opts.ExecutionMode).WithRollbackMode(opts.RollbackMode)
 }
 
-// UninstallClusterWorkflow creates a workflow to tear down a kubernetes cluster
+// UninstallClusterWorkflow creates a workflow to tear down a kubernetes cluster.
+// The teardown runs only after reset-cluster completed, in every execution
+// mode. Call steps.CheckClusterResettable first, so a reset that cannot run is
+// refused before anything is recorded.
 func UninstallClusterWorkflow() *automa.WorkflowBuilder {
 	teardownSteps := []automa.Builder{
-		// Reset the Kubernetes cluster
-		steps.ResetCluster(),
-
 		// Stop services
 		steps.TeardownSystemdService(software.CrioServiceName),
 		steps.TeardownSystemdService(software.KubeletServiceName),
@@ -178,5 +178,5 @@ func UninstallClusterWorkflow() *automa.WorkflowBuilder {
 
 	return automa.NewWorkflowBuilder().
 		WithId("teardown-kubernetes").
-		Steps(teardownSteps...)
+		Steps(steps.ResetCluster(), steps.AfterClusterReset(teardownSteps...))
 }

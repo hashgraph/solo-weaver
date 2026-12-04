@@ -42,3 +42,34 @@ func TestKubernetesSetupWorkflow_RecordsTheVersionRightAfterInit(t *testing.T) {
 	}
 	require.Equal(t, 1, records, "the version is recorded once; steps: %v", ids)
 }
+
+// TestUninstallClusterWorkflow_TearsDownOnlyBehindTheReset: every teardown step
+// sits behind the reset gate, so no error mode runs one after a reset that
+// failed or was refused.
+func TestUninstallClusterWorkflow_TearsDownOnlyBehindTheReset(t *testing.T) {
+	stp, err := UninstallClusterWorkflow().Build()
+	require.NoError(t, err)
+	wf, ok := stp.(automa.Workflow)
+	require.True(t, ok, "expected a Workflow, got %T", stp)
+
+	top := wf.Steps()
+	require.Len(t, top, 2)
+	require.Equal(t, "reset-cluster", top[0].Id())
+	require.Equal(t, "teardown-after-reset", top[1].Id())
+
+	gate, ok := top[1].(automa.Workflow)
+	require.True(t, ok, "expected the gate to be a Workflow, got %T", top[1])
+	var ids []string
+	for _, s := range gate.Steps() {
+		ids = append(ids, s.Id())
+	}
+	require.Equal(t, []string{
+		"teardown-systemd-service-crio",
+		"teardown-systemd-service-kubelet",
+		"teardown-bind-mounts",
+		"remove-systemd-service-files",
+		"remove-config-directories",
+		"remove-shell-completion-loaders",
+		"cleanup-weaver-files",
+	}, ids)
+}
