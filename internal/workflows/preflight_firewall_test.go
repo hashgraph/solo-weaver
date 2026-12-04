@@ -3,13 +3,18 @@
 package workflows
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/automa-saga/automa"
+	"github.com/automa-saga/logx"
+	"github.com/hashgraph/solo-weaver/pkg/models"
+	"github.com/rs/zerolog"
 	"github.com/stretchr/testify/require"
 )
 
@@ -81,7 +86,10 @@ func TestCheckFirewallManagersStep_PassesWhenSystemdUnreachable(t *testing.T) {
 	// No systemd on containerized test hosts; must not block the install.
 	require.NoError(t, report.Error)
 	require.Equal(t, automa.StatusSuccess, report.Status)
-	require.Empty(t, report.Metadata)
+	for _, unit := range reportedUnitOrder {
+		require.NotContains(t, report.Metadata, unit, "nothing was detected")
+	}
+	require.Contains(t, report.Metadata[models.ReportMetaWarning], "incomplete")
 }
 
 func TestCheckFirewallManagersStep_IgnoresUfwWithDisabledRuleset(t *testing.T) {
@@ -315,4 +323,80 @@ func TestUfwRulesetEnabled_MissingConfIsUnknown(t *testing.T) {
 	enabled, known := ufwRulesetEnabled()
 	require.False(t, known)
 	require.False(t, enabled)
+}
+
+// captureLogs sends logx output to a buffer for the test. logx is process-global
+// state, so callers must not run in parallel.
+func captureLogs(t *testing.T) *bytes.Buffer {
+	t.Helper()
+	var buf bytes.Buffer
+	prevLogger, prevLevel := *logx.As(), zerolog.GlobalLevel()
+	zerolog.SetGlobalLevel(zerolog.TraceLevel)
+	logx.SetLogger(zerolog.New(&buf))
+	t.Cleanup(func() {
+		logx.SetLogger(prevLogger)
+		zerolog.SetGlobalLevel(prevLevel)
+	})
+	return &buf
+}
+
+func warnLines(buf *bytes.Buffer) []string {
+	var warns []string
+	for _, line := range strings.Split(strings.TrimSpace(buf.String()), "\n") {
+		if strings.Contains(line, `"level":"warn"`) {
+			warns = append(warns, line)
+		}
+	}
+	return warns
+}
+
+func TestCheckFirewallManagersStep_WarnsOnceWhenUnitsCannotBeChecked(t *testing.T) {
+	logs := captureLogs(t)
+
+	report := executeFirewallManagersStep(t, func(context.Context, string) (bool, bool, error) {
+		return false, false, errors.New("timed out waiting for systemd")
+	})
+
+	require.Equal(t, automa.StatusSuccess, report.Status, "the check stays advisory")
+	warns := warnLines(logs)
+	require.Len(t, warns, 1, "one warning per run, however many units failed: %s", logs.String())
+	for _, unit := range reportedUnitOrder {
+		require.Contains(t, warns[0], unit)
+	}
+	require.Contains(t, warns[0], "incomplete")
+
+	summary := report.Metadata[models.ReportMetaWarning]
+	require.Contains(t, summary, "firewall-manager check is incomplete")
+	require.Contains(t, summary, "timed out waiting for systemd", "the summary says why")
+	for _, unit := range reportedUnitOrder {
+		require.Contains(t, summary, unit)
+	}
+}
+
+func TestCheckFirewallManagersStep_WarnNamesOnlyTheUnitsNotChecked(t *testing.T) {
+	logs := captureLogs(t)
+
+	executeFirewallManagersStep(t, func(_ context.Context, unit string) (bool, bool, error) {
+		if unit == "firewalld.service" {
+			return false, false, errors.New("timed out waiting for systemd")
+		}
+		return false, false, nil
+	})
+
+	warns := warnLines(logs)
+	require.Len(t, warns, 1, "%s", logs.String())
+	require.Contains(t, warns[0], "firewalld.service")
+	require.NotContains(t, warns[0], "ufw.service")
+	require.NotContains(t, warns[0], "nftables.service")
+}
+
+func TestCheckFirewallManagersStep_NoWarnWhenEveryUnitIsChecked(t *testing.T) {
+	logs := captureLogs(t)
+
+	report := executeFirewallManagersStep(t, func(context.Context, string) (bool, bool, error) {
+		return false, false, nil
+	})
+
+	require.Empty(t, warnLines(logs))
+	require.Empty(t, report.Metadata[models.ReportMetaWarning])
 }

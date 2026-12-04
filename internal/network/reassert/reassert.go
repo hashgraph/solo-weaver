@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/hashgraph/solo-weaver/internal/doctor"
 	"github.com/hashgraph/solo-weaver/internal/network/firewall"
 	"github.com/hashgraph/solo-weaver/internal/network/nftexec"
 	"github.com/hashgraph/solo-weaver/internal/network/policy"
@@ -317,7 +318,7 @@ func (r *Reasserter) repairMissing(ctx context.Context, nftLock, shapeLock plane
 				st.Present = after[i].status.Present
 			}
 			if err := repaired[p.unit]; err != nil {
-				st.Detail = withDetail(st.Detail, "restarting "+p.unit+" failed: "+err.Error())
+				st.Detail = withDetail(st.Detail, "restarting "+p.unit+" failed: "+doctor.OperatorMessage(err))
 			} else if after[i].status.ProbeFailed {
 				// Unknown, not "still missing": the re-probe could not answer.
 				st.ProbeFailed = true

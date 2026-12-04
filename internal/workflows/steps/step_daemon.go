@@ -21,6 +21,7 @@ import (
 	"github.com/automa-saga/errx"
 	"github.com/automa-saga/logx"
 	"github.com/hashgraph/solo-weaver/internal/daemon"
+	"github.com/hashgraph/solo-weaver/internal/doctor"
 	"github.com/hashgraph/solo-weaver/internal/network/policy"
 	"github.com/hashgraph/solo-weaver/internal/templates"
 	"github.com/hashgraph/solo-weaver/internal/workflows/notify"
@@ -631,6 +632,8 @@ func StartDaemonServiceStep() *automa.StepBuilder {
 				return automa.StepFailureReport(stp.Id(),
 					automa.WithError(errorx.InternalError.Wrap(err, "failed to start service %s", daemonServiceName).
 						WithProperty(models.ErrPropertyResolution, []string{
+							"Check for a job still queued: sudo systemctl list-jobs",
+							fmt.Sprintf("Run it directly: sudo systemctl start %s", daemonServiceName),
 							fmt.Sprintf("Check daemon logs: sudo journalctl -u %s -n 50 --no-pager", daemonServiceName),
 							fmt.Sprintf("Check service status: sudo systemctl status %s", daemonServiceName),
 							"Verify daemon binary: ls -la /opt/solo/weaver/bin/solo-provisioner-daemon",
@@ -662,13 +665,25 @@ func StopDaemonServiceStep() *automa.StepBuilder {
 				return automa.StepFailureReport(stp.Id(),
 					automa.WithError(errorx.InternalError.Wrap(err, "failed to stop service %s", daemonServiceName).
 						WithProperty(models.ErrPropertyResolution, []string{
+							"Check for a job still queued: sudo systemctl list-jobs",
+							fmt.Sprintf("Stop manually: sudo systemctl stop %s", daemonServiceName),
 							fmt.Sprintf("Check service status: sudo systemctl status %s", daemonServiceName),
 							fmt.Sprintf("Check daemon logs: sudo journalctl -u %s -n 50 --no-pager", daemonServiceName),
 							fmt.Sprintf("Force-kill if stuck: sudo systemctl kill %s", daemonServiceName),
 						})))
 			}
 
-			if running, _ := pkgos.IsServiceRunning(ctx, daemonServiceName); running {
+			var meta map[string]string
+			running, err := pkgos.IsServiceRunning(ctx, daemonServiceName)
+			if err != nil {
+				logx.As().Warn().Err(err).Msgf(
+					"could not confirm %s stopped; the stop returned no error", daemonServiceName)
+				meta = map[string]string{
+					models.ReportMetaWarning: "could not confirm " + daemonServiceName + " stopped: " +
+						doctor.OperatorMessage(err) + ". Check: sudo systemctl status " + daemonServiceName,
+				}
+			}
+			if running {
 				return automa.StepFailureReport(stp.Id(),
 					automa.WithError(errorx.IllegalState.New("service %s is still running after stop", daemonServiceName).
 						WithProperty(models.ErrPropertyResolution, []string{
@@ -678,7 +693,7 @@ func StopDaemonServiceStep() *automa.StepBuilder {
 			}
 
 			logx.As().Info().Msgf("Service %s stopped", daemonServiceName)
-			return automa.StepSuccessReport(stp.Id())
+			return automa.StepSuccessReport(stp.Id(), automa.WithMetadata(meta))
 		}).
 		WithPrepare(func(ctx context.Context, stp automa.Step) (context.Context, error) {
 			notify.As().StepStart(ctx, stp, "Stopping solo-provisioner-daemon systemd service")
@@ -709,7 +724,18 @@ const RestartDaemonServiceStepId = "restart-daemon-service"
 func RestartDaemonServiceStep() *automa.StepBuilder {
 	return automa.NewStepBuilder().WithId(RestartDaemonServiceStepId).
 		WithExecute(func(ctx context.Context, stp automa.Step) *automa.Report {
-			if running, _ := pkgos.IsServiceRunning(ctx, daemonServiceName); !running {
+			running, err := pkgos.IsServiceRunning(ctx, daemonServiceName)
+			if err != nil {
+				logx.As().Warn().Err(err).Msgf(
+					"could not determine %s service state; skipping the restart", daemonServiceName)
+				return automa.SkippedReport(stp,
+					automa.WithDetail("could not determine daemon state; restart skipped"),
+					automa.WithMetadata(map[string]string{
+						models.ReportMetaWarning: daemonServiceName + " was not restarted to apply the config: " +
+							doctor.OperatorMessage(err) + ". Run: sudo systemctl restart " + daemonServiceName,
+					}))
+			}
+			if !running {
 				logx.As().Info().Msgf("Service %s is not running; skipping restart", daemonServiceName)
 				return automa.SkippedReport(stp,
 					automa.WithDetail("daemon service not running; nothing to reload"))
@@ -718,6 +744,7 @@ func RestartDaemonServiceStep() *automa.StepBuilder {
 				return automa.StepFailureReport(stp.Id(),
 					automa.WithError(errorx.InternalError.Wrap(err, "failed to restart service %s", daemonServiceName).
 						WithProperty(models.ErrPropertyResolution, []string{
+							"Check for a job still queued: sudo systemctl list-jobs",
 							fmt.Sprintf("Check daemon logs: sudo journalctl -u %s -n 50 --no-pager", daemonServiceName),
 							fmt.Sprintf("Check service status: sudo systemctl status %s", daemonServiceName),
 							"Verify daemon config: cat /opt/solo/weaver/config/daemon.yaml",
