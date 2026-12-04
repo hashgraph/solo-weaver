@@ -2,7 +2,7 @@
 
 Manual runbook for end-to-end validation of solo-weaver workflows. Each scenario can be run
 independently, but they are listed in a logical order. All commands assume a UTM VM environment
-on macOS.
+on macOS. The `kube cluster upgrade` scenarios are in [cluster-upgrade-uat.md](cluster-upgrade-uat.md).
 
 ## Running
 
