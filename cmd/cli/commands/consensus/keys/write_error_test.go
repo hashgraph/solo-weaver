@@ -29,7 +29,7 @@ func TestWriteKeysError(t *testing.T) {
 			name: "written but not synced",
 			err:  errorx.Decorate(fsx.FileSyncError.New("failed to fsync directory %s", dir), "write %q", dir+"/s-private.pem"),
 			wantHints: []string{
-				`The key files in "` + dir + `" were written but not synced to disk; check the disk (dmesg | tail)`,
+				`The key files in "` + dir + `" were written but not synced to disk; check the disk (dmesg | tail), then run 'sudo sync ` + dir + `'. A re-run finds the files and does not sync them`,
 				"Check the set with 'solo-provisioner consensus keys verify --experimental --keys-dir " + dir + "' and the same key-type flags as this run; 'solo-provisioner consensus keys inspect --experimental --keys-dir " + dir + "' shows the gRPC certificate hash",
 			},
 			wantSync: true,
@@ -39,7 +39,7 @@ func TestWriteKeysError(t *testing.T) {
 			err:       fsx.FileSyncError.New("failed to fsync directory %s", dir),
 			syncHints: []string{notImported},
 			wantHints: []string{
-				`The key files in "` + dir + `" were written but not synced to disk; check the disk (dmesg | tail)`,
+				`The key files in "` + dir + `" were written but not synced to disk; check the disk (dmesg | tail), then run 'sudo sync ` + dir + `'. A re-run finds the files and does not sync them`,
 				"Check the set with 'solo-provisioner consensus keys verify --experimental --keys-dir " + dir + "' and the same key-type flags as this run; 'solo-provisioner consensus keys inspect --experimental --keys-dir " + dir + "' shows the gRPC certificate hash",
 				notImported,
 			},

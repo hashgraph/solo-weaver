@@ -179,3 +179,27 @@ func TestInitCmd_GrpcFlags(t *testing.T) {
 	assert.Contains(t, cert.DNSNames, "node0.example.org")
 	assert.Less(t, cert.NotAfter.Sub(cert.NotBefore), 92*24*time.Hour)
 }
+
+func TestImportCommand(t *testing.T) {
+	t.Parallel()
+	const base = "solo-provisioner consensus keys import --experimental --keys-dir /keys --namespace hedera --node-id 3"
+
+	tests := []struct {
+		name      string
+		sel       cnkeys.Selectors
+		overwrite bool
+		want      string
+	}{
+		{name: "no selector", want: base},
+		{name: "tls only", sel: cnkeys.Selectors{Grpc: true}, want: base + " --tls"},
+		{name: "every selector", sel: cnkeys.Selectors{Gossip: true, Grpc: true, Admin: true}, want: base + " --gossip --tls --admin"},
+		{name: "overwrite", overwrite: true, want: base + " --overwrite"},
+		{name: "gossip with overwrite", sel: cnkeys.Selectors{Gossip: true}, overwrite: true, want: base + " --gossip --overwrite"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			assert.Equal(t, tt.want, importCommand("/keys", "hedera", 3, tt.sel, tt.overwrite))
+		})
+	}
+}

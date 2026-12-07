@@ -90,8 +90,8 @@ func runInit(cmd *cobra.Command, _ []string) error {
 		}
 		if err := set.WriteToDir(flagInitKeysDir); err != nil {
 			return writeKeysError(err, flagInitKeysDir,
-				fmt.Sprintf("The keys were not imported; once the disk is checked, run 'solo-provisioner consensus keys import --experimental --keys-dir %s --namespace %s --node-id %d'",
-					flagInitKeysDir, namespace, nodeID))
+				fmt.Sprintf("The keys were not imported; once the disk is checked, run '%s'",
+					importCommand(flagInitKeysDir, namespace, nodeID, selectors, flagInitOverwrite)))
 		}
 	}
 
@@ -142,4 +142,24 @@ func hasAdminSecret(res *cnkeys.ImportResult) bool {
 		}
 	}
 	return false
+}
+
+// importCommand is the `keys import` command that finishes an init stopped
+// before its import: same directory, node, key types and --overwrite.
+func importCommand(keysDir, namespace string, nodeID int64, sel cnkeys.Selectors, overwrite bool) string {
+	cmd := fmt.Sprintf("solo-provisioner consensus keys import --experimental --keys-dir %s --namespace %s --node-id %d",
+		keysDir, namespace, nodeID)
+	if sel.Gossip {
+		cmd += " --gossip"
+	}
+	if sel.Grpc {
+		cmd += " --tls"
+	}
+	if sel.Admin {
+		cmd += " --admin"
+	}
+	if overwrite {
+		cmd += " --overwrite"
+	}
+	return cmd
 }

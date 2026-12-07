@@ -17,7 +17,7 @@ import (
 func writeKeysError(err error, dir string, syncHints ...string) error {
 	if errorx.IsOfType(err, fsx.FileSyncError) {
 		hints := append([]string{
-			fmt.Sprintf("The key files in %q were written but not synced to disk; check the disk (dmesg | tail)", dir),
+			fmt.Sprintf("The key files in %q were written but not synced to disk; check the disk (dmesg | tail), then run 'sudo sync %s'. A re-run finds the files and does not sync them", dir, dir),
 			fmt.Sprintf("Check the set with 'solo-provisioner consensus keys verify --experimental --keys-dir %s' and the same key-type flags as this run; 'solo-provisioner consensus keys inspect --experimental --keys-dir %s' shows the gRPC certificate hash", dir, dir),
 		}, syncHints...)
 		return errx.Decorate(err, reasons.Internal, hints...)
