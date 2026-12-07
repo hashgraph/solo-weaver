@@ -47,6 +47,8 @@ func (c Change) String() string {
 // system can never report is left out. A part it could not read on this run is
 // reported once, as an Unobserved change on the field that says whether the
 // part exists, so a destructive action never takes "not read" for "unchanged".
+// A producer that only warns may stay silent on a part recorded as absent; a
+// producer a drift guard checks may not.
 // A change that reports something gone from the live system must set Removed:
 // no action can destroy a removal, so the drift guard never stops a run for one.
 type Producer func(baseline, live state.State) []Change
