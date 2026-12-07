@@ -112,7 +112,7 @@ var targetFiles = map[models.TargetType][]ChangedFile{
 	models.TargetTeleportNode:    {ComponentTeleport.File(), ComponentSystem.File()},
 	models.TargetTeleportCluster: {ComponentTeleport.File()},
 	models.TargetFirewall:        {ComponentFirewall.File()},
-	// Each installs cluster charts, so each writes the cluster record.
+	// Each installs or uninstalls cluster charts, so each writes the cluster record.
 	models.TargetAlloy: {ComponentCluster.File()},
 	models.TargetESO:   {ComponentCluster.File()},
 	// A startup migration pass can rewrite every state file.

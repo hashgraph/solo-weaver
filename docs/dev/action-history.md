@@ -82,13 +82,19 @@ Each record names the component and field, its persisted and live values, and:
 - `destroyed`: the run's own read after the workflow no longer finds the change;
 - `unconfirmed`: the run was allowed to destroy the change, but its read after the workflow
   failed, so whether the change is gone is unknown;
-- `unobserved`: the run could not read the live value at all.
+- `unobserved`: the run could not read the live value at all. The drift guard stops a run that
+  would destroy such a change, so `destroyAllowed` is never set with it.
+
+The `eso operator` and `alloy cluster` commands have no drift guard: they only warn. So their
+records leave `destroyAllowed` and `destroyed` false whether or not the run changed the release
+(`alloy cluster uninstall` removes a hand-upgraded `grafana-alloy`, for example), and set
+`unobserved` when the cluster could not be read before the run.
 
 ## Which files each target can change
 
 `state.TargetFiles(target)` lists the state files a target's commands can change. Tooling uses
-it to go from a target to its files. `bll.NewBaseHandler` and `state.RunOwning` refuse to
-manage a component outside their target's row, so the table can't drift from the writers.
+it to go from a target to its files. `bll.NewBaseHandler`, `state.RunOwning` and
+`state.CheckTargetOwns` refuse to manage a component outside their target's row, so the table can't drift from the writers.
 
 | Target | Files |
 |---|---|
@@ -97,6 +103,8 @@ manage a component outside their target's row, so the table can't drift from the
 | `teleport-node` | `teleport`, `system` |
 | `teleport-cluster` | `teleport` |
 | `firewall` | `firewall` |
+| `alloy` | `cluster` |
+| `eso` | `cluster` |
 | `cluster` | every state file: `kube cluster uninstall` removes them all |
 | `system` | every state file: a startup migration pass can rewrite them all |
 
@@ -109,6 +117,9 @@ manage a component outside their target's row, so the table can't drift from the
 | `network firewall delete` (with or without `--all`) | `uninstall` / `firewall`, with `inputs.force`. |
 | Other `network firewall` verbs | Nothing: `create-allow-rule`, `delete --name`, `add`, `remove`, `set`, `reapply` and `refresh-dns` change only the firewall's own config and the kernel, not a state file. |
 | `kube cluster install` | `install` / `cluster`. A failed install leaves the `system` record as it was and records `failed`. |
+| `kube cluster upgrade` | `upgrade` / `cluster`, one entry per hop, naming the files the hop wrote. A charts or structural hop that failed still records the cluster, except that a node-exporter swap that stopped after removing the old chart keeps the record of it, so the next upgrade finishes the swap. |
+| `eso operator install`, `eso operator uninstall` | `install` or `uninstall` / `eso`, naming `cluster` when the record changed; `inputs.namespace` is the `--namespace` flag. The run records the whole cluster as it leaves it, a failed run too, except that it keeps the record of a node-exporter swap `kube cluster upgrade` stopped, so the next upgrade finishes it. `ownedDrift` lists the out-of-band changes to the ESO release found before the run. |
+| `alloy cluster install`, `alloy cluster uninstall` | `install` or `uninstall` / `alloy`, naming `cluster` when the record changed. The install's `inputs` are `profile`, `clusterName`, `environment` and `monitorBlockNode`; the uninstall has none. Otherwise as for `eso operator`, with `ownedDrift` for the `alloy`, `node-exporter` and `prometheus-operator-crds` releases; only an uninstall that leaves no `grafana-alloy` drops the record of a stopped node-exporter swap. |
 | `kube cluster uninstall` | `uninstall` / `cluster`, naming every state file it removed. The uninstall empties the state directory but keeps `action_history.yaml`, so the history outlives the cluster, and the `.lock` files it holds, so no other command can write state before it records what it removed. |
 
 When a command's workflow records the provisioner version (cluster creation inside

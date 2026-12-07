@@ -48,6 +48,8 @@ func TestRecordState_FailedWriteIsAWarning(t *testing.T) {
 	require.Equal(t, "disk full", entry.Error)
 	require.Equal(t, reasons.StateOperationFailed, entry.Reason)
 	require.Contains(t, report.StepReports[0].Metadata[models.ReportMetaWarning], "The state was not recorded: disk full")
+	require.NotContains(t, report.StepReports[0].Metadata[models.ReportMetaWarning], "out-of-band",
+		"a release check runs only on some commands")
 }
 
 // A write that landed but was not synced names its files and warns, but is
