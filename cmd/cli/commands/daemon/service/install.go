@@ -3,6 +3,7 @@
 package service
 
 import (
+	"context"
 	"errors"
 	"io"
 	"os"
@@ -34,6 +35,12 @@ var (
 	flagDaemonChecksum string
 )
 
+// Seams so tests can fake the daemon service state and never run the workflow.
+var (
+	isServiceRunning   = pkgos.IsServiceRunning
+	runInstallWorkflow = common.RunWorkflowBuilder
+)
+
 var installCmd = &cobra.Command{
 	Use:   "install",
 	Short: "Install the solo-provisioner-daemon systemd service",
@@ -43,21 +50,36 @@ var installCmd = &cobra.Command{
 		"Use --components to select which components to enable (e.g. \"consensus-node,block-node\"). " +
 		"At least one component must be selected — RBAC and kubeconfigs are only provisioned for " +
 		"the chosen components.\n\n" +
-		"If daemon.yaml already exists its values are used as-is; individual fields can be overridden " +
-		"with --cn-node-id, --cn-orbit, --cn-upgrade-dir, and --bn-orbit. Use --from-config to copy a " +
-		"pre-built daemon.yaml into place instead of prompting.\n\n" +
-		"To add or remove components after initial install, run 'daemon service uninstall' first, " +
-		"then re-run 'daemon service install' with the updated --components list.",
+		"If daemon.yaml already exists its values are kept and nothing is prompted; individual fields can be " +
+		"overridden with --cn-node-id, --cn-orbit, --cn-upgrade-dir, and --bn-orbit. If a named component is " +
+		"missing from daemon.yaml, disabled, or has no monitor turned on, install stops before changing anything " +
+		"and prints how to fix it.\n\n" +
+		"Use --from-config to copy a pre-built daemon.yaml into place instead of prompting. The file is checked " +
+		"before it is copied: it must exist and load, and when --components is also given it must enable those " +
+		"components. A source that is not a regular file, such as a pipe, can be read only once, so it is copied " +
+		"unchecked.\n\n" +
+		"To remove a component, run 'daemon service uninstall' first, then re-run 'daemon service install' " +
+		"with the updated --components list.",
 	RunE: func(cmd *cobra.Command, args []string) error {
 		var rootFlags common.RootFlags
 		_ = common.ExtractRootFlags(cmd, args, &rootFlags)
 
-		// ── 0. Fail fast if the service is already running ────────────────────
+		paths := models.Paths()
+
+		// ── 0. Fail fast on requested components daemon.yaml leaves out ───────
+		// This runs before the running check, so the operator is not asked to
+		// stop a working service only to be refused. With --from-config it
+		// checks the file that is about to be copied into place.
+		if err := precheckRequestedComponents(componentsToCheck(paths)); err != nil {
+			return err
+		}
+
+		// ── 1. Fail fast if the service is already running ────────────────────
 		// copyBinaryFile uses O_TRUNC which raises "text file busy" on an active
 		// executable, but we also refuse to touch daemon.yaml while the service is
 		// running to avoid leaving a partial-update state (config changed on disk,
 		// service still running with old in-memory config).
-		running, err := pkgos.IsServiceRunning(cmd.Context(), daemonServiceName)
+		running, err := isServiceRunning(cmd.Context(), daemonServiceName)
 		if err != nil {
 			return errx.Decorate(
 				errorx.ExternalError.Wrap(err, "could not determine whether %s is running", daemonServiceName),
@@ -77,24 +99,22 @@ var installCmd = &cobra.Command{
 				})
 		}
 
-		paths := models.Paths()
-
-		// ── 1. Determine the effective daemon config ──────────────────────────
+		// ── 2. Determine the effective daemon config ──────────────────────────
 		cfg, err := resolveDaemonConfig(cmd, args, paths, rootFlags)
 		if err != nil {
 			return err
 		}
 
-		// ── 2. Run the install workflow ───────────────────────────────────────
+		// ── 3. Run the install workflow ───────────────────────────────────────
 		wf, err := workflows.NewDaemonServiceInstallWorkflow(cfg, workflowsteps.DaemonBinarySource{
 			BinPath:  flagDaemonBin,
 			Checksum: flagDaemonChecksum,
 		})
 		if err != nil {
-			return err
+			return withHints(err, installFailureHints(cmd.Context(), paths, cfg))
 		}
-		if err := common.RunWorkflowBuilder(cmd.Context(), wf); err != nil {
-			return err
+		if err := runInstallWorkflow(cmd.Context(), wf); err != nil {
+			return withHints(err, installFailureHints(cmd.Context(), paths, cfg))
 		}
 
 		logx.As().Info().Msg("solo-provisioner-daemon service installed, enabled, and started")
@@ -122,7 +142,8 @@ func init() {
 // supplied). The resolution order is:
 //
 //  1. --from-config: copy the given file to paths.DaemonConfigPath as-is, then load it.
-//  2. Existing daemon.yaml: load it and apply any flag overrides.
+//  2. Existing daemon.yaml: load it, check the requested components against it,
+//     and apply any flag overrides.
 //  3. No daemon.yaml: collect values via flags + interactive prompts, then write it.
 func resolveDaemonConfig(
 	cmd *cobra.Command,
@@ -152,10 +173,13 @@ func resolveDaemonConfig(
 	// ── Case 2: daemon.yaml already exists ───────────────────────────────────
 	cfg, err := daemon.LoadDaemonConfig(paths.DaemonConfigPath)
 	if err == nil {
-		// Apply flag overrides and merge any newly requested components.
-		changed := applyFlagOverrides(&cfg)
-		changed = mergeRequestedComponents(&cfg, flagComponents, paths) || changed
-		if changed {
+		// The pre-check may have run before daemon.yaml existed or changed, so
+		// check the requested components against what was loaded.
+		if err := componentProblemsError(paths.DaemonConfigPath, cfg, requestedComponents(paths)); err != nil {
+			return daemon.DaemonConfig{}, err
+		}
+
+		if applyFlagOverrides(&cfg) {
 			if err := daemon.WriteDaemonConfig(paths.DaemonConfigPath, cfg); err != nil {
 				return daemon.DaemonConfig{}, err
 			}
@@ -248,47 +272,29 @@ func resolveDaemonConfig(
 	return cfg, nil
 }
 
-// mergeRequestedComponents adds any component blocks requested via --components
-// that are absent in cfg. Returns true if cfg was modified.
-func mergeRequestedComponents(cfg *daemon.DaemonConfig, componentsFlag string, paths models.WeaverPaths) bool {
-	cs := prompt.ParseComponentsFlag(componentsFlag)
+// applyFlagOverrides writes any explicitly-set flag values into cfg.
+// Returns true if at least one field changed value.
+func applyFlagOverrides(cfg *daemon.DaemonConfig) bool {
 	changed := false
-	if cs.Has(prompt.ComponentBlockNode) && cfg.Components.BlockNode == nil {
-		cfg.Components.BlockNode = &daemon.BlockNodeComponentConfig{
-			Enabled:    true,
-			Kubeconfig: paths.DaemonBNKubeconfigPath,
-			Monitors:   daemon.BlockNodeMonitors{TrafficShaper: true},
-		}
-		changed = true
+	if cn := cfg.Components.ConsensusNode; cn != nil {
+		changed = override(&cn.NodeID, flagCNNodeID) || changed
+		changed = override(&cn.Orbit, flagCNOrbit) || changed
+		changed = override(&cn.UpgradeDir, flagCNUpgradeDir) || changed
+	}
+	if bn := cfg.Components.BlockNode; bn != nil {
+		changed = override(&bn.Orbit, flagBNOrbit) || changed
 	}
 	return changed
 }
 
-// applyFlagOverrides writes any explicitly-set flag values into cfg.
-// Returns true if at least one field was changed.
-func applyFlagOverrides(cfg *daemon.DaemonConfig) bool {
-	changed := false
-	if cn := cfg.Components.ConsensusNode; cn != nil {
-		if flagCNNodeID != "" {
-			cn.NodeID = flagCNNodeID
-			changed = true
-		}
-		if flagCNOrbit != "" {
-			cn.Orbit = flagCNOrbit
-			changed = true
-		}
-		if flagCNUpgradeDir != "" {
-			cn.UpgradeDir = flagCNUpgradeDir
-			changed = true
-		}
+// override sets *field to value when value is set and differs, and reports
+// whether it did.
+func override(field *string, value string) bool {
+	if value == "" || *field == value {
+		return false
 	}
-	if bn := cfg.Components.BlockNode; bn != nil {
-		if flagBNOrbit != "" {
-			bn.Orbit = flagBNOrbit
-			changed = true
-		}
-	}
-	return changed
+	*field = value
+	return true
 }
 
 // configMalformedResolution returns resolution steps shown when an existing
@@ -296,16 +302,14 @@ func applyFlagOverrides(cfg *daemon.DaemonConfig) bool {
 func configMalformedResolution(configPath string) string {
 	return "The existing daemon config is incomplete or invalid. To fix:\n" +
 		"\n" +
-		"  Option A — re-run interactively (recommended):\n" +
-		"    1. Remove the broken config:  sudo rm " + configPath + "\n" +
-		"    2. Re-run the install and follow the prompts:\n" +
-		"         sudo solo-provisioner daemon service install\n" +
+		"  Option A — fix what the error names in " + configPath + ", keeping the other components as\n" +
+		"  they are, then re-run the same command.\n" +
 		"\n" +
-		"  Option B — supply all values via flags (non-interactive):\n" +
-		"    sudo solo-provisioner daemon service install \\\n" +
-		"      --components consensus-node \\\n" +
-		"      --cn-node-id 0.0.3 \\\n" +
-		"      --cn-orbit <namespace>\n" +
+		"  Option B — start over; this drops the settings of every component in the file:\n" +
+		"    1. Keep a copy:  sudo cp " + configPath + " " + configPath + ".bak\n" +
+		"    2. Remove it:    sudo rm " + configPath + "\n" +
+		"    3. Re-run the install and follow the prompts:\n" +
+		"         sudo solo-provisioner daemon service install\n" +
 		"\n" +
 		"  Option C — copy a pre-built daemon.yaml into place:\n" +
 		"    sudo solo-provisioner daemon service install --from-config /path/to/daemon.yaml"
@@ -352,4 +356,89 @@ func copyFile(src, dst string) error {
 
 	_, err = io.Copy(out, in)
 	return err
+}
+
+// installFailureHints returns the next steps after a failed install of cfg.
+// The workflow may have failed before or after it started the service.
+func installFailureHints(ctx context.Context, paths models.WeaverPaths, cfg daemon.DaemonConfig) []string {
+	cfgPath := paths.DaemonConfigPath
+	running, runErr := isServiceRunning(ctx, "solo-provisioner-daemon")
+	if runErr != nil {
+		logx.As().Warn().Err(runErr).Msg("Could not tell whether the daemon is running")
+	}
+	if running {
+		return []string{"the daemon is running with " + cfgPath +
+			"; once the cause is fixed, run sudo solo-provisioner daemon service check"}
+	}
+
+	var hints []string
+	// The daemon refuses to start on an enabled consensus-node without its
+	// kubeconfig (internal/daemon/daemon.go, Run's preflight), and an installed
+	// unit starts it at boot. Removing the block
+	// only helps when the unit exists and block-node is left to run.
+	_, unitErr := os.Stat(paths.DaemonServiceSandboxPath)
+	cn, bn := cfg.Components.ConsensusNode, cfg.Components.BlockNode
+	if cn != nil && cn.Enabled && unitErr == nil && bn != nil && bn.Enabled {
+		if _, err := os.Stat(cn.Kubeconfig); err != nil {
+			hints = append(hints, "consensus-node has no kubeconfig yet ("+cn.Kubeconfig+"), so the daemon cannot "+
+				"start with "+cfgPath+"; to start it without consensus-node, set components.consensus_node.enabled: "+
+				"false in that file (or remove the block), then: sudo solo-provisioner daemon service start")
+		}
+	}
+	return append(hints, "once the cause is fixed, re-run sudo solo-provisioner daemon service install with the same flags")
+}
+
+// withHints appends hints to the ones already on err, keeping its reason.
+func withHints(err error, hints []string) error {
+	if errorx.Cast(err) == nil {
+		err = errorx.ExternalError.Wrap(err, "daemon service install failed")
+	}
+	return errx.WithHints(err, append(resolutionHints(err), hints...)...)
+}
+
+// resolutionHints returns the hints attached anywhere in err's chain,
+// outermost first, the way the doctor layer reads them. Some steps store a
+// single string rather than a list.
+func resolutionHints(err error) []string {
+	for e := err; e != nil; {
+		if v, ok := errorx.ExtractProperty(e, models.ErrPropertyResolution); ok {
+			switch hints := v.(type) {
+			case []string:
+				return hints
+			case string:
+				return []string{hints}
+			}
+			return nil
+		}
+		if ex := errorx.Cast(e); ex != nil {
+			e = ex.Cause()
+			continue
+		}
+		e = errors.Unwrap(e)
+	}
+	return nil
+}
+
+// componentsToCheck returns the daemon.yaml the pre-check reads and what the
+// install flags ask of it: the file --from-config is about to copy into place,
+// or the existing one.
+func componentsToCheck(paths models.WeaverPaths) (string, componentRequest) {
+	req := requestedComponents(paths)
+	if flagFromConfig == "" {
+		return paths.DaemonConfigPath, req
+	}
+	req.fromConfig = true
+	src := flagFromConfig
+	if abs, err := filepath.Abs(src); err == nil {
+		src = abs
+	}
+	return src, req
+}
+
+// requestedComponents returns what the install flags ask for.
+func requestedComponents(paths models.WeaverPaths) componentRequest {
+	return componentRequest{
+		components:   flagComponents,
+		cnKubeconfig: paths.DaemonCNKubeconfigPath,
+	}
 }
