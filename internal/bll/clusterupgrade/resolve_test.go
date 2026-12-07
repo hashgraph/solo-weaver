@@ -11,6 +11,7 @@ import (
 	"helm.sh/helm/v3/pkg/release"
 
 	"github.com/hashgraph/solo-weaver/internal/rsl"
+	"github.com/hashgraph/solo-weaver/pkg/software"
 )
 
 // fixtureMatrix mirrors the catalog: Cilium ranges from Cilium's docs and the
@@ -212,6 +213,21 @@ func TestResolve_StructuralBeforeLadder(t *testing.T) {
 		{Kind: KindStructural, Step: StepReplace, Component: "node-exporter", From: "4.5.19", To: "4.59.0"},
 		kubeHop(StepMinor, "1.35.10", "1.36.5"),
 	}, plan.Hops)
+}
+
+// A swap stopped after its uninstall plans before any charts hop, so no charts
+// hop records the cluster while the record still holds the legacy release.
+func TestResolve_StoppedSwapPlansBeforeAnyChartsHop(t *testing.T) {
+	shape := clusterShape("1.36.5", "1.20.2", withChart("metallb", "0.15.2"))
+	shape.Charts["node-exporter"] = rsl.ChartShape{Missing: true, Recorded: "4.5.19", RecordedIdentity: rsl.IdentityLegacy}
+
+	plan := resolve(t, shape, Options{})
+
+	require.NotEmpty(t, plan.Hops)
+	first := plan.Hops[0]
+	assert.Equal(t, KindStructural, first.Kind)
+	assert.Equal(t, StepReplace, first.Step)
+	assert.Equal(t, "node-exporter", first.Component)
 }
 
 func TestResolve_CoupledBumpForTheCurrentMinor(t *testing.T) {
@@ -478,4 +494,17 @@ func TestResolve_EveryWalkStaysSupported(t *testing.T) {
 		}
 	}
 	assert.Greater(t, walked, 20)
+}
+
+// cmd/cli/commands/common's swapRecord and keepStoppedSwap know node-exporter
+// as the only chart a hop replaces. A second replace step needs them too, or an
+// eso or alloy run erases its stopped swap's record.
+func TestStructuralSteps_NodeExporterIsTheOnlyReplacedChart(t *testing.T) {
+	var replaced []string
+	for _, s := range structuralSteps {
+		if s.step == StepReplace {
+			replaced = append(replaced, s.chart)
+		}
+	}
+	assert.Equal(t, []string{software.NodeExporterComponentName}, replaced)
 }

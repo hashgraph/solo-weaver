@@ -19,6 +19,7 @@ import (
 	"github.com/hashgraph/solo-weaver/internal/rsl"
 	"github.com/hashgraph/solo-weaver/internal/state"
 	"github.com/hashgraph/solo-weaver/internal/workflows/steps"
+	"github.com/hashgraph/solo-weaver/pkg/fsx"
 	"github.com/hashgraph/solo-weaver/pkg/models"
 	"github.com/hashgraph/solo-weaver/pkg/reasons"
 )
@@ -148,26 +149,39 @@ func clusterReadable(src LiveSources) func(ctx context.Context) error {
 	}
 }
 
-// recordFunc writes a hop's records and returns the files whose content changed.
-type recordFunc func(ctx context.Context) ([]state.ChangedFile, error)
+// recordFunc writes a hop's records. It returns the files whose content
+// changed and whether the cluster it was to record could not be read, which
+// keeps the record as it was.
+type recordFunc func(ctx context.Context) (files []state.ChangedFile, unread bool, err error)
+
+// step adapts w to steps.RecordState and notes in unread what it saw.
+func (w recordFunc) step(unread *bool) func(ctx context.Context) ([]state.ChangedFile, error) {
+	return func(ctx context.Context) ([]state.ChangedFile, error) {
+		files, u, err := w(ctx)
+		*unread = u
+		return files, err
+	}
+}
 
 // hopRecord is the RecordState write of a hop: the cluster as the checker reads
 // it when ids include the cluster, then patch, persisted for ids only.
 func hopRecord(src LiveSources, ids []state.ComponentID, patch func(*state.State)) recordFunc {
-	return func(ctx context.Context) ([]state.ChangedFile, error) {
+	return func(ctx context.Context) ([]state.ChangedFile, bool, error) {
 		st := src.State.State()
+		unread := false
 		if slices.Contains(ids, state.ComponentCluster) {
 			cs, err := src.Cluster.RefreshState(ctx)
 			if err != nil {
-				return nil, errx.Decorate(errorx.InternalError.Wrap(err, "unexpected error from the cluster checker"),
+				return nil, false, errx.Decorate(errorx.InternalError.Wrap(err, "unexpected error from the cluster checker"),
 					reasons.Internal)
 			}
-			st.ClusterState = cs
+			st.ClusterState, unread = cs, cs.Unobserved
 		}
 		if patch != nil {
 			patch(&st)
 		}
-		return src.State.Set(st).Persist(ids...)
+		files, err := src.State.Set(st).Persist(ids...)
+		return files, unread, err
 	}
 }
 
@@ -180,10 +194,11 @@ func runHop(ctx context.Context, src LiveSources, run WorkflowRunner, inputs map
 	wb *automa.WorkflowBuilder, write, afterFailure recordFunc) error {
 	intent := models.Intent{Action: models.ActionUpgrade, Target: models.TargetCluster}
 	return run(ctx, func() (*automa.Report, error) {
+		var unread bool
 		wf, err := wb.Steps(
 			nodesReadyStep(),
 			steps.WaitClusterReadable(clusterReadable(src), readableTimeout, readableInterval),
-			steps.RecordState(write),
+			steps.RecordState(write.step(&unread)),
 		).Build()
 		if err != nil {
 			return nil, errx.Decorate(errorx.InternalError.Wrap(err, "failed to build the hop workflow"), reasons.Internal)
@@ -191,25 +206,51 @@ func runHop(ctx context.Context, src LiveSources, run WorkflowRunner, inputs map
 		report := wf.Execute(ctx)
 		entry := steps.WorkflowEntry(ctx, intent, inputs, report)
 		if afterFailure != nil && steps.OutcomeOf(report) == state.OutcomeFailed {
-			recordAfterFailure(ctx, afterFailure, &entry, report)
+			unread = recordAfterFailure(ctx, afterFailure, &entry, report, inputs[inputComponent])
+		}
+		if unread {
+			warnUnreadAfter(report, "hop")
 		}
 		steps.RecordEntry(src.State, entry, report)
 		return report, nil
 	})
 }
 
-// recordAfterFailure runs write after a failed hop and names the files it
-// wrote in entry. A write that fails leaves a warning in report and marks
-// entry NotPersisted, like RecordState: the hop's own failure is the error.
-func recordAfterFailure(ctx context.Context, write recordFunc, entry *state.ActionHistory, report *automa.Report) {
-	files, err := write(ctx)
+// recordAfterFailure runs write after a failed hop of component, names the files
+// it wrote in entry, logs that it ran, and returns whether the cluster could not
+// be read. As in RecordState, a file written but not synced is a warning, and a
+// write that fails is a warning that marks entry NotPersisted: the hop's own
+// failure stays the error.
+func recordAfterFailure(ctx context.Context, write recordFunc, entry *state.ActionHistory, report *automa.Report,
+	component string) bool {
+	files, unread, err := write(ctx)
 	entry.Components = append(entry.Components, files...)
-	if err != nil {
-		logx.As().Warn().Err(err).Msg("Failed to record what the failed hop changed")
+	switch {
+	case err == nil && len(files) == 0:
+		logx.As().Debug().Str("component", component).Msg("Nothing to record after the failed hop")
+	case err == nil:
+		logx.As().Info().Str("component", component).Any("files", files).Msg("Recorded what the failed hop changed")
+	case errorx.IsOfType(err, fsx.FileSyncError):
+		logx.As().Warn().Err(err).Str("component", component).
+			Msg("Recorded what the failed hop changed, but could not sync it to disk")
+		steps.AddReportWarnings(report, []string{"What the failed hop changed was recorded but not synced to disk: " +
+			doctor.OperatorMessage(err) + "."})
+	default:
+		logx.As().Warn().Err(err).Str("component", component).Msg("Failed to record what the failed hop changed")
 		entry.NotPersisted = true
 		steps.AddReportWarnings(report, []string{"What the failed hop changed was not recorded: " +
 			doctor.OperatorMessage(err) + ". The next run of this command records it."})
 	}
+	return unread
+}
+
+// warnUnreadAfter says that the cluster could not be read after what, a hop or
+// the upgrade, so the record kept may predate what it changed.
+func warnUnreadAfter(report *automa.Report, what string) {
+	logx.As().Warn().Str("component", "cluster").
+		Msg("Could not read the live state after the " + what + "; the record kept may predate the " + what + "'s changes")
+	steps.AddReportWarnings(report, []string{"cluster could not be read after the " + what + "; its recorded state " +
+		"may predate the " + what + "'s changes, which the next run may report as out-of-band"})
 }
 
 // recordSoftware patches st with name installed at version.

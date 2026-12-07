@@ -307,15 +307,19 @@ func recordAtTarget(ctx context.Context, src LiveSources, run WorkflowRunner) er
 	intent := models.Intent{Action: models.ActionUpgrade, Target: models.TargetCluster}
 	inputs := map[string]string{inputComponent: string(models.TargetCluster), inputStep: recordStep}
 	return run(ctx, func() (*automa.Report, error) {
+		var unread bool
 		wf, err := automa.NewWorkflowBuilder().WithId(recordWorkflowID).Steps(
 			nodesReadyStep(),
 			steps.WaitClusterReadable(clusterReadable(src), readableTimeout, readableInterval),
-			steps.RecordState(write),
+			steps.RecordState(write.step(&unread)),
 		).Build()
 		if err != nil {
 			return nil, errx.Decorate(errorx.InternalError.Wrap(err, "failed to build the record workflow"), reasons.Internal)
 		}
 		report := wf.Execute(ctx)
+		if unread {
+			warnUnreadAfter(report, "upgrade")
+		}
 		entry := steps.WorkflowEntry(ctx, intent, inputs, report)
 		if entry.Outcome == state.OutcomeFailed || entry.NotPersisted || len(entry.Components) > 0 {
 			steps.RecordEntry(src.State, entry, report)

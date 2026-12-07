@@ -129,13 +129,13 @@ func ApplyCiliumHop(ctx context.Context, src LiveSources, locks *state.HeldLocks
 func cliAfterFailure(src LiveSources, cli string) recordFunc {
 	write := hopRecord(src, []state.ComponentID{state.ComponentSystem},
 		func(st *state.State) { recordSoftware(st, software.CiliumBinaryName, cli) })
-	return func(ctx context.Context) ([]state.ChangedFile, error) {
+	return func(ctx context.Context) ([]state.ChangedFile, bool, error) {
 		at, err := hostBinaryAt(software.CiliumBinaryName, cli)
 		if err != nil {
-			return nil, errorx.IllegalState.Wrap(err, "failed to read the installed cilium CLI")
+			return nil, false, errorx.IllegalState.Wrap(err, "failed to read the installed cilium CLI")
 		}
 		if !at {
-			return nil, nil
+			return nil, false, nil
 		}
 		return write(ctx)
 	}
