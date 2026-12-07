@@ -61,8 +61,17 @@ func RemoveAll(path string) {
 // ensuring readers never observe a partially-written file. The temp file is created in
 // the same directory as path (guaranteeing a same-filesystem rename). perm is applied
 // to the temp file before the rename so the final file is never visible with incorrect
-// permissions. On any failure the temp file is removed before returning.
+// permissions. The temp file is fsynced before the rename and path's directory after
+// it; the directory's parent is not, so a directory the caller has just created is not
+// made durable. A FileSyncError means payload was written to path but may not survive
+// a power cut; any other error removes the temp file and leaves path unchanged.
 func AtomicWriteFile(path string, payload []byte, perm fs.FileMode) error {
+	return atomicWriteFile(path, payload, perm, SyncDir)
+}
+
+// atomicWriteFile is AtomicWriteFile with the directory sync passed in, so the
+// manager can use its own.
+func atomicWriteFile(path string, payload []byte, perm fs.FileMode, syncDir func(dir string) error) error {
 	dir := filepath.Dir(path)
 	base := filepath.Base(path)
 
@@ -104,7 +113,7 @@ func AtomicWriteFile(path string, payload []byte, perm fs.FileMode) error {
 	}
 
 	success = true
-	return nil
+	return syncDir(dir)
 }
 
 // SyncDir fsyncs the directory dir, so that entries created, renamed or removed

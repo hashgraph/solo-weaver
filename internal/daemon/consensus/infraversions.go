@@ -9,6 +9,7 @@ import (
 
 	"github.com/automa-saga/errx"
 	"github.com/automa-saga/logx"
+	"github.com/hashgraph/solo-weaver/pkg/fsx"
 )
 
 // infraVersionsManifestRel is the upgrade-package-relative path of the
@@ -26,6 +27,9 @@ const defaultInfraVersionsPath = "/opt/solo/weaver/config/infrastructure-version
 // restore the immediately-prior manifest. Only the last version is kept — the full
 // history lives in retained upgrade packages and the in-cluster config CRs.
 const infraVersionsBackupSuffix = ".bak"
+
+// syncDir fsyncs a directory; a var so tests can make it fail.
+var syncDir = fsx.SyncDir
 
 // placeInfraVersions copies the upgrade package's infrastructure-versions.yaml to the
 // trusted host location destPath, overwriting whatever is there. When the package
@@ -48,6 +52,10 @@ func placeInfraVersions(srcPkgDir, destPath string) error {
 
 	existing, existErr := os.ReadFile(destPath)
 	if existErr == nil && bytes.Equal(existing, data) {
+		// A retry after a failed sync lands here, so sync again before reporting success.
+		if err := syncDir(filepath.Dir(destPath)); err != nil {
+			return errx.WithReason(ErrInfraVersionsPlace.Wrap(err, "sync %s", destPath), ReasonInfraVersionsPlaceFailed)
+		}
 		logx.As().Debug().Str("reason", ReasonInfraVersionsPlaced.String()).Str("path", destPath).
 			Msg("infrastructure-versions.yaml already placed with matching content — skipping")
 		return nil
@@ -106,8 +114,10 @@ func readInfraVersionsSource(src string) ([]byte, bool, error) {
 }
 
 // atomicWriteFile writes data to path via a temp file in the same directory then
-// renames, so a reader never sees a partial file. Creates the destination directory
-// if absent. I/O failures are transient (retried via re-delivery until the deadline).
+// renames, so a reader never sees a partial file, and fsyncs the directory so the
+// new file survives a power cut. Creates the destination directory if absent and
+// syncs its parent best-effort. I/O failures are transient (retried via
+// re-delivery until the deadline).
 func atomicWriteFile(path string, data []byte) error {
 	dir := filepath.Dir(path)
 	if err := os.MkdirAll(dir, 0o755); err != nil {
@@ -116,29 +126,19 @@ func atomicWriteFile(path string, data []byte) error {
 			"Confirm the daemon can write to the trusted config directory",
 		)
 	}
-	tmp, err := os.CreateTemp(dir, ".infra-versions-*.tmp")
-	if err != nil {
+	writeErr := fsx.AtomicWriteFile(path, data, 0o644)
+	// Best-effort, and after a failed write too: the parent sync matters only when
+	// MkdirAll has just created dir, and a retry that finds identical bytes
+	// syncs dir alone.
+	parent := filepath.Dir(dir)
+	if err := syncDir(parent); err != nil {
+		logx.As().Warn().Err(err).Str("file", path).Msgf("Could not sync %s after writing %s", parent, filepath.Base(path))
+	}
+	if writeErr != nil {
 		return errx.WithHints(
-			errx.WithReason(ErrInfraVersionsPlace.Wrap(err, "create temp file in %s", dir), ReasonInfraVersionsPlaceFailed),
+			errx.WithReason(ErrInfraVersionsPlace.Wrap(writeErr, "place %s", path), ReasonInfraVersionsPlaceFailed),
 			"Confirm the daemon can write to the trusted config directory",
 		)
-	}
-	tmpName := tmp.Name()
-	defer func() { _ = os.Remove(tmpName) }() // no-op after a successful rename
-
-	if _, err := tmp.Write(data); err != nil {
-		_ = tmp.Close()
-		return errx.WithReason(ErrInfraVersionsPlace.Wrap(err, "write %s", tmpName), ReasonInfraVersionsPlaceFailed)
-	}
-	if err := tmp.Chmod(0o644); err != nil {
-		_ = tmp.Close()
-		return errx.WithReason(ErrInfraVersionsPlace.Wrap(err, "chmod %s", tmpName), ReasonInfraVersionsPlaceFailed)
-	}
-	if err := tmp.Close(); err != nil {
-		return errx.WithReason(ErrInfraVersionsPlace.Wrap(err, "close %s", tmpName), ReasonInfraVersionsPlaceFailed)
-	}
-	if err := os.Rename(tmpName, path); err != nil {
-		return errx.WithReason(ErrInfraVersionsPlace.Wrap(err, "rename %s to %s", tmpName, path), ReasonInfraVersionsPlaceFailed)
 	}
 	return nil
 }

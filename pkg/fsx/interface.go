@@ -98,7 +98,10 @@ type Manager interface {
 	// ensuring readers never observe a partially-written file. The temp file is created
 	// in the same directory as path (guaranteeing a same-filesystem rename). perm is
 	// applied to the temp file before the rename so the final file is never visible with
-	// incorrect permissions.
+	// incorrect permissions. The temp file is fsynced before the rename and path's
+	// directory after it; the directory's parent is not, so a directory the caller has
+	// just created is not made durable. A FileSyncError means payload was written to
+	// path but may not survive a power cut; any other error leaves path unchanged.
 	AtomicWriteFile(path string, payload []byte, perm fs.FileMode) error
 
 	// AppendToFile appends payload to a file. If the file does not exist, it will be created.

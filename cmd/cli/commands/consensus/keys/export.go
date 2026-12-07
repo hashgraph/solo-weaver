@@ -9,6 +9,7 @@ import (
 	"github.com/automa-saga/errx"
 	"github.com/automa-saga/logx"
 	cnkeys "github.com/hashgraph/solo-weaver/internal/consensus/keys"
+	"github.com/hashgraph/solo-weaver/pkg/fsx"
 	"github.com/hashgraph/solo-weaver/pkg/models"
 	"github.com/hashgraph/solo-weaver/pkg/reasons"
 	"github.com/joomcode/errorx"
@@ -78,11 +79,25 @@ func runExport(cmd *cobra.Command, _ []string) error {
 		Resolve:   resolve,
 		Overwrite: flagExportOverwrite,
 	})
+	if errorx.IsOfType(err, fsx.FileSyncError) {
+		if res != nil {
+			printExported(cmd, res, nodeID, namespace)
+		}
+		return writeKeysError(err, flagExportKeysDir)
+	}
 	if err != nil {
 		return errx.Decorate(err, reasons.Internal,
 			fmt.Sprintf("verify the node%d secrets exist in namespace %q and %q is writable", nodeID, namespace, flagExportKeysDir))
 	}
 
+	printExported(cmd, res, nodeID, namespace)
+	return nil
+}
+
+// printExported logs and prints which secrets an export wrote or skipped. It
+// also runs after a failed directory sync, when every file was written: a
+// re-run finds them up to date and would no longer say which ones changed.
+func printExported(cmd *cobra.Command, res *cnkeys.ExportResult, nodeID int64, namespace string) {
 	logx.As().Info().Str("namespace", namespace).Int64("nodeId", nodeID).Strs("secrets", res.Exported).Msg("Exported consensus node key secrets")
 
 	cmd.Printf("Exported key material for node%d from namespace %s to %s:\n", nodeID, namespace, flagExportKeysDir)
@@ -92,5 +107,4 @@ func runExport(cmd *cobra.Command, _ []string) error {
 	for _, name := range res.Skipped {
 		cmd.Printf("  secret/%s (already up to date)\n", name)
 	}
-	return nil
 }

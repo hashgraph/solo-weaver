@@ -506,7 +506,7 @@ func (m *unixManager) WriteFile(path string, payload []byte) error {
 }
 
 func (m *unixManager) AtomicWriteFile(path string, payload []byte, perm fs.FileMode) error {
-	return AtomicWriteFile(path, payload, perm)
+	return atomicWriteFile(path, payload, perm, m.syncDir)
 }
 
 func (m *unixManager) AppendToFile(path string, payload []byte) error {
