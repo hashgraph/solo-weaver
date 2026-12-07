@@ -236,20 +236,141 @@ func TestApplyStructuralHop_FailedCheckChangesNothing(t *testing.T) {
 	assert.Empty(t, stateFiles(t, dir))
 }
 
-func TestApplyStructuralHop_FailedHopRecordsOnlyTheFailure(t *testing.T) {
+// An External Secrets migration that fails after its upgrade records the
+// cluster as read after the failure.
+func TestApplyStructuralHop_FailedHopRecordsTheCluster(t *testing.T) {
 	stubStructuralApply(t, true)
-	src, dir := liveSources(t, legacyCluster())
+	before, after := legacyCluster(), legacyCluster()
+	after.Releases["external-secrets"] = deployed("external-secrets", "2.13.0")
+	src, dir := liveSources(t, before)
+	seedClusterRecord(t, src, before)
+	src.Cluster = &settlingChecker{first: before, then: after}
 	r := &fakeRunner{}
 
 	err := ApplyStructuralHop(context.Background(), src, holdLocks(t, dir), r.run, esoMigrate("0.20.2"))
 
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "structural-hop failed")
-	assert.NotContains(t, stateFiles(t, dir), "cluster.yaml")
+	assert.Equal(t, "2.13.0", recordedRelease(t, src, "external-secrets").ChartVersion)
 	entries := historyEntries(t, dir)
-	require.Len(t, entries, 1)
-	assert.Equal(t, state.OutcomeFailed, entries[0].Outcome)
-	assert.Empty(t, entries[0].Components)
+	require.Len(t, entries, 2, "the seeded record, then the hop")
+	assert.Equal(t, state.OutcomeFailed, entries[1].Outcome)
+	assert.Equal(t, []state.ChangedFile{state.ComponentCluster.File()}, entries[1].Components)
+}
+
+// A node-exporter swap that stopped after its uninstall keeps the recorded
+// legacy release, so the next upgrade still finishes the swap.
+func TestApplyStructuralHop_StoppedSwapKeepsItsLegacyRecord(t *testing.T) {
+	stubStructuralApply(t, true)
+	live := legacyCluster()
+	delete(live.Releases, "node-exporter") // uninstalled, not reinstalled
+	src, dir := liveSources(t, live)
+	seedClusterRecord(t, src, legacyCluster())
+	r := &fakeRunner{}
+
+	require.Error(t, ApplyStructuralHop(context.Background(), src, holdLocks(t, dir), r.run, neReplace("4.4.9")))
+
+	assert.Equal(t, legacyCluster().Releases["node-exporter"], recordedRelease(t, src, "node-exporter"))
+	p, err := PlanLive(context.Background(), src, Options{})
+	require.NoError(t, err)
+	var swap bool
+	for _, h := range p.Hops {
+		swap = swap || (h.Step == StepReplace && h.Component == "node-exporter")
+	}
+	assert.True(t, swap, "the plan no longer finishes the node-exporter swap: %v", p.Hops)
+}
+
+// Only a swap keeps its recorded release: a failed migration records the
+// cluster as it finds it, release gone included.
+func TestApplyStructuralHop_FailedMigrationRecordsAMissingRelease(t *testing.T) {
+	stubStructuralApply(t, true)
+	before, after := legacyCluster(), legacyCluster()
+	delete(after.Releases, "external-secrets")
+	src, dir := liveSources(t, before)
+	seedClusterRecord(t, src, before)
+	src.Cluster = &settlingChecker{first: before, then: after}
+	r := &fakeRunner{}
+
+	require.Error(t, ApplyStructuralHop(context.Background(), src, holdLocks(t, dir), r.run, esoMigrate("0.20.2")))
+
+	assert.True(t, recordedRelease(t, src, "external-secrets").Absent())
+}
+
+// A swap that fails after its uninstall keeps the legacy release it started
+// from, so the next upgrade finishes it.
+func TestApplyStructuralHop_SwapFailedAfterUninstallKeepsItsLegacyRecord(t *testing.T) {
+	stubStructuralApply(t, true)
+	before, after := legacyCluster(), legacyCluster()
+	delete(after.Releases, "node-exporter")
+	src, dir := liveSources(t, before)
+	seedClusterRecord(t, src, before)
+	src.Cluster = &settlingChecker{first: before, then: after}
+	r := &fakeRunner{}
+
+	require.Error(t, ApplyStructuralHop(context.Background(), src, holdLocks(t, dir), r.run, neReplace("4.4.9")))
+
+	assert.Equal(t, before.Releases["node-exporter"], recordedRelease(t, src, "node-exporter"))
+}
+
+// A legacy record at another version than the live legacy release is kept too,
+// so the next upgrade finishes the swap from it.
+func TestApplyStructuralHop_SwapKeepsALegacyRecordAtAnotherVersion(t *testing.T) {
+	stubStructuralApply(t, true)
+	recorded := legacyCluster()
+	recorded.Releases["node-exporter"] = deployed("node-exporter", "4.4.8")
+	before, after := legacyCluster(), legacyCluster()
+	delete(after.Releases, "node-exporter")
+	src, dir := liveSources(t, before)
+	seedClusterRecord(t, src, recorded)
+	src.Cluster = &settlingChecker{first: before, then: after}
+	r := &fakeRunner{}
+
+	require.Error(t, ApplyStructuralHop(context.Background(), src, holdLocks(t, dir), r.run, neReplace("4.4.9")))
+
+	assert.Equal(t, recorded.Releases["node-exporter"], recordedRelease(t, src, "node-exporter"))
+	p, err := PlanLive(context.Background(), src, Options{})
+	require.NoError(t, err)
+	var swap bool
+	for _, h := range p.Hops {
+		swap = swap || (h.Step == StepReplace && h.Component == "node-exporter" && h.From == "4.4.8")
+	}
+	assert.True(t, swap, "the plan no longer finishes the node-exporter swap: %v", p.Hops)
+}
+
+// Only a record of the legacy chart is kept: a record of the catalog chart
+// would claim a release that is gone.
+func TestApplyStructuralHop_SwapKeepsOnlyTheLegacyRecord(t *testing.T) {
+	stubStructuralApply(t, true)
+	recorded := legacyCluster()
+	recorded.Releases["node-exporter"] = deployed("prometheus-node-exporter", "4.59.0")
+	before, after := legacyCluster(), legacyCluster()
+	delete(after.Releases, "node-exporter")
+	src, dir := liveSources(t, before)
+	seedClusterRecord(t, src, recorded)
+	src.Cluster = &settlingChecker{first: before, then: after}
+	r := &fakeRunner{}
+
+	require.Error(t, ApplyStructuralHop(context.Background(), src, holdLocks(t, dir), r.run, neReplace("4.4.9")))
+
+	assert.True(t, recordedRelease(t, src, "node-exporter").Absent())
+}
+
+// A swap that fails after it installed the new chart records the new chart, so
+// the next Alloy command does not report it.
+func TestApplyStructuralHop_SwapFailedAfterInstallRecordsTheNewChart(t *testing.T) {
+	stubStructuralApply(t, true)
+	before, after := legacyCluster(), legacyCluster()
+	installed := deployed("prometheus-node-exporter", "4.59.0")
+	installed.Status = release.StatusFailed
+	after.Releases["node-exporter"] = installed
+	src, dir := liveSources(t, before)
+	seedClusterRecord(t, src, before)
+	src.Cluster = &settlingChecker{first: before, then: after}
+	r := &fakeRunner{}
+
+	require.Error(t, ApplyStructuralHop(context.Background(), src, holdLocks(t, dir), r.run, neReplace("4.4.9")))
+
+	assert.Equal(t, installed, recordedRelease(t, src, "node-exporter"))
 }
 
 // A record that cannot be written does not fail a hop that ran.

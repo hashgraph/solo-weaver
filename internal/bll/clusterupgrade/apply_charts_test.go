@@ -3,13 +3,18 @@
 package clusterupgrade
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
+	"errors"
 	"strings"
 	"testing"
 
 	"github.com/automa-saga/automa"
 	"github.com/automa-saga/errx"
+	"github.com/automa-saga/logx"
 	"github.com/joomcode/errorx"
+	"github.com/rs/zerolog"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"helm.sh/helm/v3/pkg/release"
@@ -19,6 +24,8 @@ import (
 	"github.com/hashgraph/solo-weaver/internal/rsl"
 	"github.com/hashgraph/solo-weaver/internal/state"
 	"github.com/hashgraph/solo-weaver/internal/workflows/steps"
+	"github.com/hashgraph/solo-weaver/pkg/fsx"
+	"github.com/hashgraph/solo-weaver/pkg/models"
 	"github.com/hashgraph/solo-weaver/pkg/reasons"
 )
 
@@ -242,20 +249,158 @@ func TestApplyChartsHop_FailedCheckChangesNothing(t *testing.T) {
 	assert.Empty(t, stateFiles(t, dir))
 }
 
-func TestApplyChartsHop_FailedHopRecordsOnlyTheFailure(t *testing.T) {
+// A charts hop that fails after it moved a chart records the cluster as read
+// after the failure, so the next Alloy or External Secrets command does not
+// report the move as out-of-band.
+func TestApplyChartsHop_FailedHopRecordsTheCluster(t *testing.T) {
+	stubChartsApply(t, true)
+	before, after := v035Cluster(), v035Cluster()
+	moved := deployed("metallb", "0.16.1")
+	moved.Status = release.StatusFailed
+	after.Releases["metallb"] = moved
+	src, dir := liveSources(t, before)
+	seedClusterRecord(t, src, before)
+	src.Cluster = &settlingChecker{first: before, then: after}
+	r := &fakeRunner{}
+	logs := captureHopLogs(t)
+
+	err := ApplyChartsHop(context.Background(), src, holdLocks(t, dir), r.run, v035Refresh)
+
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "charts-hop failed")
+	assert.Equal(t, moved, recordedRelease(t, src, "metallb"))
+	entries := historyEntries(t, dir)
+	require.Len(t, entries, 2, "the seeded record, then the hop")
+	hop := entries[1]
+	assert.Equal(t, state.OutcomeFailed, hop.Outcome)
+	assert.Equal(t, []state.ChangedFile{state.ComponentCluster.File()}, hop.Components)
+	assert.False(t, hop.NotPersisted)
+	assert.True(t, strings.Contains(readStateFile(t, dir, "action_history.yaml"), "component: charts"))
+	recordedLine := hopLogLine(t, logs, "Recorded what the failed hop changed")
+	require.NotNil(t, recordedLine)
+	assert.Equal(t, "info", recordedLine["level"])
+	assert.Equal(t, "charts", recordedLine["component"])
+}
+
+// A record that cannot be written after a failed hop is a warning; the hop's
+// own failure stays the error.
+func TestApplyChartsHop_UnrecordedClusterAfterAFailureIsAWarning(t *testing.T) {
 	stubChartsApply(t, true)
 	src, dir := liveSources(t, v035Cluster())
+	src.State = failingPersist{src.State}
 	r := &fakeRunner{}
 
 	err := ApplyChartsHop(context.Background(), src, holdLocks(t, dir), r.run, v035Refresh)
 
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "charts-hop failed")
-	assert.NotContains(t, stateFiles(t, dir), "cluster.yaml")
+	require.NotEmpty(t, r.reports)
+	assert.Contains(t, r.reports[0].Metadata[models.ReportMetaWarning], "What the failed hop changed was not recorded: disk full")
 	entries := historyEntries(t, dir)
 	require.Len(t, entries, 1)
 	assert.Equal(t, state.OutcomeFailed, entries[0].Outcome)
-	assert.True(t, strings.Contains(readStateFile(t, dir, "action_history.yaml"), "component: charts"))
+	assert.True(t, entries[0].NotPersisted)
+}
+
+// A record written but not synced after a failed hop is a warning that says it
+// landed, as RecordState: the entry is not marked NotPersisted.
+func TestApplyChartsHop_UnsyncedRecordAfterAFailedHopIsAWarning(t *testing.T) {
+	stubChartsApply(t, true)
+	src, dir := liveSources(t, v035Cluster())
+	src.State = unsyncedPersist{src.State}
+	r := &fakeRunner{}
+
+	err := ApplyChartsHop(context.Background(), src, holdLocks(t, dir), r.run, v035Refresh)
+
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "charts-hop failed")
+	require.NotEmpty(t, r.reports)
+	warnings := r.reports[0].Metadata[models.ReportMetaWarning]
+	assert.Contains(t, warnings, "What the failed hop changed was recorded but not synced to disk")
+	assert.NotContains(t, warnings, "was not recorded")
+	entries := historyEntries(t, dir)
+	require.Len(t, entries, 1)
+	assert.Equal(t, state.OutcomeFailed, entries[0].Outcome)
+	assert.False(t, entries[0].NotPersisted, "the file landed")
+}
+
+// unsyncedPersist is a state manager whose Persist writes the files but fails
+// to sync them.
+type unsyncedPersist struct{ state.Manager }
+
+func (u unsyncedPersist) Set(s state.State) state.Writer {
+	u.Manager.Set(s)
+	return u
+}
+
+func (u unsyncedPersist) Persist(ids ...state.ComponentID) ([]state.ChangedFile, error) {
+	files, err := u.Manager.Persist(ids...)
+	if err != nil {
+		return files, err
+	}
+	return files, fsx.FileSyncError.Wrap(errors.New("input/output error"), "failed to sync")
+}
+
+// The resolver plans from live charts, so the record a failed charts hop
+// leaves does not change the next plan.
+func TestApplyChartsHop_FailedHopRecordDoesNotChangeThePlan(t *testing.T) {
+	stubChartsApply(t, true)
+	before, after := v035Cluster(), v035Cluster()
+	after.Releases["metallb"] = deployed("metallb", "0.16.1") // moved; metrics-server not yet
+	unrecorded, _ := liveSources(t, after)
+	seedClusterRecord(t, unrecorded, before)
+	want, err := PlanLive(context.Background(), unrecorded, Options{})
+	require.NoError(t, err)
+	src, dir := liveSources(t, before)
+	seedClusterRecord(t, src, before)
+	src.Cluster = &settlingChecker{first: before, then: after}
+	r := &fakeRunner{}
+	require.Error(t, ApplyChartsHop(context.Background(), src, holdLocks(t, dir), r.run, v035Refresh))
+	src.Cluster = fakeChecker[state.ClusterState]{value: after}
+
+	got, err := PlanLive(context.Background(), src, Options{})
+
+	require.NoError(t, err)
+	assert.Equal(t, want, got)
+}
+
+func seedClusterRecord(t *testing.T, src LiveSources, cs state.ClusterState) {
+	t.Helper()
+	st := src.State.State()
+	st.ClusterState = cs
+	require.NoError(t, src.State.Set(st).Commit(state.ActionHistory{}, state.ComponentCluster))
+}
+
+func recordedRelease(t *testing.T, src LiveSources, key string) state.HelmReleaseInfo {
+	t.Helper()
+	require.NoError(t, src.State.Refresh())
+	return src.State.State().ClusterState.Releases[key]
+}
+
+// hopLogLine returns the captured JSON log line whose message is msg, or nil.
+func hopLogLine(t *testing.T, buf *bytes.Buffer, msg string) map[string]any {
+	t.Helper()
+	for _, l := range strings.Split(strings.TrimSpace(buf.String()), "\n") {
+		var m map[string]any
+		require.NoError(t, json.Unmarshal([]byte(l), &m), "not JSON: %q", l)
+		if m["message"] == msg {
+			return m
+		}
+	}
+	return nil
+}
+
+// captureHopLogs sends logx to a buffer at INFO level for the test.
+func captureHopLogs(t *testing.T) *bytes.Buffer {
+	t.Helper()
+	origLevel := zerolog.GlobalLevel()
+	zerolog.SetGlobalLevel(zerolog.InfoLevel)
+	t.Cleanup(func() { zerolog.SetGlobalLevel(origLevel) })
+	buf := new(bytes.Buffer)
+	origLogger := *logx.As()
+	logx.SetLogger(zerolog.New(buf))
+	t.Cleanup(func() { logx.SetLogger(origLogger) })
+	return buf
 }
 
 func TestApplyChartsHop_RecordFailureIsAWarning(t *testing.T) {
