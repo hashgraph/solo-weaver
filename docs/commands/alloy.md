@@ -224,6 +224,10 @@ More detail: [`docs/dev/label_profiles.md`](../dev/label_profiles.md).
 sudo solo-provisioner alloy cluster uninstall
 ```
 
+The uninstall takes the cluster record's lock and records the cluster as it leaves it, as the
+install does. Both warn about [out-of-band changes](#out-of-band-changes) to the releases they
+manage.
+
 ---
 
 # External Secrets Operator (ESO)
@@ -295,12 +299,15 @@ sudo solo-provisioner eso operator uninstall --namespace my-eso
 | `--rollback-on-error` | Undo completed steps on failure | — |
 | `--continue-on-error` | Keep going past failures | — |
 
+The install and the uninstall both record the cluster as they leave it, and warn about
+[out-of-band changes](#out-of-band-changes) to the ESO release.
+
 > **The uninstall refuses while ESO objects hold finalizers.** ESO puts a cleanup finalizer on
 > every `ExternalSecret`, `ClusterExternalSecret` and `GeneratorState`, and on each `PushSecret`
 > with `deletionPolicy: Delete`; only the ESO controller removes it. The chart deletes the controller and the CRDs together, so an
 > uninstall over such objects would leave a **partial uninstall**: the Helm release gone, the
 > `ExternalSecret` CRD stuck `Terminating`, and a reinstall refused. So before changing anything
-> the uninstall lists those objects across the cluster, names up to ten of them, and stops.
+> in the cluster the uninstall lists those objects across the cluster, names up to ten of them, and stops.
 > `--force` and `--non-interactive` do not skip this check.
 >
 > 1. See what still uses them: `kubectl get externalsecrets.external-secrets.io -A`, and the
@@ -476,6 +483,76 @@ Idempotent: if the ExternalSecret does not exist, the deletion is skipped and th
 > command *fails* rather than skipping: removing ESO removes its CRDs, so `ExternalSecret` is no
 > longer a kind the cluster recognises, and a kind that cannot be resolved is reported as an error
 > rather than silently treated as "already gone".
+
+---
+
+# Out-of-band changes
+
+Before it changes anything, each `alloy cluster` and `eso operator` command compares the Helm
+releases it manages with the cluster record (`cluster.yaml`). It logs each difference, such as
+a hand-run `helm upgrade`, `helm uninstall` or `helm install`, lists it in the run summary once
+the run is over, and goes on as usual: no flag makes it stop on one.
+
+| Commands | Releases checked (key: Helm release, namespace) |
+|---|---|
+| `alloy cluster install`, `alloy cluster uninstall` | `alloy`: `grafana-alloy`, `grafana-alloy`; `node-exporter`: `node-exporter`, `node-exporter`; `prometheus-operator-crds`: `prometheus-operator-crds`, `grafana-alloy` |
+| `eso operator install`, `eso operator uninstall` | `external-secrets`: `external-secrets`, in the namespace it was installed in |
+
+Compared: the chart version, app version, namespace, chart name and status, and whether the
+release is installed. A release removed with `helm uninstall --keep-history` counts as not
+installed, though `helm list -a` still lists it. The warning names the key, not the Helm
+release:
+
+```text
+external-secrets version differs from persisted state: recorded "2.13.0", live "2.14.0"
+alloy installed differs from persisted state: recorded "true", live "false"
+```
+
+- **Shown once.** The warning describes the cluster as the command found it. The command then
+  records the cluster as it leaves it, a failed run too, so the next run does not repeat the
+  warning. It stays in the log at WARN, with `component`, `field`, `persisted` and, for a
+  difference it could read, `live`
+  (`sudo solo-provisioner diagnose logs --field component=external-secrets`), and in the run's
+  [action history](../dev/action-history.md) entry under `ownedDrift`.
+- **The record is never put back.** The command does what it does without a record.
+  `eso operator install` skips an ESO release that is already deployed, so a hand-upgraded ESO
+  is warned about once, then recorded at its new version. `alloy cluster install` keeps the
+  chart version a deployed `grafana-alloy` runs, re-applies its own values, and reinstalls any
+  of the three releases that is gone.
+- **Cluster not readable.** When the command cannot read the cluster before it runs, it says so
+  once for each release it checks that is recorded as installed:
+  `alloy installed could not be read from the live system: recorded "true"`. That happens when
+  the API server does not answer or the Helm release list fails, and also when only reading the
+  nodes or the Cilium agent fails. If the record after the run can read the cluster, a change
+  made since the last record is recorded without a warning; an INFO log line names it, as
+  possibly the run's own.
+- **First record after upgrading solo-provisioner.** Earlier versions did not record Helm
+  releases, so the first command that records the cluster warns about nothing and records them;
+  later runs compare against that.
+- **Releases another command manages.** Each of these commands records the whole cluster, so a
+  hand change to a release it does not check (an upgraded `grafana-alloy` seen by
+  `eso operator install`, for example) is recorded without a warning, and logged at INFO.
+  `kube cluster install`, `kube cluster upgrade`, and `block node install` when it creates the
+  cluster, also record the whole cluster, and record such changes without a word.
+- **A stopped node-exporter swap.** When `kube cluster upgrade` stops after removing the old
+  node-exporter chart and before installing the new one, it keeps its record of the old chart,
+  so that `sudo solo-provisioner kube cluster upgrade --experimental` finishes the swap. The
+  `alloy cluster` commands do not report that node-exporter is gone: a removed node-exporter
+  recorded under the old chart is logged at DEBUG only. A `helm uninstall` of
+  the old chart by hand leaves the same record, so it is not reported either. Every
+  `eso operator` command keeps that record, and so do an `alloy cluster install` that leaves no
+  node-exporter running (only a failed one does) and an `alloy cluster uninstall` that failed
+  before it removed `grafana-alloy`. Each logs at INFO that it kept it, and the next upgrade then
+  installs the new chart. A successful `alloy cluster install` installs the new chart itself,
+  and an `alloy cluster uninstall` that leaves no `grafana-alloy` records node-exporter as gone.
+- **A record that did not land.** When the cluster cannot be read after the run, or its record
+  cannot be written, the summary says so. The next run may then repeat this run's warnings and
+  report this run's own changes as out-of-band.
+- **The cluster record's lock.** Every `alloy cluster` and `eso operator` install and uninstall
+  takes the cluster record's lock and reads `cluster.yaml` before it runs. It refuses while
+  another solo-provisioner command is changing the cluster ("cluster is being modified (held by
+  pid N)": wait for it to finish), and when `cluster.yaml` cannot be read (fix or move aside the
+  file the error names).
 
 ---
 

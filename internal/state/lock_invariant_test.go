@@ -103,12 +103,13 @@ var stateWriters = map[string]writerRow{
 	},
 	"cmd/cli/commands/common/cluster_record.go:recordCluster": {
 		lock: "runs inside runRecordingCluster, which holds ComponentCluster's lock: TestRunRecordingCluster_FailsFastWhenTheClusterIsLocked",
-		history: "appends no entry; runRecordingCluster appends it with the files written: " +
-			"TestRunRecordingCluster_SuccessRecordsTheCluster, TestRunRecordingCluster_RecordFailureIsAWarning",
+		history: "appends no entry; runRecordingCluster appends it with the files written, after a failed run too: " +
+			"TestRunRecordingCluster_SuccessRecordsTheCluster, TestRunRecordingCluster_RecordFailureIsAWarning, " +
+			"TestRunRecordingCluster_FailedRunRecordsTheCluster, TestRunRecordingCluster_RecordFailureAfterAFailedRunIsAWarning",
 	},
 	"internal/workflows/steps/report_outcome.go:RecordEntry": {
 		lock:    "appends to action_history.yaml only, after its caller's workflow, under its caller's locks",
-		history: "TestRecordEntry_LostEntryOfASuccessfulRunIsAWarning, TestRunRecordingCluster_FailedRunRecordsOnlyItsEntry",
+		history: "TestRecordEntry_LostEntryOfASuccessfulRunIsAWarning, TestRunRecordingCluster_FailedRunRecordsTheCluster",
 	},
 
 	"internal/bll/clusterupgrade/apply.go:hopRecord": {
