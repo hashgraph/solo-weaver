@@ -26,6 +26,7 @@ type scriptedApply struct {
 	hopErr  map[int]error
 	planned int
 	hops    []Hop
+	onHop   func(i int) // called as hop i runs
 }
 
 func scriptApply(t *testing.T, plans ...Plan) *scriptedApply {
@@ -46,6 +47,9 @@ func scriptApply(t *testing.T, plans ...Plan) *scriptedApply {
 	applyOneHop = func(_ context.Context, _ LiveSources, _ *state.HeldLocks, _ WorkflowRunner, hop Hop) error {
 		i := len(s.hops)
 		s.hops = append(s.hops, hop)
+		if s.onHop != nil {
+			s.onHop(i)
+		}
 		return s.hopErr[i]
 	}
 	newKubeClient = func(...kube.ClientOption) (*kube.Client, error) { return &kube.Client{}, nil }
@@ -69,9 +73,14 @@ var (
 
 func applyWith(t *testing.T, opts ApplyOptions) (ApplyResult, error, string) {
 	t.Helper()
+	return applyWithContext(t, context.Background(), opts)
+}
+
+func applyWithContext(t *testing.T, ctx context.Context, opts ApplyOptions) (ApplyResult, error, string) {
+	t.Helper()
 	src, dir := liveSources(t, v035Cluster())
 	r := &fakeRunner{}
-	res, err := Apply(context.Background(), src, holdLocks(t, dir), r.run, opts)
+	res, err := Apply(ctx, src, holdLocks(t, dir), r.run, opts)
 	return res, err, dir
 }
 
@@ -166,6 +175,108 @@ func TestApply_DeclinedChangesNothing(t *testing.T) {
 	assert.Equal(t, OutcomeDeclined, res.Outcome)
 	assert.Equal(t, planABC.Hops, asked, "--all asks about every remaining hop")
 	assert.Empty(t, s.hops)
+}
+
+// A stop asked for during a hop lets that hop finish and starts no other.
+func TestApply_StopFinishesTheRunningHop(t *testing.T) {
+	t.Run("with --all", func(t *testing.T) {
+		s := scriptApply(t, planABC, planBC)
+		stopping := false
+		s.onHop = func(int) { stopping = true }
+
+		res, err, _ := applyWith(t, ApplyOptions{All: true, Stopping: func() bool { return stopping }})
+
+		require.Error(t, err, "a walk that did not finish exits non-zero")
+		reason, _ := errx.ReasonOf(err)
+		assert.Equal(t, reasons.PreconditionNotMet, reason)
+		assert.Equal(t, OutcomeInterrupted, res.Outcome)
+		assert.Equal(t, []Hop{hopA}, res.Applied)
+		assert.Equal(t, []Hop{hopB, hopC}, res.Remaining)
+		assert.Contains(t, res.Cause, "stopped on request after "+hopA.Describe())
+		assert.Equal(t, []Hop{hopA}, s.hops)
+	})
+	t.Run("one hop", func(t *testing.T) {
+		s := scriptApply(t, planABC, planBC)
+		stopping := false
+		s.onHop = func(int) { stopping = true }
+
+		res, err, _ := applyWith(t, ApplyOptions{Stopping: func() bool { return stopping }})
+
+		require.NoError(t, err, "the one hop asked for was applied")
+		assert.Equal(t, OutcomeApplied, res.Outcome)
+		assert.Equal(t, []Hop{hopA}, res.Applied)
+		assert.Contains(t, res.Cause, "stopped on request")
+	})
+}
+
+// A stop asked for while the question was open applies nothing.
+func TestApply_StopDuringTheConfirmationChangesNothing(t *testing.T) {
+	s := scriptApply(t, planABC)
+	stopping := false
+
+	res, err, _ := applyWith(t, ApplyOptions{All: true, Stopping: func() bool { return stopping },
+		Confirm: func([]Hop) (bool, error) {
+			stopping = true
+			return true, nil
+		}})
+
+	require.Error(t, err)
+	assert.Equal(t, OutcomeInterrupted, res.Outcome)
+	assert.Empty(t, res.Applied)
+	assert.Empty(t, s.hops)
+	assert.Contains(t, res.Cause, "nothing was changed")
+}
+
+// A stop now during a hop cancels its context. A hop that still finished is
+// applied, but the cancelled context cannot plan again.
+func TestApply_StopNow(t *testing.T) {
+	t.Run("the hop failed", func(t *testing.T) {
+		s := scriptApply(t, planABC)
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		s.onHop = func(int) { cancel() }
+		s.hopErr[0] = errx.Decorate(errorx.RejectedOperation.New("not started: the run was stopped"), reasons.PreconditionNotMet)
+
+		res, err, _ := applyWithContext(t, ctx, ApplyOptions{All: true})
+
+		require.Error(t, err)
+		assert.Equal(t, OutcomeFailed, res.Outcome)
+		assert.Contains(t, res.Cause, "stopped on request during "+hopA.Describe())
+		assert.Empty(t, res.Applied)
+	})
+	t.Run("the hop finished", func(t *testing.T) {
+		s := scriptApply(t, planABC, planBC)
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		s.onHop = func(int) { cancel() }
+
+		res, err, _ := applyWithContext(t, ctx, ApplyOptions{All: true})
+
+		require.Error(t, err)
+		assert.Equal(t, OutcomeInterrupted, res.Outcome)
+		assert.Equal(t, []Hop{hopA}, res.Applied)
+		assert.Equal(t, []Hop{hopB, hopC}, res.Remaining)
+		assert.Len(t, s.hops, 1, "no other hop starts")
+	})
+	t.Run("while the next plan is read", func(t *testing.T) {
+		s := scriptApply(t, planABC)
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		s.planErr[1] = context.Canceled
+		plan := livePlan
+		livePlan = func(c context.Context, src LiveSources, o Options) (Plan, error) {
+			if s.planned == 1 {
+				cancel()
+			}
+			return plan(c, src, o)
+		}
+
+		res, err, _ := applyWithContext(t, ctx, ApplyOptions{All: true})
+
+		require.Error(t, err)
+		assert.Equal(t, OutcomeInterrupted, res.Outcome)
+		assert.Equal(t, []Hop{hopB, hopC}, res.Remaining)
+	})
 }
 
 func TestApply_ConfirmsOnlyTheNextHop(t *testing.T) {

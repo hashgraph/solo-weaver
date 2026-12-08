@@ -87,7 +87,10 @@ func linesOf(step int, h clusterupgrade.Hop) []planLine {
 	switch h.Kind {
 	case clusterupgrade.KindKubernetes:
 		note := string(h.Step)
-		if h.Step == clusterupgrade.StepResume {
+		switch {
+		case h.Step == clusterupgrade.StepResume && h.From == h.To:
+			note = "finish an interrupted Kubernetes step"
+		case h.Step == clusterupgrade.StepResume:
 			note = "finish the kubelet"
 		}
 		return []planLine{{step, "Kubernetes", h.From, h.To, note}}

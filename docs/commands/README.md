@@ -285,6 +285,19 @@ A run holds the `system` and `cluster` state locks from the first read to the en
 command that changes the cluster fails at once with `<record> is being modified (held by pid N)`.
 `--plan` and `--dry-run` take no lock.
 
+To stop a run, press Ctrl-C:
+
+- **Once** (or SIGHUP): the step that runs finishes and is recorded, and no other step starts.
+- **Twice** (or SIGTERM): the step is stopped. A stopped Kubernetes step starts cri-o and the
+  kubelet again and lifts the node's cordon, which can take minutes.
+- **Three times**: the CLI exits at once with code 130.
+
+Under `nohup`, SIGHUP is ignored as usual. After any stop, run the command again: a Kubernetes step
+that stopped before it lifted its cordon is finished first (`--plan` shows `finish an interrupted
+Kubernetes step`). When cri-o or the kubelet is not running, the plan is blocked with the command to
+start them. While a `kubeadm upgrade` or `cilium upgrade` left by a stopped run still runs, the next
+Kubernetes or Cilium step refuses to start and names the process; run the command again once it ends.
+
 Each step is one workflow and one `upgrade` / `cluster` entry in the action history. A step ends
 by checking the node, waiting until the whole cluster can be read, and recording it. A record that
 cannot be written is a warning, not a failure. When the cluster reaches or is at the target, the run
@@ -293,8 +306,9 @@ record could not be written.
 
 The run ends with what it applied and what is next. With `--output json` the last object has
 `"type": "upgrade"`, the `outcome` (`applied`, `walked`, `at-target`, `blocked`, `declined`,
-`stopped` or `failed`), the steps `applied` and those `remaining`. The command exits 0 when the
-step or the walk finished, or the cluster is at the target.
+`stopped`, `interrupted` or `failed`), the steps `applied` and those `remaining`. The command exits
+0 when the step or the walk finished, or the cluster is at the target. A walk stopped with Ctrl-C
+ends `interrupted` and exits non-zero.
 
 #### The plan
 

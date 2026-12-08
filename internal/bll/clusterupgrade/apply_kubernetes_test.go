@@ -28,6 +28,10 @@ func withKubelet(v string) shapeOpt {
 	return func(s *rsl.ClusterShape) { s.Kubernetes.Kubelet = v }
 }
 
+func withUpgradeMark() shapeOpt {
+	return func(s *rsl.ClusterShape) { s.Kubernetes.UpgradeCordoned = true }
+}
+
 func TestKubernetesHopChecks_Pass(t *testing.T) {
 	for _, tc := range []struct {
 		name  string
@@ -38,6 +42,7 @@ func TestKubernetesHopChecks_Pass(t *testing.T) {
 		{"minor", clusterShape("1.33.13", "1.19.10"), kubeHop(StepMinor, "1.33.13", "1.34.13")},
 		{"minor with the charts it needs", clusterShape("1.35.10", "1.20.2", withChart("metallb", "0.16.1")), kubeHop(StepMinor, "1.35.10", "1.36.5")},
 		{"resume", clusterShape("1.35.10", "1.20.2", withKubelet("1.34.13")), kubeHop(StepResume, "1.34.13", "1.35.10")},
+		{"finish an interrupted step", clusterShape("1.35.10", "1.20.2", withUpgradeMark()), kubeHop(StepResume, "1.35.10", "1.35.10")},
 		{"re-run after the control plane moved", clusterShape("1.34.13", "1.19.10", withKubelet("1.33.13")), kubeHop(StepMinor, "1.33.13", "1.34.13")},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -73,6 +78,7 @@ func TestKubernetesHopChecks_Fail(t *testing.T) {
 		{"patch across minors", clusterShape("1.33.13", "1.19.10"), kubeHop(StepPatch, "1.33.13", "1.34.13"), "one step at a time"},
 		{"downgrade", clusterShape("1.33.13", "1.18.16"), kubeHop(StepPatch, "1.33.13", "1.33.4"), "one step at a time"},
 		{"resume two minors", clusterShape("1.35.10", "1.20.2", withKubelet("1.33.13")), kubeHop(StepResume, "1.33.13", "1.35.10"), "one step at a time"},
+		{"finish a step without the mark", clusterShape("1.35.10", "1.20.2"), kubeHop(StepResume, "1.35.10", "1.35.10"), "one step at a time"},
 		{"Cilium too old", clusterShape("1.33.13", "1.18.16"), kubeHop(StepMinor, "1.33.13", "1.34.13"), "the running Cilium supports the target"},
 		{"Cilium unknown", clusterShape("1.33.13", ""), kubeHop(StepMinor, "1.33.13", "1.34.13"), "the running Cilium supports the target"},
 		{"chart too old", clusterShape("1.35.10", "1.20.2", withChart("metallb", "0.15.2")), kubeHop(StepMinor, "1.35.10", "1.36.5"), "the charts the target needs are installed"},
@@ -243,6 +249,27 @@ func TestApplyKubernetesHop_DoneHopDoesNothing(t *testing.T) {
 
 	assert.Empty(t, r.ran())
 	assert.Empty(t, stateFiles(t, dir))
+}
+
+// A hop at its target whose cordon mark is still on the node is not done: the
+// workflow runs and lifts the cordon.
+func TestApplyKubernetesHop_MarkedNodeAtTheTargetRunsTheHop(t *testing.T) {
+	for _, hop := range []Hop{kubePatch(), kubeHop(StepResume, "1.33.13", "1.33.13")} {
+		t.Run(string(hop.Step), func(t *testing.T) {
+			stubKubernetesApply(t, at("1.33.13", "1.33.13"), false)
+			cs := v035Node()
+			cs.ServerVersion = k8sversion.Info{GitVersion: "v1.33.13"}
+			cs.KubeletVersion = "1.33.13"
+			cs.ContainerRuntimeVersion = "cri-o://1.33.13"
+			cs.UpgradeCordoned = true
+			src, dir := liveSources(t, cs)
+			r := &fakeRunner{}
+
+			require.NoError(t, ApplyKubernetesHop(context.Background(), src, holdLocks(t, dir), r.run, hop))
+
+			assert.Equal(t, []string{"kube-" + hop.From + "-1.33.13-1.33.13"}, r.ran())
+		})
+	}
 }
 
 func TestApplyKubernetesHop_FailedCheckChangesNothing(t *testing.T) {

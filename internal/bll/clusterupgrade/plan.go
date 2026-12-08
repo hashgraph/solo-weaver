@@ -23,7 +23,7 @@ const (
 	StepPatch HopStep = "patch"
 	StepMinor HopStep = "minor"
 	// StepResume finishes a Kubernetes hop that moved the control plane but
-	// not the kubelet.
+	// not the kubelet. With From == To only the hop's cordon is left to lift.
 	StepResume HopStep = "resume"
 	// StepReplace swaps a chart for another chart under the same release.
 	StepReplace HopStep = "replace"

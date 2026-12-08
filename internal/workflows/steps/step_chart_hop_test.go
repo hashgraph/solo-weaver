@@ -362,3 +362,33 @@ func TestCRDsEstablishedProblems(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, []string{"no CRDs belong to release grafana-alloy/prometheus-operator-crds"}, p)
 }
+
+// A stop that arrives while a chart upgrades lets Helm finish: a cancelled
+// upgrade leaves a failed release that blocks the next plan.
+func TestChartHop_StopLetsTheHelmUpgradeFinish(t *testing.T) {
+	hm, _ := stubChartHop(t, "v1.36.5")
+	b := refresh[1] // metrics-server: no extra checks
+	spec, err := resolveCatalogChartVersion(b.Chart, b.To)
+	require.NoError(t, err)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	hm.EXPECT().AddRepo(gomock.Any(), gomock.Any(), gomock.Any()).Return(nil, nil).AnyTimes()
+	gomock.InOrder(
+		hm.EXPECT().GetRelease(spec.Release, spec.Namespace).Return(relAt(spec, b.Chart, b.From, release.StatusDeployed), nil),
+		hm.EXPECT().PullAndVerify(gomock.Any(), gomock.Any(), spec.Chart, b.To, spec.Algorithm, spec.Checksum).
+			DoAndReturn(func(context.Context, string, string, string, string, string) (string, error) {
+				cancel() // the stop arrives as the chart is fetched
+				return "/charts/" + b.Chart + ".tgz", nil
+			}),
+		hm.EXPECT().UpgradeChart(gomock.Any(), spec.Release, gomock.Any(), "", spec.Namespace, gomock.Any()).
+			DoAndReturn(func(c context.Context, _, _, _, _ string, _ helm.UpgradeChartOptions) (*release.Release, error) {
+				assert.NoError(t, c.Err(), "Helm gets a context the stop does not cancel")
+				return &release.Release{}, nil
+			}),
+		hm.EXPECT().GetRelease(spec.Release, spec.Namespace).Return(relAt(spec, b.Chart, b.To, release.StatusDeployed), nil).AnyTimes(),
+	)
+	stp, err := upgradeChart(b, fakeClient).Build()
+	require.NoError(t, err)
+
+	stp.Execute(ctx)
+}

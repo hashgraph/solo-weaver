@@ -247,6 +247,37 @@ func TestResolve_ResumesAPatchLag(t *testing.T) {
 	assert.Equal(t, []Hop{kubeHop(StepResume, "1.36.2", "1.36.5")}, plan.Hops)
 }
 
+// A Kubernetes hop that stopped before it lifted its cordon is finished first,
+// whether or not someone lifted the cordon by hand: the mark is the signal.
+func TestResolve_FinishesAnInterruptedKubernetesHop(t *testing.T) {
+	plan := resolve(t, clusterShape("1.35.10", "1.20.2"), Options{})
+	require.NotEmpty(t, plan.Hops)
+	unmarked := plan.Hops
+
+	plan = resolve(t, clusterShape("1.35.10", "1.20.2", withUpgradeMark()), Options{})
+	assert.Equal(t, append([]Hop{kubeHop(StepResume, "1.35.10", "1.35.10")}, unmarked...), plan.Hops)
+
+	plan = resolve(t, clusterShape("1.36.5", "1.20.2", withUpgradeMark()), Options{})
+	assert.Equal(t, []Hop{kubeHop(StepResume, "1.36.5", "1.36.5")}, plan.Hops, "at the target too")
+}
+
+// A kubelet behind already plans a resume hop, which lifts the cordon too.
+func TestResolve_OneResumeHopWhenTheKubeletIsBehindAndMarked(t *testing.T) {
+	plan := resolve(t, clusterShape("1.36.5", "1.20.2", withKubelet("1.36.2"), withUpgradeMark()), Options{})
+	assert.Equal(t, []Hop{kubeHop(StepResume, "1.36.2", "1.36.5")}, plan.Hops)
+}
+
+// Blockers still win over the mark.
+func TestResolve_MarkDoesNotHideBlockers(t *testing.T) {
+	shape := clusterShape("1.36.5", "1.20.2", withUpgradeMark(), withChart("metallb", "0.16.1"), withStatus("metallb", release.StatusFailed))
+
+	plan, err := Resolve(shape, fixtureMatrix(), Options{})
+	require.NoError(t, err)
+	assert.Empty(t, plan.Hops)
+	require.NotEmpty(t, plan.Blockers)
+	assert.Equal(t, BlockerReleaseNotDeployed, plan.Blockers[0].Code)
+}
+
 // A chart the current minor needs is fixed before Cilium or Kubernetes move.
 func TestResolve_CurrentMinorChartsBeforeTheLadder(t *testing.T) {
 	plan := resolve(t, clusterShape("1.36.5", "1.20.1", withChart("metallb", "0.15.2")), Options{})

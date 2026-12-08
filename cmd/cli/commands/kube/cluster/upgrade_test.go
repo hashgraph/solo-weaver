@@ -83,6 +83,28 @@ func TestRenderPlan_StructuralAndResume(t *testing.T) {
 	assert.Equal(t, want, renderPlan(plan))
 }
 
+func TestRenderPlan_FinishAnInterruptedStep(t *testing.T) {
+	plan := clusterupgrade.Plan{
+		Target: clusterupgrade.Target{Kubernetes: "1.36.5", Cilium: "1.20.2"},
+		Hops: []clusterupgrade.Hop{
+			{Kind: clusterupgrade.KindKubernetes, Step: clusterupgrade.StepResume, Component: "kubernetes", From: "1.36.5", To: "1.36.5"},
+		},
+	}
+	assert.Contains(t, renderPlan(plan),
+		"  Interrupted Kubernetes upgrade:\n"+
+			"  [next]  1. Kubernetes  1.36.5 -> 1.36.5  (finish an interrupted Kubernetes step)\n")
+}
+
+func TestRenderApplyResult_Interrupted(t *testing.T) {
+	plan := v035Plan()
+	out := renderApplyResult(clusterupgrade.ApplyResult{Outcome: clusterupgrade.OutcomeInterrupted, Target: plan.Target,
+		Applied: plan.Hops[:1], Remaining: plan.Hops[1:], Cause: "stopped on request after cilium 1.18.1 -> 1.18.16; run the command again to continue"})
+
+	assert.Contains(t, out, "Cluster upgrade: 1 step applied (interrupted)")
+	assert.Contains(t, out, "Stopped: stopped on request after cilium 1.18.1 -> 1.18.16")
+	assert.Contains(t, out, "Next: cilium 1.18.16 -> 1.19.10 (8 steps left)")
+}
+
 func TestRenderPlan_OneStep(t *testing.T) {
 	plan := clusterupgrade.Plan{
 		Target: clusterupgrade.Target{Kubernetes: "1.36.5", Cilium: "1.20.2"},
@@ -148,6 +170,7 @@ func execUpgrade(t *testing.T, args []string) (string, error) {
 	}
 	var out bytes.Buffer
 	upgradeCmd.SetOut(&out)
+	upgradeCmd.SetContext(context.Background()) // as cobra's Execute does
 	t.Cleanup(func() { upgradeCmd.SetOut(nil) })
 	err := upgradeCmd.RunE(upgradeCmd, nil)
 	return out.String(), err
@@ -240,6 +263,37 @@ func TestUpgrade_ApplyJSONEndsWithTheResult(t *testing.T) {
 	assert.Equal(t, "upgrade", got.Type)
 	assert.Equal(t, clusterupgrade.OutcomeApplied, got.Outcome)
 	assert.Len(t, got.Applied, 1)
+}
+
+// A Ctrl-C during a walk reaches the apply through the run's context, and the
+// walk it stopped exits non-zero with the interrupted outcome.
+func TestUpgrade_CtrlCStopsTheWalk(t *testing.T) {
+	common.OutputFormat = "json"
+	plan := v035Plan()
+	orig := applyLive
+	t.Cleanup(func() { applyLive = orig })
+	applyLive = func(ctx context.Context, opts clusterupgrade.ApplyOptions) (clusterupgrade.ApplyResult, error) {
+		it := common.InterrupterFrom(ctx)
+		require.NotNil(t, it, "an apply run handles Ctrl-C")
+		require.False(t, opts.Stopping())
+		it.Request(false) // the first Ctrl-C, as the first hop runs
+		require.True(t, opts.Stopping())
+		require.NoError(t, ctx.Err(), "the running hop is not cancelled")
+		return clusterupgrade.ApplyResult{Outcome: clusterupgrade.OutcomeInterrupted, Target: plan.Target,
+				Applied: plan.Hops[:1], Remaining: plan.Hops[1:], Cause: "stopped on request after " + plan.Hops[0].Describe()},
+			errx.Decorate(errorx.RejectedOperation.New("the upgrade stopped on request"), reasons.PreconditionNotMet)
+	}
+
+	out, err := execUpgrade(t, []string{"--all", "--force"})
+
+	require.Error(t, err)
+	var got struct {
+		Outcome clusterupgrade.Outcome `json:"outcome"`
+		Cause   string                 `json:"cause"`
+	}
+	require.NoError(t, json.Unmarshal([]byte(out), &got))
+	assert.Equal(t, clusterupgrade.OutcomeInterrupted, got.Outcome)
+	assert.Contains(t, got.Cause, "stopped on request")
 }
 
 func TestUpgrade_RefusesRollbackAndContinueOnError(t *testing.T) {

@@ -20,6 +20,7 @@ import (
 	"github.com/hashgraph/solo-weaver/internal/reality"
 	"github.com/hashgraph/solo-weaver/internal/state"
 	"github.com/hashgraph/solo-weaver/internal/ui/prompt"
+	sysos "github.com/hashgraph/solo-weaver/pkg/os"
 	"github.com/hashgraph/solo-weaver/pkg/reasons"
 	"github.com/hashgraph/solo-weaver/pkg/software"
 )
@@ -78,7 +79,14 @@ var (
 				}
 				confirm = confirmHops
 			}
-			res, err := applyLive(cmd.Context(), clusterupgrade.ApplyOptions{Options: opts, All: flagUpgradeAll, Confirm: confirm})
+			ctx, interrupter, err := common.NewInterrupter(cmd.Context(), upgradeInterruptMessages)
+			if err != nil {
+				return errx.Decorate(err, reasons.Internal)
+			}
+			defer interrupter.Watch()()
+			res, err := applyLive(ctx, clusterupgrade.ApplyOptions{
+				Options: opts, All: flagUpgradeAll, Confirm: confirm, Stopping: interrupter.Stopping,
+			})
 			printErr := printApplyResult(cmd, res)
 			if err != nil {
 				return decorateUnlessDecorated(err)
@@ -121,6 +129,8 @@ func liveSources() (clusterupgrade.LiveSources, error) {
 		Managed: reality.ManagedReleases,
 		Catalog: software.LoadInfrastructureCatalog,
 		Probe:   checkers.Probe,
+		// Read only to say what to do when the cluster cannot be read.
+		ServiceState: sysos.ServiceActiveState,
 	}, nil
 }
 
@@ -156,6 +166,16 @@ var (
 		return clusterupgrade.Apply(ctx, src, locks, common.RunWorkflow, opts)
 	}
 )
+
+// upgradeInterruptMessages tell the operator what each Ctrl-C does during a run.
+var upgradeInterruptMessages = map[common.InterruptLevel]string{
+	common.InterruptFinish: "Stopping after the current step; no other step starts. " +
+		"Press Ctrl-C again to stop now.",
+	common.InterruptStop: "Stopping now. A stopped Kubernetes step starts cri-o and the kubelet again and lifts the " +
+		"node's cordon, which can take minutes. Press Ctrl-C again to exit at once; the next run finishes the job.",
+	common.InterruptExit: "Exited at once. Run 'solo-provisioner kube cluster upgrade --plan --experimental' " +
+		"to see what is left; the next run finishes the interrupted step.",
+}
 
 // failedResult is the result of a run that failed before it read the plan.
 func failedResult(err error) clusterupgrade.ApplyResult {

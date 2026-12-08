@@ -56,6 +56,10 @@ type Model struct {
 	done             bool
 	start            time.Time
 	backgroundDetail string // latest background activity message
+	// onInterrupt, when set, gets Ctrl-C instead of the TUI quitting.
+	onInterrupt    func()
+	interrupt      string
+	interruptLevel int
 }
 
 // NewModel creates a new TUI model ready for use with tea.NewProgram.
@@ -68,6 +72,15 @@ func NewModel() Model {
 		spinner: s,
 		start:   time.Now(),
 	}
+}
+
+// WithInterrupt makes Ctrl-C call fn instead of quitting the TUI. fn runs off
+// the event loop, as anything that logs must: the log hook sends to the
+// program, and a send from inside Update blocks forever. What fn decides is
+// shown through InterruptMsg.
+func (m Model) WithInterrupt(fn func()) Model {
+	m.onInterrupt = fn
+	return m
 }
 
 // Report returns the workflow report captured after completion.
@@ -95,8 +108,20 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	switch msg := msg.(type) {
 	case tea.KeyMsg:
 		if msg.String() == "ctrl+c" {
+			if fn := m.onInterrupt; fn != nil {
+				return m, func() tea.Msg {
+					fn()
+					return nil
+				}
+			}
 			m.quitting = true
 			return m, tea.Quit
+		}
+		return m, nil
+
+	case InterruptMsg:
+		if msg.Level > m.interruptLevel {
+			m.interruptLevel, m.interrupt = msg.Level, msg.Text
 		}
 		return m, nil
 

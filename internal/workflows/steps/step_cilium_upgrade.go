@@ -19,7 +19,6 @@ import (
 	"github.com/hashgraph/solo-weaver/internal/cilium"
 	"github.com/hashgraph/solo-weaver/internal/doctor"
 	"github.com/hashgraph/solo-weaver/internal/kube"
-	"github.com/hashgraph/solo-weaver/internal/workflows/notify"
 	"github.com/hashgraph/solo-weaver/pkg/helm"
 	"github.com/hashgraph/solo-weaver/pkg/models"
 	"github.com/hashgraph/solo-weaver/pkg/reasons"
@@ -165,6 +164,9 @@ func (h *ciliumHop) client(ctx context.Context, stp automa.Step) (*kube.Client, 
 func (h *ciliumHop) checkHealthyBefore() automa.Builder {
 	return automa.NewStepBuilder().WithId("check-cilium-healthy").
 		WithExecute(func(ctx context.Context, stp automa.Step) *automa.Report {
+			if err := noHopCommandRunning(); err != nil {
+				return automa.FailureReport(stp, automa.WithError(err))
+			}
 			k, rpt := h.client(ctx, stp)
 			if rpt != nil {
 				return rpt
@@ -189,10 +191,7 @@ func (h *ciliumHop) checkHealthyBefore() automa.Builder {
 
 func (h *ciliumHop) prepare() automa.Builder {
 	return automa.NewStepBuilder().WithId("prepare-cilium-upgrade").
-		WithPrepare(func(ctx context.Context, stp automa.Step) (context.Context, error) {
-			notify.As().StepDetail(ctx, stp, "fetching the Cilium "+h.to+" chart...")
-			return ctx, nil
-		}).
+		WithPrepare(detail("fetching the Cilium " + h.to + " chart...")).
 		WithExecute(func(ctx context.Context, stp automa.Step) *automa.Report {
 			k, rpt := h.client(ctx, stp)
 			if rpt != nil {
@@ -220,10 +219,7 @@ func (h *ciliumHop) prepare() automa.Builder {
 // image on every node before the agent restarts, and removes it again.
 func (h *ciliumHop) preflight() automa.Builder {
 	return automa.NewStepBuilder().WithId("cilium-preflight").
-		WithPrepare(func(ctx context.Context, stp automa.Step) (context.Context, error) {
-			notify.As().StepDetail(ctx, stp, "pre-pulling the Cilium "+h.to+" images...")
-			return ctx, nil
-		}).
+		WithPrepare(detail("pre-pulling the Cilium " + h.to + " images...")).
 		WithExecute(func(ctx context.Context, stp automa.Step) *automa.Report {
 			if h.chartDir == "" {
 				return automa.SkippedReport(stp, automa.WithDetail("Cilium already runs "+h.to))
@@ -306,10 +302,7 @@ func ciliumHopUpgradeCommand(version, chartDir, config string) string {
 
 func (h *ciliumHop) upgrade() automa.Builder {
 	return automa.NewStepBuilder().WithId("upgrade-cilium-cni").
-		WithPrepare(func(ctx context.Context, stp automa.Step) (context.Context, error) {
-			notify.As().StepDetail(ctx, stp, "upgrading Cilium from "+h.from+" to "+h.to+"...")
-			return ctx, nil
-		}).
+		WithPrepare(detail("upgrading Cilium from " + h.from + " to " + h.to + "...")).
 		WithExecute(func(ctx context.Context, stp automa.Step) *automa.Report {
 			if h.chartDir == "" {
 				return automa.SkippedReport(stp, automa.WithDetail("Cilium already runs "+h.to))
@@ -326,7 +319,7 @@ func (h *ciliumHop) upgrade() automa.Builder {
 			}
 			cmd := ciliumHopUpgradeCommand(h.to, h.chartDir, h.config)
 			logx.As().Info().Str("from", h.from).Str("to", h.to).Msg("Upgrading Cilium")
-			if _, err := runCiliumScript([]string{cmd}, ""); err != nil {
+			if _, err := runHopScript([]string{cmd}, ""); err != nil {
 				return automa.FailureReport(stp, automa.WithError(errx.Decorate(
 					errorx.ExternalError.Wrap(err, "'cilium upgrade' to %s failed", h.to),
 					ReasonHostCommandFailed,
@@ -339,10 +332,7 @@ func (h *ciliumHop) upgrade() automa.Builder {
 
 func (h *ciliumHop) waitHealthy() automa.Builder {
 	return automa.NewStepBuilder().WithId("wait-cilium-healthy").
-		WithPrepare(func(ctx context.Context, stp automa.Step) (context.Context, error) {
-			notify.As().StepDetail(ctx, stp, "waiting for Cilium "+h.to+" to be healthy...")
-			return ctx, nil
-		}).
+		WithPrepare(detail("waiting for Cilium " + h.to + " to be healthy...")).
 		WithExecute(func(ctx context.Context, stp automa.Step) *automa.Report {
 			k, rpt := h.client(ctx, stp)
 			if rpt != nil {

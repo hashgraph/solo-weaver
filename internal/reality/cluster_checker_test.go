@@ -213,6 +213,18 @@ func TestClusterChecker_RecordsTheNodeAndTheCiliumAgent(t *testing.T) {
 	require.Equal(t, "1.20.2", cs.CiliumAgentVersion)
 }
 
+// The host node's upgrade mark is read, never written: the node holds it.
+func TestClusterChecker_ReadsTheUpgradeMark(t *testing.T) {
+	marked := oneNode
+	marked.nodes = []reality.NodeInfo{{Name: "n1", KubeletVersion: "v1.36.5", ContainerRuntimeVersion: "cri-o://1.36.7", UpgradeCordoned: true}}
+
+	cs := refreshClusterWith(t, smWithReleases(t, nil), &fakeHelmManager{}, marked, reality.Reachable)
+	require.True(t, cs.UpgradeCordoned)
+
+	cs = refreshCluster(t, smWithReleases(t, nil), &fakeHelmManager{}, reality.Reachable)
+	require.False(t, cs.UpgradeCordoned)
+}
+
 // A cluster with no Cilium agent records none; a node joined by hand shows in
 // the count.
 func TestClusterChecker_NoAgentAndExtraNodes(t *testing.T) {

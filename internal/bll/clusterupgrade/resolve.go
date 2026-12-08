@@ -57,8 +57,13 @@ func Resolve(shape rsl.ClusterShape, m Matrix, opts Options) (Plan, error) {
 	add := func(h Hop) { plan.Hops = append(plan.Hops, h) }
 	kube, cil, charts := in.kube, in.cilium, maps.Clone(in.charts)
 
-	if in.kubelet != nil && in.kubelet.less(kube) {
+	switch {
+	case in.kubelet != nil && in.kubelet.less(kube):
 		add(Hop{Kind: KindKubernetes, Step: StepResume, Component: componentKubernetes, From: in.kubelet.String(), To: kube.String()})
+	case shape.Kubernetes.UpgradeCordoned:
+		// The kubelet has caught up, but the hop's cordon mark is still on the
+		// node: the hop stopped before it lifted the cordon.
+		add(Hop{Kind: KindKubernetes, Step: StepResume, Component: componentKubernetes, From: kube.String(), To: kube.String()})
 	}
 
 	for _, s := range structuralSteps {

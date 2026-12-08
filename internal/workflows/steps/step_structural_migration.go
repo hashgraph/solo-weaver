@@ -209,7 +209,8 @@ func (s *nodeExporterSwap) install() automa.Builder {
 			if rpt != nil {
 				return rpt
 			}
-			_, err := hm.InstallChart(ctx, s.spec.Release, s.localChart, "", s.spec.Namespace, helm.InstallChartOptions{
+			// A stop must not cut the install short: the old chart is gone.
+			_, err := hm.InstallChart(context.WithoutCancel(ctx), s.spec.Release, s.localChart, "", s.spec.Namespace, helm.InstallChartOptions{
 				ValueOpts:       alloy.NodeExporterHelmValues(),
 				CreateNamespace: true,
 				Atomic:          true,
@@ -411,7 +412,8 @@ func (m *esoMigration) upgrade() automa.Builder {
 			if rpt != nil {
 				return rpt
 			}
-			_, err := hm.UpgradeChart(ctx, m.spec.Release, m.localChart, "", m.spec.Namespace, helm.UpgradeChartOptions{
+			// A stop must not cut a Helm upgrade short: that leaves a failed release.
+			_, err := hm.UpgradeChart(context.WithoutCancel(ctx), m.spec.Release, m.localChart, "", m.spec.Namespace, helm.UpgradeChartOptions{
 				ValueOpts: esoChartValues(),
 				Wait:      true,
 				Timeout:   helm.DefaultTimeout,

@@ -5,6 +5,7 @@ package steps
 import (
 	"context"
 	"maps"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -85,11 +86,11 @@ func newFakeNode(t *testing.T, kubeVersion, crio, to string) *fakeNode {
 	origQueue, origState, origHostname := queueStart, serviceActiveState, hostname
 	origCrioTimeout, origCordonTimeout, origProgress := kubeCrioStartTimeout, kubeRecoverCordonTimeout, kubeProgressInterval
 	origQuick := kubeRecoverQuickTimeout
-	origIdentify, origScript, origVerify := identifyInstalledVersions, runBashScript, verifyExecutables
+	origIdentify, origScript, origVerify, origProc := identifyInstalledVersions, runHopScript, verifyExecutables, procDir
 	t.Cleanup(func() {
 		readKubeHealth, setNodeCordon, stopService, startService, restartService, daemonReload = origHealth, origCordon, origStop, origStart, origRestart, origReload
 		moveCrioAside, installRegistries, kubePollInterval, kubeHealthTimeout, kubeHopInstallers, containerRegistryOf = origAside, origRegistries, origPoll, origTimeout, origInstallers, origRegistry
-		identifyInstalledVersions, runBashScript, verifyExecutables = origIdentify, origScript, origVerify
+		identifyInstalledVersions, runHopScript, verifyExecutables, procDir = origIdentify, origScript, origVerify, origProc
 		kubeStartTimeout = origStartTimeout
 		queueStart, serviceActiveState, hostname = origQueue, origState, origHostname
 		kubeCrioStartTimeout, kubeRecoverCordonTimeout, kubeProgressInterval = origCrioTimeout, origCordonTimeout, origProgress
@@ -169,7 +170,8 @@ func newFakeNode(t *testing.T, kubeVersion, crio, to string) *fakeNode {
 
 	identifyInstalledVersions = func(name string) ([]string, error) { return []string{f.binaries[name]}, nil }
 	verifyExecutables = func(string) error { return nil }
-	runBashScript = func(scripts []string, _ string) (string, error) {
+	procDir = t.TempDir()
+	runHopScript = func(scripts []string, _ string) (string, error) {
 		if err := f.event("run " + strings.Join(scripts, "; ")); err != nil {
 			return "", err
 		}
@@ -737,4 +739,121 @@ func TestKubeHealth_Problems(t *testing.T) {
 	start := healthyNode("1.34.13", "1.34.15")
 	start.Kubelet = "1.33.13"
 	assert.Empty(t, start.startProblems("1.33.13", "1.34.13"), "a hop stopped after the apply can run again")
+}
+
+func TestKubernetesHop_FinishesAnInterruptedHop(t *testing.T) {
+	for name, unschedulable := range map[string]bool{
+		"the node is still cordoned":    true,
+		"an operator lifted the cordon": false, // the mark stays until the hop lifts it
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newFakeNode(t, "1.34.13", "1.34.15", "1.34.13")
+			f.health.Unschedulable, f.health.OurCordon = unschedulable, true
+
+			reports := kubeHopRun(t, "1.34.13", "1.34.13", "1.34.15")
+
+			requireAllSucceeded(t, reports)
+			assert.Equal(t, []string{"daemon-reload", "start crio", "start kubelet", "uncordon node1"}, f.events,
+				"no stop, swap, apply or restart: only the start and the uncordon act")
+			assert.False(t, f.health.Unschedulable)
+			assert.False(t, f.health.OurCordon)
+		})
+	}
+}
+
+// kubeHopWorkflowRun runs the hop's steps as a workflow, which calls each
+// step's prepare, as the real hop does.
+func kubeHopWorkflowRun(t *testing.T, ctx context.Context, from, to, crio string) *automa.Report {
+	t.Helper()
+	wf, err := automa.NewWorkflowBuilder().WithId("kubernetes-hop").WithExecutionMode(automa.StopOnError).
+		Steps(KubernetesHopSteps(from, to, crio, func(context.Context) (*kube.Client, error) { return &kube.Client{}, nil })...).
+		Build()
+	require.NoError(t, err)
+	return wf.Execute(ctx)
+}
+
+// lastStep is the report of the last step that ran.
+func lastStep(t *testing.T, report *automa.Report) *automa.Report {
+	t.Helper()
+	require.NotEmpty(t, report.StepReports)
+	return report.StepReports[len(report.StepReports)-1]
+}
+
+func TestKubernetesHop_StopStartsNoOtherStep(t *testing.T) {
+	client := func(context.Context) (*kube.Client, error) { return &kube.Client{}, nil }
+
+	t.Run("after the services stopped", func(t *testing.T) {
+		f := newFakeNode(t, "1.33.13", "1.33.13", "1.34.13")
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		stop := stopService
+		stopService = func(c context.Context, svc string) error {
+			err := stop(c, svc)
+			if svc == software.CrioServiceName {
+				cancel() // the stop arrives while cri-o stops
+			}
+			return err
+		}
+
+		report := kubeHopWorkflowRun(t, ctx, "1.33.13", "1.34.13", "1.34.15")
+
+		require.Equal(t, automa.StatusFailed, report.Status)
+		assert.Equal(t, "stop crio", f.events[len(f.events)-1], "the running step finishes; no other starts")
+		failed := lastStep(t, report)
+		assert.Equal(t, "upgrade-"+software.CrioArtifactName, failed.Id)
+		assert.ErrorContains(t, failed.Error, "the run was stopped")
+
+		// The workflow's failure handler gets this report: the hop stopped the
+		// services, so it starts them and lifts the cordon.
+		f.events = nil
+		RecoverKubernetesHop(ctx, client, report)
+		assert.Equal(t, []string{"daemon-reload", "start crio", "start kubelet", "uncordon node1"}, f.events)
+		assert.False(t, f.health.Unschedulable)
+	})
+	t.Run("before the cordon", func(t *testing.T) {
+		f := newFakeNode(t, "1.33.13", "1.33.13", "1.34.13")
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel() // the stop arrives before the hop starts a step
+
+		report := kubeHopWorkflowRun(t, ctx, "1.33.13", "1.34.13", "1.34.15")
+
+		require.Equal(t, automa.StatusFailed, report.Status)
+		assert.Empty(t, f.events)
+		require.Len(t, report.StepReports, 1)
+		assert.ErrorContains(t, report.StepReports[0].Error, "the run was stopped")
+
+		RecoverKubernetesHop(ctx, client, report)
+		assert.NotContains(t, f.events, "uncordon node1")
+		assert.False(t, f.health.Unschedulable, "the hop never cordoned the node")
+	})
+}
+
+// A command left by a stopped run keeps running in its own session; the hop
+// waits for it instead of starting a second change on top of it.
+func TestKubernetesHop_RefusesWhileAnUpgradeCommandRuns(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		args []string
+		want string
+	}{
+		{"kubeadm", []string{"sudo", "/opt/solo/weaver/sandbox/bin/kubeadm", "upgrade", "apply", "v1.34.13"}, "'kubeadm upgrade' is still running as pid 4242"},
+		{"cilium", []string{"/opt/solo/weaver/sandbox/bin/cilium", "upgrade", "--version", "1.20.2"}, "'cilium upgrade' is still running as pid 4242"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newFakeNode(t, "1.33.13", "1.33.13", "1.34.13")
+			fakeProc(t, map[int][]string{4242: tc.args})
+
+			report := kubeHopWorkflowRun(t, context.Background(), "1.33.13", "1.34.13", "1.34.15")
+
+			require.Equal(t, automa.StatusFailed, report.Status)
+			assert.Empty(t, f.events, "nothing changed")
+			failed := lastStep(t, report)
+			assert.Equal(t, "check-kubernetes-healthy", failed.Id)
+			assert.ErrorContains(t, failed.Error, tc.want)
+		})
+	}
+}
+
+func TestKubernetesHop_AppliesInItsOwnSession(t *testing.T) {
+	assert.Equal(t, reflect.ValueOf(runInOwnSession).Pointer(), reflect.ValueOf(runHopScript).Pointer())
 }
