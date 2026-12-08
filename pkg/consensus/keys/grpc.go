@@ -33,8 +33,8 @@ type GrpcOptions struct {
 }
 
 // GenerateGrpcKey creates the gRPC TLS key: an RSA-3072 keypair with a
-// self-signed X.509 certificate (CN=localhost unless opts.CommonName is set). HAProxy terminates client TLS
-// with its own certificate and re-encrypts to the node with `ssl verify none`,
+// self-signed X.509 certificate (CN=localhost unless opts.CommonName is set). The Envoy proxy terminates client
+// TLS with its own certificate and re-encrypts to the node with no validation,
 // so this certificate is never hostname- or CA-validated by any peer; only its
 // SHA-384 hash (grpc_certificate_hash, see CertHashSHA384) is published to the
 // roster. The localhost and loopback SANs are always included so the node can
