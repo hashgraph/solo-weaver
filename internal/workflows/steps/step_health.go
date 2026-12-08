@@ -120,7 +120,6 @@ var clusterCRDs = []string{
 var soloOperatorCRDs = []string{
 	"consensuscapsules." + kube.SoloOperatorGroup,
 	"envoyproxies." + kube.SoloOperatorGroup,
-	"haproxycapsules." + kube.SoloOperatorGroup,
 	"helmcapsules." + kube.SoloOperatorGroup,
 	"orbits." + kube.SoloOperatorGroup,
 }
