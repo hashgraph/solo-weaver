@@ -279,7 +279,9 @@ latest catalog cri-o of the target minor.
    evicted pods have nowhere to go.
 5. Stop the kubelet, then cri-o. Swap cri-o, the kubelet and kubectl. Start cri-o, restart the kubelet. A
    configured pull-through cache gets its `registries.conf` back. On a new minor, cri-o removes every pod
-   as it starts, and the kubelet creates them again (see [Downtime](#downtime)).
+   as it starts, and the kubelet creates them again (see [Downtime](#downtime)). That start can take many
+   minutes, longer than one systemd call waits, so the step queues it and waits up to 15 minutes for cri-o
+   to be active.
 6. Wait until the node, kubelet, runtime and control-plane pods run the target, and no kube-proxy
    DaemonSet exists.
 7. Lift the hop's cordon. An operator's cordon stays.
@@ -291,9 +293,18 @@ runtime. When it works, the old binaries are dropped and the old config files st
 warning: the new release's config files are installed and `Configure` applies only our settings again.
 
 **On failure:** the workflow's failure handler puts back a configured pull-through cache's
-`registries.conf`, reloads systemd, starts cri-o and the kubelet, and lifts the hop's cordon. It runs on a
-context of its own with a time limit, so it also runs after a Ctrl-C. kubeadm rolls back its own failed
-apply. The host binaries are hashed and recorded in the hop's entry. A re-run continues: the next plan may
+`registries.conf`, reloads systemd, has systemd start cri-o and the kubelet, and lifts the hop's cordon.
+It runs on a context of its own, so it also runs after a Ctrl-C.
+
+- The starts are queued, not waited for. systemd finishes them even if the CLI exits. cri-o's unit
+  orders it before the kubelet, so the kubelet starts once cri-o is up.
+- When the hop cordoned the node or stopped its services and did not uncordon it, the handler waits up
+  to 10 minutes for the API server and lifts the cordon if the node carries the hop's mark. Otherwise it
+  reads the cluster once. An operator's cordon stays.
+- What it could not finish is added to the failure's hints: `systemctl status crio kubelet` and the
+  `kubectl uncordon` command for the node. The mark stays on the node.
+
+kubeadm rolls back its own failed apply. The host binaries are hashed and recorded in the hop's entry. A re-run continues: the next plan may
 start with a resume hop.
 
 ### Structural
