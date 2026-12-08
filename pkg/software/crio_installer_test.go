@@ -4,13 +4,16 @@ package software
 
 import (
 	"os"
+	"path"
 	"path/filepath"
 	"testing"
 
+	"github.com/golang/mock/gomock"
 	"github.com/joomcode/errorx"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/hashgraph/solo-weaver/pkg/fsx"
 	"github.com/hashgraph/solo-weaver/pkg/models"
 )
 
@@ -166,4 +169,36 @@ func TestMoveCrioReleaseAside_FailsWhenTheBackupCannotBeWritten(t *testing.T) {
 
 	require.Error(t, err)
 	assert.True(t, errorx.IsOfType(err, errorx.IllegalState), err.Error())
+}
+
+func Test_configureCrioSocketDropIn_SyncFailureOnlyWarns(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	mockFsx := fsx.NewMockManager(ctrl)
+	dropInPath := getCrioSocketDropInPath()
+	hostDir := getSystemCrioServiceDropInDir()
+	gomock.InOrder(
+		mockFsx.EXPECT().CreateDirectory(getCrioServiceDropInDir(), true).Return(nil),
+		mockFsx.EXPECT().AtomicWriteFile(dropInPath, gomock.Any(), os.FileMode(models.DefaultFilePerm)).
+			Return(fsx.FileSyncError.New("failed to fsync directory %s", getCrioServiceDropInDir())),
+		mockFsx.EXPECT().CreateDirectory(hostDir, true).Return(nil),
+		mockFsx.EXPECT().CreateSymbolicLink(dropInPath, path.Join(hostDir, CrioSocketDropInFile), true).Return(nil),
+	)
+	ci := &crioInstaller{baseInstaller: &baseInstaller{fileManager: mockFsx}}
+
+	require.NoError(t, ci.configureCrioSocketDropIn(), "the drop-in is in place; Configure's callers must not see a failure")
+}
+
+func Test_configureCrioSocketDropIn_WriteFailureLinksNothing(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	mockFsx := fsx.NewMockManager(ctrl)
+	mockFsx.EXPECT().CreateDirectory(getCrioServiceDropInDir(), true).Return(nil)
+	mockFsx.EXPECT().AtomicWriteFile(getCrioSocketDropInPath(), gomock.Any(), os.FileMode(models.DefaultFilePerm)).
+		Return(fsx.FileWriteError.New("no space left on device"))
+	ci := &crioInstaller{baseInstaller: &baseInstaller{fileManager: mockFsx}}
+
+	err := ci.configureCrioSocketDropIn()
+
+	require.Error(t, err)
+	require.False(t, errorx.IsOfType(err, fsx.FileSyncError))
+	require.Contains(t, err.Error(), "failed to write crio socket drop-in")
 }

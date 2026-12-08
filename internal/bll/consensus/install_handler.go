@@ -14,6 +14,8 @@ import (
 	"github.com/automa-saga/errx"
 	"github.com/automa-saga/logx"
 	"github.com/hashgraph/solo-weaver/internal/bll"
+	"github.com/hashgraph/solo-weaver/internal/consensus/pvcplan"
+	"github.com/hashgraph/solo-weaver/internal/kube"
 	"github.com/hashgraph/solo-weaver/internal/rsl"
 	"github.com/hashgraph/solo-weaver/internal/state"
 	"github.com/hashgraph/solo-weaver/internal/workflows/notify"
@@ -96,7 +98,7 @@ func (h *InstallHandler) PrepareEffectiveInputs(
 
 	// Apply namespace=orbit convention. The key lookup below needs it to find the
 	// node's live ConsensusCapsule.
-	custom.OrbitName = custom.Namespace
+	custom.OrbitName = models.ConsensusOrbitName(custom.Namespace)
 
 	// Find the key secrets the operator did not name, by their labels.
 	ctx, cancel := lookupContext()
@@ -109,6 +111,9 @@ func (h *InstallHandler) PrepareEffectiveInputs(
 			"Verify your kubeconfig and that 'kubectl get nodes' works")
 	}
 	if err := resolveKeySecrets(ctx, cluster, custom); err != nil {
+		return nil, err
+	}
+	if err := resolveStartPolicy(ctx, cluster, custom); err != nil {
 		return nil, err
 	}
 
@@ -142,6 +147,35 @@ func (h *InstallHandler) PrepareEffectiveInputs(
 		Msg("Resolved effective consensus node inputs")
 
 	return &resolved, nil
+}
+
+// resolveStartPolicy keeps the live spec.startPolicy when --start-policy is not
+// given, so a re-install does not change a Manual node to Auto. A new node gets Auto.
+func resolveStartPolicy(ctx context.Context, c keyCluster, custom *models.ConsensusNodeInputs) error {
+	if custom.StartPolicy != "" {
+		return nil
+	}
+	capsule := models.ConsensusCapsuleName(custom.OrbitName, custom.NodeId)
+	live, err := c.GetResourceNestedString(ctx, kube.SoloOperatorAPIVersion, string(kube.KindConsensusCapsule),
+		custom.Namespace, capsule, "spec", "startPolicy")
+	if err != nil {
+		// Without the CRD no capsule exists; the operator CRD precheck reports it.
+		crd := "consensuscapsules." + kube.SoloOperatorGroup
+		if exists, cerr := c.CRDExists(ctx, crd); cerr == nil && !exists {
+			custom.StartPolicy = models.StartPolicyAuto
+			return nil
+		}
+		return errx.Decorate(
+			errorx.ExternalError.Wrap(err, "failed to read the start policy of ConsensusCapsule %s", capsule),
+			reasons.PreconditionNotMet,
+			fmt.Sprintf("Check that the capsule is readable: kubectl -n %s get consensuscapsule %s", custom.Namespace, capsule),
+			"Or pass --start-policy Auto or Manual to set the policy yourself")
+	}
+	if live == "" {
+		live = models.StartPolicyAuto
+	}
+	custom.StartPolicy = live
+	return nil
 }
 
 // validateConsensusPullSecretHosts rejects a --image-pull-secret HOST=NAME whose
@@ -214,6 +248,9 @@ func validateConsensusPullSecretHosts(c *models.ConsensusNodeInputs) error {
 	return nil
 }
 
+// consensusPVCProvider gives the PVC steps their kube client. Tests replace it.
+var consensusPVCProvider = pvcplan.DefaultProvider
+
 // BuildWorkflow constructs the install workflow from resolved inputs.
 func (h *InstallHandler) BuildWorkflow(
 	currentState state.State,
@@ -247,6 +284,7 @@ func (h *InstallHandler) BuildWorkflow(
 		steps.PrecheckConsensusSecrets(ins, steps.DefaultCapsuleKubeProvider),
 		steps.PrecheckOperatorCRDs(steps.ConsensusNodeCRDs...),
 		steps.PrecheckConsensusNotInstalled(ins, inputs.Common.Force, steps.DefaultCapsuleKubeProvider),
+		steps.PrecheckConsensusPVCs(ins, inputs.Common.Force, inputs.Common.NonInteractive, consensusPVCProvider),
 		steps.PrecheckOperatorRunning(),
 		steps.PrecheckOperatorVersion(),
 	}
@@ -267,8 +305,15 @@ func (h *InstallHandler) BuildWorkflow(
 	if steps.ConsensusHasHostPathVolumes(ins) {
 		deploySteps = append(deploySteps, steps.EnsureConsensusHostPaths(ins))
 	}
+	// Expand or delete kept PVCs last, so a failed earlier step deletes no data. A capsule
+	// dry-run runs first, so a capsule the cluster rejects changes no PVC.
+	deletedPVCs := &pvcplan.Deleted{}
+	if ins.ExpandPVCs || ins.RecreatePVCs {
+		deploySteps = append(deploySteps, steps.ReconcileConsensusPVCs(ins, inputs.Common.Force,
+			consensusPVCProvider, steps.DefaultCapsuleKubeProvider, deletedPVCs))
+	}
 	deploySteps = append(deploySteps,
-		steps.CreateConsensusCapsule(ins, steps.DefaultCapsuleKubeProvider),
+		steps.CreateConsensusCapsule(ins, steps.DefaultCapsuleKubeProvider, deletedPVCs),
 		// Report the node's current status (non-blocking) so the operator sees the
 		// phase and next step. Install does not wait for Running: a fresh network is
 		// unblocked out-of-band by `consensus network genesis`, and Manual nodes stay
@@ -422,6 +467,7 @@ func buildConsensusNodeManagedSpec(ins models.ConsensusNodeInputs) *state.Consen
 		Volumes:          volumes,
 		HostPathUID:      ins.HostPathUID,
 		HostPathGID:      ins.HostPathGID,
+		StartPolicy:      ins.StartPolicy,
 	}
 }
 

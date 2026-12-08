@@ -933,6 +933,57 @@ func TestRemoveOwnerReference_UpdateFailureIsExternalError(t *testing.T) {
 	}
 }
 
+// deleteOptionsSpy records the options of each PVC delete and returns err.
+func deleteOptionsSpy(c *Client, err error) *[]metav1.DeleteOptions {
+	var got []metav1.DeleteOptions
+	c.Dyn.(*dynamicfake.FakeDynamicClient).PrependReactor("delete", "persistentvolumeclaims", func(a k8stesting.Action) (bool, runtime.Object, error) {
+		got = append(got, a.(k8stesting.DeleteActionImpl).DeleteOptions)
+		return true, nil, err
+	})
+	return &got
+}
+
+func TestDeletePVCWithUID_SendsUIDPrecondition(t *testing.T) {
+	c := newFakeClient(t, coreOnlyAPIResources(), newOwnedPVC("ns", "data"))
+	got := deleteOptionsSpy(c, nil)
+
+	if err := c.DeletePVCWithUID(context.Background(), "ns", "data", "uid-1"); err != nil {
+		t.Fatalf("DeletePVCWithUID returned an error: %v", err)
+	}
+	if len(*got) != 1 || (*got)[0].Preconditions == nil || string(*(*got)[0].Preconditions.UID) != "uid-1" {
+		t.Fatalf("expected a UID precondition uid-1, got %+v", *got)
+	}
+}
+
+func TestDeletePVC_SendsNoPrecondition(t *testing.T) {
+	c := newFakeClient(t, coreOnlyAPIResources(), newOwnedPVC("ns", "data"))
+	got := deleteOptionsSpy(c, nil)
+
+	if err := c.DeletePVC(context.Background(), "ns", "data"); err != nil {
+		t.Fatalf("DeletePVC returned an error: %v", err)
+	}
+	if len(*got) != 1 || (*got)[0].Preconditions != nil {
+		t.Fatalf("expected no precondition, got %+v", *got)
+	}
+}
+
+func TestDeletePVCWithUID_UIDConflictKeepsPVC(t *testing.T) {
+	c := newFakeClient(t, coreOnlyAPIResources(), newOwnedPVC("ns", "data"))
+	deleteOptionsSpy(c, kerrors.NewConflict(schema.GroupResource{Resource: "persistentvolumeclaims"}, "data", errors.New("precondition failed: UID")))
+
+	err := c.DeletePVCWithUID(context.Background(), "ns", "data", "uid-1")
+	if !errorx.IsOfType(err, ErrPVCReplaced) || !errorx.IsOfType(err, errorx.IllegalState) {
+		t.Fatalf("expected ErrPVCReplaced (an IllegalState), got %v", err)
+	}
+}
+
+func TestDeletePVCWithUID_MissingPVCIsNotAnError(t *testing.T) {
+	c := newFakeClient(t, coreOnlyAPIResources())
+	if err := c.DeletePVCWithUID(context.Background(), "ns", "missing", "uid-1"); err != nil {
+		t.Fatalf("expected nil for a missing PVC, got %v", err)
+	}
+}
+
 // ---------------------------------------------------------------------
 // ListResources and CRDState
 // ---------------------------------------------------------------------

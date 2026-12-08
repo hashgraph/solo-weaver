@@ -4,6 +4,7 @@ package workflows
 
 import (
 	"bufio"
+	"cmp"
 	"context"
 	"fmt"
 	"os"
@@ -11,8 +12,10 @@ import (
 
 	"github.com/automa-saga/automa"
 	"github.com/automa-saga/logx"
+	"github.com/hashgraph/solo-weaver/internal/doctor"
 	"github.com/hashgraph/solo-weaver/internal/network/firewall"
 	"github.com/hashgraph/solo-weaver/internal/workflows/notify"
+	"github.com/hashgraph/solo-weaver/pkg/models"
 	soos "github.com/hashgraph/solo-weaver/pkg/os"
 )
 
@@ -130,24 +133,24 @@ func nftConfFlushesRulesetAt(path string) (bool, bool) {
 
 // nftablesFlushRisk reports whether nftables.service can destroy the weaver
 // tables: it must be enabled at boot or running, and its ruleset must flush.
-// Unknown counts as risky.
-func nftablesFlushRisk(ctx context.Context, probe firewallUnitState, nftFlushes nftFlushState) (string, bool) {
+// Unknown counts as risky. err is the probe's error when systemd could not be queried.
+func nftablesFlushRisk(ctx context.Context, probe firewallUnitState, nftFlushes nftFlushState) (string, bool, error) {
 	enabled, running, err := probe(ctx, nftablesService)
 	if err != nil {
 		logx.As().Debug().Err(err).Str("unit", nftablesService).
 			Msg("could not query systemd for firewall manager state; skipping check")
-		return "", false
+		return "", false, err
 	}
 	if !enabled && !running {
-		return "", false
+		return "", false, nil
 	}
 	if flushes, known := nftFlushes(); known && !flushes {
 		logx.As().Debug().Str("unit", nftablesService).
 			Str("state", describeUnitState(enabled, running)).
 			Msg("nftables.service is present but " + nftablesConfPath + " does not flush the ruleset")
-		return "", false
+		return "", false, nil
 	}
-	return describeUnitState(enabled, running), true
+	return describeUnitState(enabled, running), true, nil
 }
 
 // CheckFirewallManagersStep reports firewall managers running alongside the
@@ -160,6 +163,8 @@ func checkFirewallManagersStep(probe firewallUnitState, ufwEnabled ufwEnabledSta
 	return automa.NewStepBuilder().WithId("validate-firewall-managers").
 		WithExecute(func(ctx context.Context, stp automa.Step) *automa.Report {
 			meta := map[string]string{}
+			var unchecked []string
+			var firstErr error
 
 			for _, unit := range conflictingFirewallManagers {
 				enabled, running, err := probe(ctx, unit)
@@ -167,6 +172,8 @@ func checkFirewallManagersStep(probe firewallUnitState, ufwEnabled ufwEnabledSta
 					// No systemd (e.g. a container); this check is advisory, so skip.
 					logx.As().Debug().Err(err).Str("unit", unit).
 						Msg("could not query systemd for firewall manager state; skipping check")
+					unchecked = append(unchecked, unit)
+					firstErr = cmp.Or(firstErr, err)
 					continue
 				}
 				if !enabled && !running {
@@ -195,7 +202,20 @@ func checkFirewallManagersStep(probe firewallUnitState, ufwEnabled ufwEnabledSta
 						"sudo systemctl disable --now " + unit)
 			}
 
-			if state, risky := nftablesFlushRisk(ctx, probe, nftFlushes); risky {
+			state, risky, err := nftablesFlushRisk(ctx, probe, nftFlushes)
+			if err != nil {
+				unchecked = append(unchecked, nftablesService)
+				firstErr = cmp.Or(firstErr, err)
+			}
+			if len(unchecked) > 0 {
+				logx.As().Warn().Strs("units", unchecked).
+					Msg("could not query systemd for " + strings.Join(unchecked, ", ") +
+						"; the firewall-manager check is incomplete")
+				meta[models.ReportMetaWarning] = "The firewall-manager check is incomplete: could not query systemd for " +
+					strings.Join(unchecked, ", ") + ": " + doctor.OperatorMessage(firstErr) +
+					". Check them: sudo systemctl status " + strings.Join(unchecked, " ")
+			}
+			if risky {
 				meta[nftablesService] = state
 				notify.As().StepDetail(ctx, stp, "detected %s: %s", nftablesService, state)
 

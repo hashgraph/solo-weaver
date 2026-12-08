@@ -11,6 +11,7 @@ import (
 	"github.com/automa-saga/logx"
 	"github.com/hashgraph/solo-weaver/internal/workflows/notify"
 	"github.com/hashgraph/solo-weaver/pkg/os"
+	"github.com/joomcode/errorx"
 )
 
 // SetupSystemdService enables and starts a systemd service by name
@@ -64,11 +65,17 @@ func SetupSystemdService(serviceName string) *automa.StepBuilder {
 			meta[ServiceAlreadyRunning] = strconv.FormatBool(serviceRunning)
 
 			if !serviceRunning {
+				// Set before the restart: a restart that times out leaves its start job
+				// queued, and rollback must still stop the unit to cancel it.
+				stp.State().Local().Set(ServiceStartedByThisStep, true)
 				err = os.RestartService(ctx, serviceName)
 				if err != nil {
+					if os.IsRequestRejected(err) {
+						// systemd refused the restart, so no start job is queued.
+						stp.State().Local().Set(ServiceStartedByThisStep, false)
+					}
 					return automa.FailureReport(stp, automa.WithError(err), automa.WithMetadata(meta))
 				}
-				stp.State().Local().Set(ServiceStartedByThisStep, true)
 				meta[ServiceStartedByThisStep] = "true"
 			}
 
@@ -100,11 +107,11 @@ func SetupSystemdService(serviceName string) *automa.StepBuilder {
 				serviceStartedByThisStep = v
 			}
 
+			// A failed stop, such as a timeout, still disables the unit so it does
+			// not start at boot.
+			var stopErr error
 			if serviceStartedByThisStep {
-				err = os.StopService(ctx, serviceName)
-				if err != nil {
-					return automa.FailureReport(stp, automa.WithError(err))
-				}
+				stopErr = os.StopService(ctx, serviceName)
 			}
 
 			var serviceEnabledByThisStep bool
@@ -115,8 +122,12 @@ func SetupSystemdService(serviceName string) *automa.StepBuilder {
 			if serviceEnabledByThisStep {
 				err = os.DisableService(ctx, serviceName)
 				if err != nil {
-					return automa.FailureReport(stp, automa.WithError(err))
+					return automa.FailureReport(stp, automa.WithError(rollbackError(serviceName, stopErr, err)))
 				}
+			}
+
+			if stopErr != nil {
+				return automa.FailureReport(stp, automa.WithError(stopErr))
 			}
 
 			return automa.SuccessReport(stp)
@@ -153,4 +164,13 @@ func TeardownSystemdService(serviceName string) *automa.StepBuilder {
 
 			return automa.SuccessReport(stp)
 		})
+}
+
+// rollbackError reports a failed disable. After a failed stop it keeps the stop
+// error first, with its reason and hints, and carries the disable error with it.
+func rollbackError(serviceName string, stopErr, disableErr error) error {
+	if stopErr == nil {
+		return disableErr
+	}
+	return errorx.Decorate(stopErr, "failed to roll back %s", serviceName).WithUnderlyingErrors(disableErr)
 }

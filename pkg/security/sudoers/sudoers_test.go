@@ -8,6 +8,8 @@ import (
 	"testing"
 
 	"github.com/hashgraph/solo-weaver/internal/templates"
+	"github.com/hashgraph/solo-weaver/pkg/fsx"
+	"github.com/joomcode/errorx"
 	"github.com/stretchr/testify/require"
 )
 
@@ -101,6 +103,43 @@ func TestWriteEntry_NoTempFileLeft_OnSuccess(t *testing.T) {
 	entries, err := os.ReadDir(tmp)
 	require.NoError(t, err)
 	require.Len(t, entries, 1, "only the final file should remain; temp file must be gone")
+}
+
+// useAtomicWriteFile replaces atomicWriteFile with write. Tests that call it
+// must not run in parallel.
+func useAtomicWriteFile(t *testing.T, write func(string, []byte, os.FileMode) error) {
+	t.Helper()
+	orig := atomicWriteFile
+	t.Cleanup(func() { atomicWriteFile = orig })
+	atomicWriteFile = write
+}
+
+func TestWriteEntry_SyncFailureKeepsItsType(t *testing.T) {
+	dst := filepath.Join(t.TempDir(), "test-sudoers")
+	useAtomicWriteFile(t, func(path string, payload []byte, perm os.FileMode) error {
+		if err := fsx.AtomicWriteFile(path, payload, perm); err != nil {
+			return err
+		}
+		return fsx.FileSyncError.New("failed to fsync directory %s", filepath.Dir(path))
+	})
+
+	err := WriteEntry(dst, []byte("weaver ALL=(root) NOPASSWD: /usr/bin/helm\n"))
+
+	require.True(t, errorx.IsOfType(err, fsx.FileSyncError), "callers can tell the entry was written: %v", err)
+	require.Contains(t, err.Error(), "sudoers entry written at "+dst+" but not synced")
+	_, statErr := os.Stat(dst)
+	require.NoError(t, statErr)
+}
+
+func TestWriteEntry_WriteFailureIsExternal(t *testing.T) {
+	useAtomicWriteFile(t, func(string, []byte, os.FileMode) error {
+		return fsx.FileWriteError.New("no space left on device")
+	})
+
+	err := WriteEntry(filepath.Join(t.TempDir(), "test-sudoers"), []byte("weaver ALL=(root) NOPASSWD: /usr/bin/helm\n"))
+
+	require.True(t, errorx.IsOfType(err, errorx.ExternalError), "%v", err)
+	require.False(t, errorx.IsOfType(err, fsx.FileSyncError))
 }
 
 // ---- Cleanup ----

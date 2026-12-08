@@ -14,6 +14,8 @@ import (
 	"testing"
 
 	"github.com/hashgraph/solo-weaver/internal/kube"
+	"github.com/hashgraph/solo-weaver/pkg/fsx"
+	"github.com/joomcode/errorx"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -363,6 +365,25 @@ func TestExport_RoundTrip(t *testing.T) {
 	got, err := os.ReadFile(filepath.Join(out, FileGossipCertDER))
 	require.NoError(t, err)
 	assert.Equal(t, want, got)
+}
+
+func TestExport_SyncFailureStillWritesTheWholeSet(t *testing.T) {
+	dir := writeGeneratedFolder(t)
+	client := newFakeSecretClient()
+	_, err := Import(context.Background(), client, ImportOptions{Namespace: "ns", NodeId: 2, FromDir: dir})
+	require.NoError(t, err)
+	out := filepath.Join(t.TempDir(), "export")
+	failSyncAfterWriting(t, FileGossipPrivate)
+
+	res, err := Export(context.Background(), client, ExportOptions{Namespace: "ns", NodeId: 2, OutDir: out})
+
+	require.Error(t, err)
+	assert.True(t, errorx.IsOfType(err, fsx.FileSyncError), "got %v", err)
+	require.NotNil(t, res)
+	assert.Len(t, res.Exported, 3)
+	report, verifyErr := VerifyDir(out, Selectors{})
+	require.NoError(t, verifyErr)
+	assert.True(t, report.OK(), "the whole set is in place and matches: %+v", report.Findings)
 }
 
 func TestExport_Idempotent(t *testing.T) {

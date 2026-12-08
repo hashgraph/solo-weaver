@@ -10,7 +10,7 @@ Every `solo-provisioner` command, by stack.
 | `kube cluster` | [below](#kubernetes-cluster) | The Kubernetes stack underneath everything |
 | `teleport` | [below](#teleport) | Secure SSH and kubectl access |
 | `daemon service` | [below](#daemon-service) | The `solo-provisioner-daemon` systemd service |
-| `consensus node` | [below](#consensus-node) | Install and uninstall a consensus node (experimental) |
+| `consensus node` | [below](#consensus-node) | Install, uninstall, start and stop a consensus node (experimental) |
 | `consensus migration soak` | [below](#consensus-migration-soak) | Consensus-node migration soak watcher |
 | `diagnose logs` | [below](#diagnose-logs) | Read, follow and filter the CLI and daemon logs |
 | `feature-gate` | [below](#utilities) | List feature gates and their maturity |
@@ -104,8 +104,10 @@ sudo solo-provisioner daemon service check          # alias: status
 sudo solo-provisioner daemon service start|stop
 
 # CONSENSUS NODE (experimental: needs --experimental)
-sudo solo-provisioner consensus node install   --experimental --namespace=<ns> --node-id=<id> --profile=<profile> [--deployment-package-dir=<dir>]
+sudo solo-provisioner consensus node install   --experimental --namespace=<ns> --node-id=<id> --profile=<profile> [--deployment-package-dir=<dir>] [--start-policy=Auto|Manual]
 sudo solo-provisioner consensus node uninstall --experimental --namespace=<ns> --node-id=<id> [--force]
+sudo solo-provisioner consensus node start     --experimental --namespace=<ns> --node-id=<id> [--ready-timeout=<duration>]
+sudo solo-provisioner consensus node stop      --experimental --namespace=<ns> --node-id=<id> [--ready-timeout=<duration>]
 
 # CONSENSUS MIGRATION SOAK
 sudo solo-provisioner consensus migration soak start  --node-id=<id> --cutover-ts=<RFC-3339> --migration-plan=<path>
@@ -335,7 +337,6 @@ downloads cache.
 
 ```bash
 sudo solo-provisioner kube cluster uninstall
-sudo solo-provisioner kube cluster uninstall --continue-on-error
 ```
 
 > **Every running workload stops.** This includes the block node.
@@ -345,9 +346,30 @@ It also deletes everything under `/opt/solo/weaver/state/` except `action_histor
 once with `<record> is being modified (held by pid N)`, before tearing anything down. Re-run it
 once that command finishes.
 
+It resets the cluster with `kubeadm reset` before anything else, and refuses before tearing anything
+down when that reset cannot run: kubeadm fails verification or cannot be verified, or kubeadm is
+missing from `/opt/solo/weaver/sandbox/bin` or CRI-O is not running while a control plane is still
+on the host. A control plane is `admin.conf` or a control-plane static pod manifest under
+`/etc/kubernetes` or its sandbox copy `/opt/solo/weaver/sandbox/etc/kubernetes`, or a running
+`kube-apiserver`, `etcd`, `kube-controller-manager` or `kube-scheduler` process; one that cannot be
+checked counts as present. The refusal holds with `--force` and with `--continue-on-error`, so no
+flag tears down a cluster whose reset cannot run. The error names the files and processes it found
+and how to fix it (put kubeadm back, start CRI-O, or reboot the host when only processes are left);
+do that, then re-run the uninstall. When kubeadm is missing and no control plane is left, the reset
+is skipped and the teardown goes on.
+
+A `kubeadm reset` that runs and fails, or that exits 0 but leaves a control-plane process running,
+also stops the uninstall before the teardown, in every error mode, and is recorded as a failed
+uninstall. kubeadm may already have deleted etcd's data by then; its output is in
+`/opt/solo/weaver/logs/kubeadm-reset.log`. The error says what to do: free a busy mount under
+`/var/lib/kubelet`, or reboot the host to stop processes left running, then re-run the uninstall.
+The process check goes by name, so another Kubernetes or etcd running on the same host counts too;
+stop it before uninstalling.
+
 The action history survives the uninstall and gains one `uninstall` / `cluster` entry naming
-every state file it removed, even when the uninstall fails. A later `kube cluster install` on
-the host appends to the same history. See [Action history](../dev/action-history.md).
+every state file it removed, even when the uninstall fails. An uninstall refused before the
+teardown starts, by a held lock or a reset that cannot run, changed nothing and records
+nothing. A later `kube cluster install` on the host appends to the same history. See [Action history](../dev/action-history.md).
 
 ---
 
@@ -504,19 +526,29 @@ sudo solo-provisioner daemon service install --from-config=/path/to/daemon.yaml
 | `--cn-node-id` | Hedera node identifier for the consensus node, e.g. `0.0.3` | prompted |
 | `--cn-orbit` (alias `--cn-namespace`) | Namespace where consensus-node `NetworkUpgradeExecute` CRs are watched — the orbit *is* the namespace | prompted |
 | `--cn-upgrade-dir` | Consensus-node upgrade staging directory | `/opt/hgcapp/services-hedera/HapiApp2.0/data/upgrade/current` |
-| `--bn-orbit` (alias `--bn-namespace`) | Namespace for the block-node component *(supported in a future release)* | prompted |
+| `--bn-orbit` (alias `--bn-namespace`) | Kubernetes namespace (orbit) for the block-node component | prompted |
 | `--from-config` | Path to an existing `daemon.yaml` to copy to `/opt/solo/weaver/config/daemon.yaml` | none |
 
 **How config bootstrap works:**
 
-- If `daemon.yaml` already exists, its values are used.
+- If `daemon.yaml` already exists, its values are kept and the command does not prompt.
 - Individual fields can still be overridden with the component-scoped flags above.
-- In interactive mode the prompts are pre-filled with existing values, so pressing Enter keeps
-  them.
+- If a component named in `--components` is missing from `daemon.yaml` or would not run (disabled,
+  or with no monitor turned on), install stops before changing anything and prints how to fix it.
+  It never adds or re-enables a component in an existing `daemon.yaml`. The `block node` commands
+  write the block-node component from the block node's traffic-shaping setting, so for
+  `block-node` the fix is `block node reconfigure --traffic-shaping-enabled`, or `block node install
+  --traffic-shaping-enabled` when the block node is not installed, after `daemon service stop` if
+  the daemon is running (and `daemon service start` if that command then fails). For
+  `consensus-node` it is an edit to `daemon.yaml`, which the error spells out.
+- An unknown name in `--components` fails the command.
+- With `--from-config`, the file is checked before it is copied into place: it must exist and load, and
+  when `--components` is also given it must enable those components. A source that is not a regular
+  file, such as a pipe, can be read only once, so it is copied unchecked.
 
-**Adding or removing a component:** run `daemon service uninstall` first, then re-run
-`install` with the new `--components` list. At least one component must be selected — RBAC and
-kubeconfigs are only provisioned for the components you choose.
+**Removing a component:** run `daemon service uninstall` first, then re-run `install` with the
+new `--components` list. At least one component must be selected — RBAC and kubeconfigs are only
+provisioned for the components you choose.
 
 ### Check, start, stop, uninstall
 
@@ -572,6 +604,135 @@ sudo solo-provisioner consensus node install --experimental --namespace hiero-ne
 > `kubectl get storageclass`. Preflight stops the install if a named StorageClass is missing, or if
 > a volume needs the default and none exists. `--force` changes this to a warning.
 
+### Install over kept PVCs
+
+`consensus node uninstall` keeps the node's PVCs. A later install with the same namespace and node
+ID finds them by name (`<orbit>-consensus-<node-id>-<volume>`). The solo-operator uses an existing
+PVC as it is and never changes it. Before the install changes the cluster, the
+`precheck-consensus-pvcs` step compares each existing PVC with the requested volume settings:
+
+| Requested backing | Existing PVC | Result |
+|---|---|---|
+| any | none | The check passes (fresh install). |
+| `pvc`, same size, storage class and access mode | yes | The check passes. The node uses the PVC and its data. |
+| `pvc`, different size, storage class or access mode | yes | The install stops. `--force` uses the PVC as it is, and the requested settings have no effect. |
+| `emptydir` or `hostpath` | yes | In a terminal, the install names each PVC and asks `Install consensus node <id> without the data in its kept PVCs?`. `Yes` installs without the data and keeps the PVC. `No` (the default) stops. `--force`, `--non-interactive` or `--output=json` install without the data, keep the PVC and show a warning. With no terminal and none of these flags, the install stops. |
+
+The check compares sizes as quantities, so `1Ti` and `1024Gi` are equal. If you do not set a
+storage class, the check accepts the class that the cluster gave the PVC. The error names each PVC
+and gives the commands to continue:
+
+- To keep a PVC, install again with its current values, for example `--volume name=saved,size=500Gi`.
+- To make a PVC larger, pass `--expand-pvcs`.
+- To start with a new PVC, or to remove a PVC that the node will not mount, pass `--recreate-pvcs`.
+
+```bash
+# Grow the kept saved PVC from 500Gi to 1Ti; the data is kept
+sudo solo-provisioner consensus node install --experimental --namespace hiero-network-1 --node-id 0 \
+  --volume name=saved,type=pvc,size=1Ti --expand-pvcs
+
+# Delete the kept PVCs that differ or will not be mounted; their data is lost
+sudo solo-provisioner consensus node install --experimental --namespace hiero-network-1 --node-id 0 \
+  --volume name=saved,type=pvc,storageClass=fast-ssd --recreate-pvcs
+```
+
+| Flag | What it does |
+|---|---|
+| `--expand-pvcs` | Grow a kept PVC that is smaller than the requested size; size must be the only difference, the PVC must be Bound and its StorageClass must allow volume expansion. A PVC that solo-operator did not create for this node needs --force. The data is kept |
+| `--recreate-pvcs` | Delete each kept PVC that differs from the requested volume settings (the operator then creates it again) or that this install will not mount (emptydir/hostpath). DELETES THE DATA in those PVCs. The node must be uninstalled. A PVC that solo-operator did not create for this node needs --force. Asks for confirmation; without a prompt (--non-interactive, --output=json or no terminal), needs --force |
+
+The flags follow these rules:
+
+- `--expand-pvcs` covers only a larger size. A smaller size, or a different storage class or access
+  mode, needs `--recreate-pvcs`. If you pass both flags, `--expand-pvcs` takes the PVCs that it can
+  grow, and `--recreate-pvcs` takes the others.
+- If a PVC cannot grow (it is not Bound, it has no StorageClass, or its StorageClass does not allow
+  expansion), the install stops. It never deletes that PVC instead.
+- `--recreate-pvcs` deletes only the PVCs that differ or that the node will not mount. It keeps the
+  PVCs that match. For an `emptydir` or `hostpath` volume, it only deletes the PVC.
+- `--recreate-pvcs` stops if the node is still installed, because its pod uses the PVCs. Run
+  `consensus node uninstall` first.
+- Without `--force`, `--expand-pvcs` and `--recreate-pvcs` change only the PVCs that solo-operator
+  created for this node. Such a PVC has the labels `app.kubernetes.io/managed-by=solo-operator`,
+  `operator.solo.hiero.org/orbit=<orbit>`, `operator.solo.hiero.org/node-id=<id>` and
+  `volume-type=<volume>`. If a PVC that a flag would change does not have these labels (for example,
+  you or another tool created it), the install stops before the prompt and changes no PVC. To see
+  the labels, run `kubectl -n <namespace> get pvc --show-labels`. If the PVC is for this node, run
+  install again with `--force`. The install then changes the PVC and the summary shows a warning.
+  `--force` also skips the delete prompt.
+- The flags never change a PVC whose UID, size or access modes cannot be read. If
+  `--recreate-pvcs` would delete such a PVC, or `--expand-pvcs` would grow it, the install stops
+  and changes no PVC, also with `--force`. In all other cases, the install handles such a PVC as
+  before.
+- If the install mounts a kept PVC that solo-operator did not create for this node, the summary
+  shows a warning. The install continues.
+- `--recreate-pvcs` names each PVC that it will delete, with its size, and asks for confirmation. If
+  no PVC will be deleted, it does not ask. `--force` skips the prompt and deletes the PVCs. With
+  `--non-interactive`, `--output=json` or no terminal (for example cron, CI, `ssh` without `-t`, or
+  input from a pipe), there is no prompt, and only `--force` allows the delete. Without `--force`,
+  the install stops before it changes anything, and the error names the PVCs. A pipe on the output,
+  such as `| tee install.log`, keeps the prompt, because the prompt reads stdin and writes to stderr.
+  If stderr also goes to a pipe or a file (`2>&1 | tee` or `> install.log 2>&1`), there is no prompt.
+- The install deletes only the PVCs that you confirmed. If a PVC that will be deleted is not in the
+  list that you confirmed (it was created or created again after the prompt), the install stops
+  and changes no PVC. Run install again to confirm the new list. If the node is still installed, or
+  a PVC cannot grow, the install stops before the prompt.
+- The summary at the end of the install names each PVC that `--expand-pvcs` expanded or
+  `--recreate-pvcs` deleted. If the install fails, the summary names the PVCs that were deleted
+  before the failure. If a delete fails, the summary also names that PVC and each PVC that the
+  install kept.
+- A flag wins over `--force` for the PVCs that it covers.
+- The `precheck-consensus-pvcs` step only checks the PVCs. The `reconcile-consensus-pvcs` step
+  changes them, directly before the ConsensusCapsule is created.
+- Before the first change, the `reconcile-consensus-pvcs` step sends the ConsensusCapsule to the
+  cluster as a server-side dry-run. If the cluster rejects the capsule (admission, RBAC or schema),
+  the install stops with the rejection message and changes no PVC.
+- The install tries the capsule apply again, up to 4 times in total, if the API server or the
+  network fails for a short time. It does not try again after a rejection.
+- If the capsule apply still fails after `--recreate-pvcs` deleted PVCs (for example, the API server
+  is not available), the data in those PVCs is gone and no node is installed. The error and the
+  summary name the deleted PVCs. Fix the cause and run the same install command again. The deleted
+  PVCs no longer exist, so the install creates new ones.
+
+> **Data loss.** `--recreate-pvcs` deletes PVC data, and `--rollback-on-error` cannot restore it. An
+> expanded PVC cannot become smaller again. If the PersistentVolume reclaim policy is `Retain`, the
+> old PersistentVolume stays `Released` and the new PVC gets a new PersistentVolume.
+>
+> The new size of an expanded PVC can show in `status.capacity` only after the node pod mounts the
+> volume. The install does not wait for it. If a later install finds a mounted PVC whose
+> `status.capacity` is smaller than its requested size, the summary shows a warning that the
+> expansion is not finished, with a `kubectl describe pvc` command.
+
+### Start policy
+
+`--start-policy` sets `spec.startPolicy` on the node's ConsensusCapsule. It tells when the consensus
+process starts:
+
+| Value | Effect |
+|---|---|
+| `Auto` | The process starts when the pod boots, after the network genesis. |
+| `Manual` | The process stays stopped until you run `consensus node start`. |
+
+Install does not set `spec.desiredRunState`. That field belongs to `consensus node start` and
+`consensus node stop` (see [Start and stop](#start-and-stop)). An interactive install does not prompt
+for the start policy. If the node stays stopped after install, the next steps show the
+`consensus node start` command.
+
+`--start-policy Manual` does not stop a node that `consensus node start` started. Its
+`desiredRunState` stays `Running`. To hold that node stopped, run `consensus node stop`.
+
+If you do not give `--start-policy`, a new node gets `Auto`. `install --force` on an installed node
+keeps the current policy of that node, so a `Manual` node stays `Manual`. To change the policy, give
+the flag. Install never changes a value that `consensus node start` or `stop` set.
+
+```bash
+# Install node 0 and keep it stopped, then start it after the network genesis
+sudo solo-provisioner consensus node install --experimental --namespace hiero-network-1 --node-id 0 \
+  --profile local --deployment-package-dir ./pkg --start-policy Manual
+sudo solo-provisioner consensus network genesis --experimental --namespace hiero-network-1
+sudo solo-provisioner consensus node start --experimental --namespace hiero-network-1 --node-id 0
+```
+
 ### Uninstall
 
 `consensus node uninstall` removes one node:
@@ -608,6 +769,58 @@ flags skip the confirmation prompt.
 > **The node stops.** Deleting the ConsensusCapsule removes the node's pod. The Secrets, PVC data
 > and hostPath data stay. To remove them, delete them manually. emptyDir data (the default volume
 > type) is deleted with the pod.
+
+### Start and stop
+
+`consensus node start` and `consensus node stop` start and stop the consensus process of an
+installed node. The pod and its sidecars stay up. The commands do not start or stop the process
+themselves. They set `spec.desiredRunState` on the node's ConsensusCapsule, and the solo-operator
+starts or stops the process:
+
+| Command | `spec.desiredRunState` | The command waits until |
+|---|---|---|
+| `start` | `Running` | the capsule phase is `Running` or `Active` |
+| `stop` | `Stopped` | `status.runState` and the capsule phase are `Stopped` |
+
+Each command does these steps:
+
+1. It makes sure that the node is installed. `start` also makes sure that the node is not offline
+   (`spec.offline`) and that the namespace has a network genesis (the `genesis-config` ConfigMap).
+2. It sets `spec.desiredRunState` with server-side apply, under its own field manager
+   `solo-weaver-runstate`. The apply sends only this field, so it does not change the rest of the
+   capsule. A later `consensus node install --force` keeps the value.
+3. It waits until the solo-operator has read the change (`status.observedGeneration`) and acted on
+   it, then it shows the phase and the run state. If the phase becomes `Failed`, the command fails
+   immediately.
+
+The commands work for both start policies (`Auto` and `Manual`). The value stays on the capsule. If
+the pod of a stopped `Auto` node restarts, the process starts at boot, and then the solo-operator stops
+it again. `consensus network genesis` does not wait for a node that is stopped.
+
+When the value is already correct, the command changes nothing and succeeds. `stop` before the
+network genesis, or on an offline node, sets the value and does not wait, because no process runs.
+
+```bash
+# Stop node 0, then start it again
+sudo solo-provisioner consensus node stop  --experimental --namespace hiero-network-1 --node-id 0
+sudo solo-provisioner consensus node start --experimental --namespace hiero-network-1 --node-id 0
+
+# Set the value and do not wait
+sudo solo-provisioner consensus node stop --experimental --namespace hiero-network-1 --node-id 0 --ready-timeout 0
+```
+
+| Flag | Required | What it does |
+|---|---|---|
+| `--node-id` | yes | Consensus node ID (0-based). |
+| `--namespace` (alias `--orbit`) | no | Kubernetes namespace (also used as the Orbit CR name). Default `hiero-network-1`. |
+| `--ready-timeout` (`start`) | no | How long to wait for the node to reach phase Running or Active (0 disables the wait). Default `5m`. |
+| `--ready-timeout` (`stop`) | no | How long to wait for the operator to stop the consensus process (0 disables the wait). Default `5m`. |
+
+If the wait times out, `spec.desiredRunState` stays set and the solo-operator continues to act on
+it. Examine the capsule with `kubectl -n <ns> get consensuscapsule <name> -o yaml`.
+
+If a `stop` timed out because the consensus process did not stop (phase still `Active`), a
+later `start` succeeds immediately. The phase `Active` comes from the process that did not stop.
 
 ---
 

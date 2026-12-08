@@ -26,6 +26,17 @@ Flags on this page work on every `solo-provisioner` command.
 > [`eso operator uninstall`](../commands/alloy.md#eso-operator-uninstall). Recovering from one
 > takes the install's own `--recover-partial-uninstall` flag, not `--force`.
 
+> `consensus node install` stops when a kept PVC differs from the requested volume settings. When
+> it will not mount a kept PVC, it asks for confirmation in a terminal. `--force` skips the stop and
+> the question. `--non-interactive` and `--output=json` skip only the question, and install without
+> the data of that PVC. The `--recreate-pvcs` delete needs a confirmed prompt or `--force`. With
+> `--non-interactive`, `--output=json` or no terminal on stdin or stderr, there is no prompt, so the
+> install stops before it deletes a PVC, unless `--force` is set. A confirmation covers only the PVCs
+> that the prompt named. If other PVCs are found after the prompt, the install stops.
+> `--force` also lets `--expand-pvcs` and `--recreate-pvcs` change a PVC that solo-operator did not
+> create for this node. Without `--force`, the install stops before it changes such a PVC. See
+> [Install over kept PVCs](../commands/README.md#install-over-kept-pvcs).
+
 > `--profile` is **not** a global flag. It lives on the command stacks that need it —
 > `block node …` and `alloy cluster install`. `kube cluster install` does not take one.
 > See [Deployment profiles](deployment-profiles.md).
@@ -61,8 +72,11 @@ Flags on this page work on every `solo-provisioner` command.
   `kubectl -o json` and `terraform -json`.
 - Human-facing error panels also go to **stderr**, so the stdout JSON stays clean.
 
-Either way, the workflow report file (`setup_report_<timestamp>.yaml`) is written. Its path
-shows up in the `report_path=…` log field and in the JSON summary object.
+A command whose workflow runs writes the workflow report file (`setup_report_<timestamp>.yaml`)
+either way; its path shows up in the `report_path=…` log field and in the JSON summary object.
+A command that stops before its workflow starts — bad input, a lock another command holds, the
+drift guard, an uninstall whose reset cannot run — writes neither: the error panel goes to
+stderr and the exit code is non-zero.
 
 ## Error-handling flags
 

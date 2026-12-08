@@ -15,6 +15,7 @@ import (
 
 	"github.com/hashgraph/solo-weaver/internal/templates"
 	"github.com/hashgraph/solo-weaver/internal/tomlx"
+	"github.com/hashgraph/solo-weaver/pkg/fsx"
 	"github.com/hashgraph/solo-weaver/pkg/hardware"
 	"github.com/hashgraph/solo-weaver/pkg/models"
 	"github.com/joomcode/errorx"
@@ -618,9 +619,9 @@ func getSystemCrioServiceDropInDir() string {
 	return path.Join(userSystemdDir, CrioServiceDropInDir)
 }
 
-// getSandboxCrioSocketPath returns the cri-o API socket path inside the sandbox.
+// SandboxCrioSocketPath returns the cri-o API socket path inside the sandbox.
 // The socket-bridge drop-in and EnsureCrioSocketSymlink both target this path.
-func getSandboxCrioSocketPath() string {
+func SandboxCrioSocketPath() string {
 	return filepath.Join(models.Paths().SandboxDir, "var/run/crio/crio.sock")
 }
 
@@ -735,7 +736,7 @@ func EnsureCrioSocketSymlink() error {
 	if err := os.Remove(defaultCrioSocketPath); err != nil && !os.IsNotExist(err) {
 		return errorx.IllegalState.Wrap(err, "failed to remove existing %s", defaultCrioSocketPath)
 	}
-	if err := os.Symlink(getSandboxCrioSocketPath(), defaultCrioSocketPath); err != nil {
+	if err := os.Symlink(SandboxCrioSocketPath(), defaultCrioSocketPath); err != nil {
 		return errorx.IllegalState.Wrap(err, "failed to create %s symlink", defaultCrioSocketPath)
 	}
 	return nil
@@ -753,7 +754,7 @@ func EnsureCrioSocketSymlink() error {
 // reboot) and removes it on stop. See https://github.com/hashgraph/solo-weaver/issues/22.
 func (ci *crioInstaller) generateExpectedCrioSocketDropIn() (string, error) {
 	content, err := templates.Render(crioSocketDropInTemplate, struct{ SandboxSocket string }{
-		SandboxSocket: getSandboxCrioSocketPath(),
+		SandboxSocket: SandboxCrioSocketPath(),
 	})
 	if err != nil {
 		return "", errorx.IllegalState.Wrap(err, "failed to render crio socket drop-in template")
@@ -781,7 +782,13 @@ func (ci *crioInstaller) configureCrioSocketDropIn() error {
 	}
 	dropInPath := getCrioSocketDropInPath()
 	if err := ci.fileManager.AtomicWriteFile(dropInPath, []byte(dropInContent), models.DefaultFilePerm); err != nil {
-		return errorx.IllegalState.Wrap(err, "failed to write crio socket drop-in at %s", dropInPath)
+		if !errorx.IsOfType(err, fsx.FileSyncError) {
+			return errorx.IllegalState.Wrap(err, "failed to write crio socket drop-in at %s", dropInPath)
+		}
+		// The drop-in is in place; only its directory sync failed. Configure's
+		// callers treat any error as "not configured", so this only warns.
+		logx.As().Warn().Err(err).Str("dir", dropInDir).
+			Msgf("cri-o socket-bridge drop-in written but not synced to disk; check the disk (dmesg | tail), then run 'sudo sync %s'", dropInDir)
 	}
 
 	// Create the host drop-in directory and symlink the drop-in file into it

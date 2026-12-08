@@ -12,7 +12,10 @@ import (
 	"runtime"
 	"testing"
 
+	"github.com/hashgraph/solo-weaver/pkg/fsx"
+	"github.com/hashgraph/solo-weaver/pkg/models"
 	"github.com/hashgraph/solo-weaver/pkg/software"
+	"github.com/joomcode/errorx"
 	"github.com/stretchr/testify/require"
 )
 
@@ -173,4 +176,74 @@ func TestSameFile(t *testing.T) {
 	link := filepath.Join(dir, "link")
 	require.NoError(t, os.Symlink(a, link))
 	require.True(t, sameFile(a, link), "a symlink to the source is the same file")
+}
+
+func TestCopyBinaryAtomic_SyncFailureLeavesTheBinaryInPlace(t *testing.T) {
+	dir := t.TempDir()
+	src := filepath.Join(dir, "src")
+	require.NoError(t, os.WriteFile(src, []byte("new-binary"), 0o755))
+	dstDir := filepath.Join(dir, "bin")
+	dst := filepath.Join(dstDir, "dst")
+	synced := failDirSyncs(t, dstDir)
+
+	err := copyBinaryAtomic(src, dst)
+
+	require.True(t, errorx.IsOfType(err, fsx.FileSyncError), "got %v", err)
+	require.Equal(t, []string{dstDir}, *synced)
+	got, readErr := os.ReadFile(dst)
+	require.NoError(t, readErr)
+	require.Equal(t, "new-binary", string(got))
+}
+
+// withColocatedDaemon points executable at a build dir holding a CLI and a
+// daemon binary. Tests that call it must not run in parallel.
+func withColocatedDaemon(t *testing.T) {
+	t.Helper()
+	buildDir := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(buildDir, weaverBinaryName), []byte("cli"), 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(buildDir, software.DaemonBinaryName), []byte("daemon"), 0o755))
+	origExecutable := executable
+	t.Cleanup(func() { executable = origExecutable })
+	executable = func() (string, error) { return filepath.Join(buildDir, weaverBinaryName), nil }
+}
+
+func TestInstallColocatedDaemonBinary_SyncFailureWarnsWithTheBinaryInPlace(t *testing.T) {
+	withColocatedDaemon(t)
+
+	binDir := filepath.Join(t.TempDir(), "bin")
+	synced := failDirSyncs(t, binDir)
+
+	step, err := InstallColocatedDaemonBinary(binDir).Build()
+	require.NoError(t, err)
+	report := step.Execute(context.Background())
+
+	require.NoError(t, report.Error)
+	got, err := os.ReadFile(filepath.Join(binDir, software.DaemonBinaryName))
+	require.NoError(t, err)
+	require.Equal(t, "daemon", string(got))
+	require.Equal(t, []string{binDir, filepath.Dir(binDir)}, *synced)
+	require.Equal(t,
+		"solo-provisioner-daemon was installed in "+binDir+" but not synced to disk; see the log for the error. Check the disk (dmesg | tail), then re-run 'sudo solo-provisioner install'.",
+		report.Metadata[models.ReportMetaWarning])
+}
+
+// A copy that fails before the rename installed nothing: no warning claims it
+// did, and there is nothing for the parent sync to persist.
+func TestInstallColocatedDaemonBinary_CopyFailureNeitherWarnsNorSyncs(t *testing.T) {
+	withColocatedDaemon(t)
+	// A regular file where binDir should be makes MkdirAll fail.
+	binDir := filepath.Join(t.TempDir(), "bin")
+	require.NoError(t, os.WriteFile(binDir, []byte("not a dir"), 0o644))
+	synced := failDirSyncs(t)
+
+	step, err := InstallColocatedDaemonBinary(binDir).Build()
+	require.NoError(t, err)
+	report := step.Execute(context.Background())
+
+	require.NoError(t, report.Error, "the co-located install never fails the self-install")
+	require.Empty(t, report.Metadata[models.ReportMetaWarning])
+	require.Empty(t, *synced)
+	got, err := os.ReadFile(binDir)
+	require.NoError(t, err)
+	require.Equal(t, "not a dir", string(got))
 }

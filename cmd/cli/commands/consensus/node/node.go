@@ -25,6 +25,7 @@ var (
 	flagAdminKeySecret    string
 	flagImagePullSecret   []string
 	flagRegistryStrategy  string
+	flagStartPolicy       string
 	flagProfile           string
 	flagContainerName     string
 	flagJavaHeapMin       string
@@ -37,6 +38,10 @@ var (
 	flagProvisionerDaemon bool
 
 	flagAllowGenesisAdminKey bool
+
+	// Kept-PVC actions on install.
+	flagExpandPVCs   bool
+	flagRecreatePVCs bool
 
 	// Volume backing configuration.
 	flagDefaultVolumeType      string
@@ -66,6 +71,8 @@ func init() {
 	nodeCmd.PersistentFlags().Int64Var(&flagNodeId, "node-id", 0, "Consensus node ID (0-based)")
 	nodeCmd.AddCommand(installCmd)
 	nodeCmd.AddCommand(uninstallCmd)
+	nodeCmd.AddCommand(startCmd)
+	nodeCmd.AddCommand(stopCmd)
 }
 
 // GetCmd returns the consensus node command group.

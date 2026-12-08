@@ -17,22 +17,22 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// TestPrintStateWarnings_OneLinePerWarning: human output is one marked line per
+// TestPrintWarnings_OneLinePerWarning: human output is one marked line per
 // warning; --output=json gives one NDJSON warn record per warning, so a reader
 // of the JSON stream can parse every line.
-func TestPrintStateWarnings_OneLinePerWarning(t *testing.T) {
+func TestPrintWarnings_OneLinePerWarning(t *testing.T) {
 	orig := OutputFormat
 	t.Cleanup(func() { OutputFormat = orig })
 	warnings := []string{"The provisioner version was not recorded: disk full.", `quote " inside`}
 
 	OutputFormat = "text"
 	var human bytes.Buffer
-	PrintStateWarnings(&human, warnings)
+	PrintWarnings(&human, warnings)
 	require.Equal(t, "⚠ "+warnings[0]+"\n⚠ "+warnings[1]+"\n", human.String())
 
 	OutputFormat = "json"
 	var machine bytes.Buffer
-	PrintStateWarnings(&machine, warnings)
+	PrintWarnings(&machine, warnings)
 	lines := strings.Split(strings.TrimSuffix(machine.String(), "\n"), "\n")
 	require.Len(t, lines, 2)
 	for i, line := range lines {
@@ -42,7 +42,7 @@ func TestPrintStateWarnings_OneLinePerWarning(t *testing.T) {
 	}
 
 	var none bytes.Buffer
-	PrintStateWarnings(&none, nil)
+	PrintWarnings(&none, nil)
 	require.Empty(t, none.String())
 }
 
@@ -70,11 +70,11 @@ func TestStateWarnings_StartupPassWarningShowsOnce(t *testing.T) {
 	require.NoError(t, finalizeWorkflowReport(r))
 	require.Len(t, ui.CollectWarnings(r), 1)
 	var end bytes.Buffer
-	PrintStateWarnings(&end, state.TakeWarnings())
+	PrintWarnings(&end, state.TakeWarnings())
 	require.Empty(t, end.String())
 
 	// No workflow ran: the end prints it, once.
 	require.NoError(t, state.RecordStartupPass(context.Background(), t.TempDir(), &state.StartupPass{}, failedStamp, noMigrations))
-	PrintStateWarnings(&end, state.TakeWarnings())
+	PrintWarnings(&end, state.TakeWarnings())
 	require.Equal(t, 1, strings.Count(end.String(), "The provisioner version was not recorded"))
 }

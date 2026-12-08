@@ -484,13 +484,46 @@ func (c *Client) DeletePV(ctx context.Context, name string) error {
 // DeletePVC deletes a PersistentVolumeClaim by name and namespace.
 // Returns nil if the PVC doesn't exist.
 func (c *Client) DeletePVC(ctx context.Context, namespace, name string) error {
+	return c.DeletePVCWithUID(ctx, namespace, name, "")
+}
+
+// ErrPVCReplaced is returned when the PVC to delete has a different UID: it was created again.
+var ErrPVCReplaced = errorx.IllegalState.NewSubtype("pvc_replaced")
+
+// DeletePVCWithUID deletes a PVC only if its UID is uid; an empty uid skips the check.
+// A missing PVC is not an error. A PVC with a different UID is kept and returns an error.
+func (c *Client) DeletePVCWithUID(ctx context.Context, namespace, name, uid string) error {
 	gvr := schema.GroupVersionResource{Group: "", Version: "v1", Resource: "persistentvolumeclaims"}
 	policy := metav1.DeletePropagationBackground
-	err := c.Dyn.Resource(gvr).Namespace(namespace).Delete(ctx, name, metav1.DeleteOptions{
-		PropagationPolicy: &policy,
-	})
+	opts := metav1.DeleteOptions{PropagationPolicy: &policy}
+	if uid != "" {
+		u := types.UID(uid)
+		opts.Preconditions = &metav1.Preconditions{UID: &u}
+	}
+	err := c.Dyn.Resource(gvr).Namespace(namespace).Delete(ctx, name, opts)
+	if kerrors.IsConflict(err) {
+		return ErrPVCReplaced.Wrap(err, "PVC %s/%s is not the checked PVC (its UID changed), so it is kept", namespace, name)
+	}
 	if err != nil && !kerrors.IsNotFound(err) {
 		return errorx.InternalError.Wrap(err, "failed to delete PVC %s/%s", namespace, name)
+	}
+	return nil
+}
+
+// ResizePVC sets spec.resources.requests.storage of a PVC to size with a merge patch.
+// Kubernetes allows only a larger size on a bound PVC whose StorageClass allows expansion.
+func (c *Client) ResizePVC(ctx context.Context, namespace, name, size string) error {
+	patch, err := json.Marshal(map[string]interface{}{
+		"spec": map[string]interface{}{
+			"resources": map[string]interface{}{"requests": map[string]interface{}{"storage": size}},
+		},
+	})
+	if err != nil {
+		return errorx.InternalError.Wrap(err, "failed to build resize patch for PVC %s/%s", namespace, name)
+	}
+	gvr := kindToGVR[KindPVC]
+	if _, err := c.Dyn.Resource(gvr).Namespace(namespace).Patch(ctx, name, types.MergePatchType, patch, metav1.PatchOptions{}); err != nil {
+		return errorx.ExternalError.Wrap(err, "failed to resize PVC %s/%s to %s", namespace, name, size)
 	}
 	return nil
 }
@@ -516,10 +549,17 @@ func (c *Client) DeleteStatefulSet(ctx context.Context, namespace, name string) 
 // For cluster-scoped resources, pass empty string for namespace.
 // The apiVersion should be in the format "group/version" (e.g., "external-secrets.io/v1beta1").
 func (c *Client) ResourceExists(ctx context.Context, apiVersion, kind, namespace, name string) (bool, error) {
+	_, found, err := c.GetResource(ctx, apiVersion, kind, namespace, name)
+	return found, err
+}
+
+// GetResource returns a resource, or found=false when it does not exist.
+// For cluster-scoped resources, pass empty string for namespace.
+func (c *Client) GetResource(ctx context.Context, apiVersion, kind, namespace, name string) (*unstructured.Unstructured, bool, error) {
 	gvk := schema.FromAPIVersionAndKind(apiVersion, kind)
 	mapping, err := c.Mapper.RESTMapping(gvk.GroupKind(), gvk.Version)
 	if err != nil {
-		return false, errorx.IllegalArgument.Wrap(err, "failed to get REST mapping for %s", gvk.String())
+		return nil, false, errorx.IllegalArgument.Wrap(err, "failed to get REST mapping for %s", gvk.String())
 	}
 
 	var dr dynamic.ResourceInterface
@@ -532,14 +572,14 @@ func (c *Client) ResourceExists(ctx context.Context, apiVersion, kind, namespace
 		dr = c.Dyn.Resource(mapping.Resource)
 	}
 
-	_, err = dr.Get(ctx, name, metav1.GetOptions{})
+	obj, err := dr.Get(ctx, name, metav1.GetOptions{})
 	if err != nil {
 		if kerrors.IsNotFound(err) {
-			return false, nil
+			return nil, false, nil
 		}
-		return false, errorx.InternalError.Wrap(err, "failed to get %s/%s", kind, name)
+		return nil, false, errorx.InternalError.Wrap(err, "failed to get %s/%s", kind, name)
 	}
-	return true, nil
+	return obj, true, nil
 }
 
 // DeleteResource deletes a resource by apiVersion/kind/namespace/name and reports
@@ -580,8 +620,14 @@ func (c *Client) DeleteResource(ctx context.Context, apiVersion, kind, namespace
 // IsKindNotServed reports whether err comes from a REST mapping of a kind the cluster does not
 // serve (its CRD is absent). It walks errorx causes, which errors.Is cannot see through.
 func IsKindNotServed(err error) bool {
+	return anyInChain(err, meta.IsNoMatchError)
+}
+
+// anyInChain reports whether match is true for err or for one of its causes.
+// It walks errorx causes, which errors.Is and errors.As cannot see through.
+func anyInChain(err error, match func(error) bool) bool {
 	for e := err; e != nil; {
-		if meta.IsNoMatchError(e) {
+		if match(e) {
 			return true
 		}
 		if ex := errorx.Cast(e); ex != nil {
@@ -650,108 +696,43 @@ func (c *Client) RemoveOwnerReference(ctx context.Context, kind ResourceKind, na
 // For cluster-scoped resources, pass empty string for namespace.
 // The apiVersion should be in the format "group/version" (e.g., "external-secrets.io/v1beta1").
 // The fields parameter specifies the path to the nested string (e.g., "spec", "provider", "vault", "server").
-// Returns empty string if the resource doesn't exist or the field is not found.
+// Returns empty string if the resource doesn't exist or the field is not found or not a string.
 func (c *Client) GetResourceNestedString(ctx context.Context, apiVersion, kind, namespace, name string, fields ...string) (string, error) {
-	gvk := schema.FromAPIVersionAndKind(apiVersion, kind)
-	mapping, err := c.Mapper.RESTMapping(gvk.GroupKind(), gvk.Version)
-	if err != nil {
-		return "", errorx.IllegalArgument.Wrap(err, "failed to get REST mapping for %s", gvk.String())
-	}
-
-	var dr dynamic.ResourceInterface
-	if mapping.Scope.Name() == meta.RESTScopeNameNamespace {
-		if namespace == "" {
-			namespace = "default"
-		}
-		dr = c.Dyn.Resource(mapping.Resource).Namespace(namespace)
-	} else {
-		dr = c.Dyn.Resource(mapping.Resource)
-	}
-
-	obj, err := dr.Get(ctx, name, metav1.GetOptions{})
-	if err != nil {
-		if kerrors.IsNotFound(err) {
-			return "", nil
-		}
-		return "", errorx.InternalError.Wrap(err, "failed to get %s/%s", kind, name)
-	}
-
-	value, found, err := unstructured.NestedString(obj.Object, fields...)
+	obj, found, err := c.GetResource(ctx, apiVersion, kind, namespace, name)
 	if err != nil || !found {
-		return "", nil
+		return "", err
 	}
-
+	value, _, _ := unstructured.NestedString(obj.Object, fields...)
 	return value, nil
+}
+
+// getResourceNested reads a typed field of a resource. found is false when the resource or
+// the field is absent; a field of another type is an error.
+func getResourceNested[T any](ctx context.Context, c *Client, read func(map[string]interface{}, ...string) (T, bool, error),
+	apiVersion, kind, namespace, name string, fields ...string) (T, bool, error) {
+	var zero T
+	obj, found, err := c.GetResource(ctx, apiVersion, kind, namespace, name)
+	if err != nil || !found {
+		return zero, false, err
+	}
+	value, found, err := read(obj.Object, fields...)
+	if err != nil {
+		return zero, false, errorx.IllegalFormat.Wrap(err, "failed to read %s of %s/%s", strings.Join(fields, "."), kind, name)
+	}
+	return value, found, nil
 }
 
 // GetResourceNestedInt64 retrieves a nested int64 value from a Kubernetes resource.
 // For cluster-scoped resources, pass empty string for namespace.
-// Returns (0, false, nil) if the resource doesn't exist or the field is not found.
+// Returns (0, false, nil) if the resource or the field is absent, and an error if the field is not an int64.
 func (c *Client) GetResourceNestedInt64(ctx context.Context, apiVersion, kind, namespace, name string, fields ...string) (int64, bool, error) {
-	gvk := schema.FromAPIVersionAndKind(apiVersion, kind)
-	mapping, err := c.Mapper.RESTMapping(gvk.GroupKind(), gvk.Version)
-	if err != nil {
-		return 0, false, errorx.IllegalArgument.Wrap(err, "failed to get REST mapping for %s", gvk.String())
-	}
-
-	var dr dynamic.ResourceInterface
-	if mapping.Scope.Name() == meta.RESTScopeNameNamespace {
-		if namespace == "" {
-			namespace = "default"
-		}
-		dr = c.Dyn.Resource(mapping.Resource).Namespace(namespace)
-	} else {
-		dr = c.Dyn.Resource(mapping.Resource)
-	}
-
-	obj, err := dr.Get(ctx, name, metav1.GetOptions{})
-	if err != nil {
-		if kerrors.IsNotFound(err) {
-			return 0, false, nil
-		}
-		return 0, false, errorx.InternalError.Wrap(err, "failed to get %s/%s", kind, name)
-	}
-
-	value, found, err := unstructured.NestedInt64(obj.Object, fields...)
-	if err != nil || !found {
-		return 0, false, nil
-	}
-
-	return value, true, nil
+	return getResourceNested(ctx, c, unstructured.NestedInt64, apiVersion, kind, namespace, name, fields...)
 }
 
 // GetResourceNestedMap retrieves a nested object (map) from a Kubernetes resource.
-// Returns (nil, false, nil) if the resource or the field is absent.
+// Returns (nil, false, nil) if the resource or the field is absent, and an error if the field is not an object.
 func (c *Client) GetResourceNestedMap(ctx context.Context, apiVersion, kind, namespace, name string, fields ...string) (map[string]interface{}, bool, error) {
-	gvk := schema.FromAPIVersionAndKind(apiVersion, kind)
-	mapping, err := c.Mapper.RESTMapping(gvk.GroupKind(), gvk.Version)
-	if err != nil {
-		return nil, false, errorx.IllegalArgument.Wrap(err, "failed to get REST mapping for %s", gvk.String())
-	}
-
-	var dr dynamic.ResourceInterface
-	if mapping.Scope.Name() == meta.RESTScopeNameNamespace {
-		if namespace == "" {
-			namespace = "default"
-		}
-		dr = c.Dyn.Resource(mapping.Resource).Namespace(namespace)
-	} else {
-		dr = c.Dyn.Resource(mapping.Resource)
-	}
-
-	obj, err := dr.Get(ctx, name, metav1.GetOptions{})
-	if err != nil {
-		if kerrors.IsNotFound(err) {
-			return nil, false, nil
-		}
-		return nil, false, errorx.InternalError.Wrap(err, "failed to get %s/%s", kind, name)
-	}
-
-	m, found, err := unstructured.NestedMap(obj.Object, fields...)
-	if err != nil {
-		return nil, false, errorx.InternalError.Wrap(err, "reading nested field on %s/%s", kind, name)
-	}
-	return m, found, nil
+	return getResourceNested(ctx, c, unstructured.NestedMap, apiVersion, kind, namespace, name, fields...)
 }
 
 // GetSecretKeys returns the keys present in a Kubernetes Secret's data field.

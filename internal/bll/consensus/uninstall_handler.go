@@ -28,7 +28,7 @@ func (h *UninstallHandler) PrepareEffectiveInputs(
 	inputs models.UserInputs[models.ConsensusNodeInputs],
 ) (*models.UserInputs[models.ConsensusNodeInputs], error) {
 	resolved := inputs
-	resolved.Custom.OrbitName = resolved.Custom.Namespace
+	resolved.Custom.OrbitName = models.ConsensusOrbitName(resolved.Custom.Namespace)
 	return &resolved, nil
 }
 

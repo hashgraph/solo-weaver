@@ -96,6 +96,20 @@ func Test_WriteBashCompletionLoader(t *testing.T) {
 	require.NoError(t, writeBashCompletionLoader(mockFsx, "kubectl"))
 }
 
+// A loader renamed into place counts as written even when its directory sync
+// fails: the step and the migration then neither report a failure nor skip the
+// step's rollback.
+func Test_WriteBashCompletionLoader_SyncFailureOnlyWarns(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	mockFsx := fsx.NewMockManager(ctrl)
+	mockFsx.EXPECT().PathExists(bashCompletionPath("kubectl")).Return(nil, false, nil)
+	mockFsx.EXPECT().CreateDirectory(bashCompletionDir, true).Return(nil)
+	mockFsx.EXPECT().AtomicWriteFile(bashCompletionPath("kubectl"), gomock.Any(), gomock.Any()).
+		Return(fsx.FileSyncError.New("failed to fsync directory %s", bashCompletionDir))
+
+	require.NoError(t, writeBashCompletionLoader(mockFsx, "kubectl"))
+}
+
 func Test_WriteBashCompletionLoader_Errors(t *testing.T) {
 	tests := []struct {
 		name    string
@@ -124,7 +138,7 @@ func Test_WriteBashCompletionLoader_Errors(t *testing.T) {
 				m.EXPECT().PathExists(gomock.Any()).Return(nil, false, nil)
 				m.EXPECT().CreateDirectory(bashCompletionDir, true).Return(nil)
 				m.EXPECT().AtomicWriteFile(gomock.Any(), gomock.Any(), gomock.Any()).
-					Return(errors.New("disk full"))
+					Return(fsx.FileWriteError.New("disk full"))
 			},
 		},
 	}

@@ -3,9 +3,14 @@
 package consensus
 
 import (
+	"context"
+	"errors"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/hashgraph/solo-weaver/internal/bll"
+	"github.com/hashgraph/solo-weaver/internal/rsl"
 	"github.com/hashgraph/solo-weaver/pkg/models"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -76,4 +81,98 @@ func TestValidateConsensusNetworkIdentity(t *testing.T) {
 			assert.Contains(t, err.Error(), tt.wantErr)
 		})
 	}
+}
+
+// capsuleNameRecorder records the capsule names that the key lookup reads.
+type capsuleNameRecorder struct {
+	*fakeKeyClient
+	names []string
+}
+
+func (r *capsuleNameRecorder) GetResourceNestedString(ctx context.Context, apiVersion, kind, ns, name string, fields ...string) (string, error) {
+	r.names = append(r.names, name)
+	return r.fakeKeyClient.GetResourceNestedString(ctx, apiVersion, kind, ns, name, fields...)
+}
+
+// #1473: the install handler and the CLI PVC prompts use the same OrbitName.
+func TestInstall_PrepareEffectiveInputs_UsesSharedOrbitName(t *testing.T) {
+	rec := &capsuleNameRecorder{fakeKeyClient: newFakeKeyClient()}
+	orig := newKeyCluster
+	newKeyCluster = func() (keyCluster, error) { return rec, nil }
+	t.Cleanup(func() { newKeyCluster = orig })
+
+	r, err := rsl.NewConsensusNodeRuntimeResolver(models.Config{}, nil, nil, time.Minute)
+	require.NoError(t, err)
+	h, err := NewInstallHandler(bll.BaseHandler[models.ConsensusNodeInputs]{}, r.(*rsl.ConsensusNodeRuntimeResolver))
+	require.NoError(t, err)
+
+	in := models.UserInputs[models.ConsensusNodeInputs]{
+		Custom: models.ConsensusNodeInputs{Namespace: "orbit-ns", NodeId: 3},
+	}
+	_, _ = h.PrepareEffectiveInputs(models.Intent{}, in) // only the capsule lookup matters
+
+	require.NotEmpty(t, rec.names)
+	want := models.ConsensusCapsuleName(models.ConsensusOrbitName("orbit-ns"), 3)
+	for _, n := range rec.names {
+		assert.Equal(t, want, n)
+	}
+}
+
+// startPolicyClient serves only the capsule's spec.startPolicy and the CRD check.
+type startPolicyClient struct {
+	keyCluster
+	live      string
+	err       error
+	reads     int
+	crdAbsent bool
+	crdErr    error
+}
+
+func (c *startPolicyClient) GetResourceNestedString(_ context.Context, _, _, _, _ string, _ ...string) (string, error) {
+	c.reads++
+	return c.live, c.err
+}
+
+func (c *startPolicyClient) CRDExists(_ context.Context, _ string) (bool, error) {
+	return !c.crdAbsent, c.crdErr
+}
+
+func TestResolveStartPolicy(t *testing.T) {
+	for _, tc := range []struct {
+		name, flag, live, want string
+		wantReads              int
+	}{
+		{"flag wins, no read", "Auto", "Manual", "Auto", 0},
+		{"empty keeps live Manual", "", "Manual", "Manual", 1},
+		{"empty on a new node gives Auto", "", "", "Auto", 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := &startPolicyClient{live: tc.live}
+			in := &models.ConsensusNodeInputs{Namespace: "ns", OrbitName: "ns", StartPolicy: tc.flag}
+			require.NoError(t, resolveStartPolicy(context.Background(), c, in))
+			assert.Equal(t, tc.want, in.StartPolicy)
+			assert.Equal(t, tc.wantReads, c.reads)
+		})
+	}
+
+	t.Run("read error fails, so the policy is not reset", func(t *testing.T) {
+		c := &startPolicyClient{err: errors.New("forbidden")}
+		in := &models.ConsensusNodeInputs{Namespace: "ns", OrbitName: "ns"}
+		require.Error(t, resolveStartPolicy(context.Background(), c, in))
+		assert.Empty(t, in.StartPolicy)
+	})
+
+	t.Run("read error with a failed CRD check fails", func(t *testing.T) {
+		c := &startPolicyClient{err: errors.New("forbidden"), crdErr: errors.New("forbidden")}
+		in := &models.ConsensusNodeInputs{Namespace: "ns", OrbitName: "ns"}
+		require.Error(t, resolveStartPolicy(context.Background(), c, in))
+		assert.Empty(t, in.StartPolicy)
+	})
+
+	t.Run("missing CRD gives Auto, so the operator precheck reports it", func(t *testing.T) {
+		c := &startPolicyClient{err: errors.New("no matches for kind"), crdAbsent: true}
+		in := &models.ConsensusNodeInputs{Namespace: "ns", OrbitName: "ns"}
+		require.NoError(t, resolveStartPolicy(context.Background(), c, in))
+		assert.Equal(t, models.StartPolicyAuto, in.StartPolicy)
+	})
 }

@@ -3,11 +3,13 @@
 package node
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/automa-saga/automa"
 	"github.com/automa-saga/errx"
@@ -15,8 +17,11 @@ import (
 	"github.com/hashgraph/solo-weaver/cmd/cli/commands/common"
 	cnbll "github.com/hashgraph/solo-weaver/internal/bll/consensus"
 	cnkeys "github.com/hashgraph/solo-weaver/internal/consensus/keys"
+	"github.com/hashgraph/solo-weaver/internal/consensus/pvcplan"
+	"github.com/hashgraph/solo-weaver/internal/ui"
 	"github.com/hashgraph/solo-weaver/internal/ui/prompt"
 	"github.com/hashgraph/solo-weaver/internal/workflows"
+	"github.com/hashgraph/solo-weaver/internal/workflows/steps"
 	"github.com/hashgraph/solo-weaver/pkg/config"
 	"github.com/hashgraph/solo-weaver/pkg/hardware"
 	"github.com/hashgraph/solo-weaver/pkg/models"
@@ -119,6 +124,12 @@ var installCmd = &cobra.Command{
 				"Pass --registry-selection-strategy Random or Sequential (or omit it to use the weaver default, Sequential)")
 		}
 
+		startPolicy, sperr := models.NormalizeStartPolicy(flagStartPolicy)
+		if sperr != nil {
+			return errx.Decorate(sperr, reasons.InvalidArgument,
+				"Pass --start-policy Auto (start on pod boot) or Manual (stay stopped until 'consensus node start')")
+		}
+
 		volCfg, verr := resolveVolumeConfig()
 		if verr != nil {
 			return verr
@@ -134,71 +145,79 @@ var installCmd = &cobra.Command{
 			}
 		}
 
-		inputs := models.UserInputs[models.ConsensusNodeInputs]{
-			Common: models.CommonInputs{
-				NodeType:         models.NodeTypeConsensus,
-				Force:            force,
-				ExecutionOptions: *workflows.DefaultWorkflowExecutionOptions(),
-			},
-			Custom: models.ConsensusNodeInputs{
-				Namespace:                 flagNamespace,
-				ProvisionerDaemonEnabled:  flagProvisionerDaemon,
-				NodeId:                    flagNodeId,
-				AccountId:                 flagAccountId,
-				Weight:                    flagWeight,
-				LedgerId:                  flagLedgerId,
-				ChainId:                   flagChainId,
-				ConsensusImageRepo:        flagImageRepo,
-				ConsensusImageTag:         flagImageTag,
-				UCImageRepo:               flagUCImageRepo,
-				UCImageTag:                flagUCImageTag,
-				DeploymentPackageDir:      flagDeploymentPkgDir,
-				GrpcTlsSecret:             flagGrpcTlsSecret,
-				SigningSecret:             flagSigningSecret,
-				AdminKeySecret:            flagAdminKeySecret,
-				ImagePullSecrets:          pullSecrets,
-				RegistrySelectionStrategy: registryStrategy,
-				Profile:                   flagProfile,
-				SkipHardwareChecks:        skipHardwareChecks,
-				ContainerName:             flagContainerName,
-				JavaHeapMin:               flagJavaHeapMin,
-				JavaHeapMax:               flagJavaHeapMax,
-				JavaOpts:                  flagJavaOpts,
-				CPULimit:                  flagCPULimit,
-				CPURequest:                flagCPURequest,
-				MemoryLimit:               flagMemoryLimit,
-				MemoryRequest:             flagMemoryRequest,
-				Volumes:                   volCfg,
-				HostPathUID:               flagHostPathUID,
-				HostPathGID:               flagHostPathGID,
-			},
+		custom := models.ConsensusNodeInputs{
+			Namespace:                 flagNamespace,
+			ProvisionerDaemonEnabled:  flagProvisionerDaemon,
+			NodeId:                    flagNodeId,
+			AccountId:                 flagAccountId,
+			Weight:                    flagWeight,
+			LedgerId:                  flagLedgerId,
+			ChainId:                   flagChainId,
+			ConsensusImageRepo:        flagImageRepo,
+			ConsensusImageTag:         flagImageTag,
+			UCImageRepo:               flagUCImageRepo,
+			UCImageTag:                flagUCImageTag,
+			DeploymentPackageDir:      flagDeploymentPkgDir,
+			GrpcTlsSecret:             flagGrpcTlsSecret,
+			SigningSecret:             flagSigningSecret,
+			AdminKeySecret:            flagAdminKeySecret,
+			ImagePullSecrets:          pullSecrets,
+			RegistrySelectionStrategy: registryStrategy,
+			StartPolicy:               startPolicy,
+			Profile:                   flagProfile,
+			SkipHardwareChecks:        skipHardwareChecks,
+			ContainerName:             flagContainerName,
+			JavaHeapMin:               flagJavaHeapMin,
+			JavaHeapMax:               flagJavaHeapMax,
+			JavaOpts:                  flagJavaOpts,
+			CPULimit:                  flagCPULimit,
+			CPURequest:                flagCPURequest,
+			MemoryLimit:               flagMemoryLimit,
+			MemoryRequest:             flagMemoryRequest,
+			Volumes:                   volCfg,
+			ExpandPVCs:                flagExpandPVCs,
+			RecreatePVCs:              flagRecreatePVCs,
+			HostPathUID:               flagHostPathUID,
+			HostPathGID:               flagHostPathGID,
 		}
 
 		logx.As().Info().
-			Int64("nodeId", inputs.Custom.NodeId).
-			Str("namespace", inputs.Custom.Namespace).
+			Int64("nodeId", custom.NodeId).
+			Str("namespace", custom.Namespace).
 			Msg("Installing consensus node")
 
-		ac, err := handler.ForAction(intent.Action)
-		if err != nil {
-			return err
+		var report *automa.Report
+		runner := installRunner{
+			canConfirm:   prompt.CanConfirm,
+			shouldPrompt: prompt.ShouldPrompt,
+			confirm:      prompt.RunConfirm,
+			preview: func(c models.ConsensusNodeInputs) (pvcplan.Preview, error) {
+				ctx, cancel := context.WithTimeout(cmd.Context(), pvcLookupTimeout)
+				defer cancel()
+				return pvcplan.LoadPreview(ctx, pvcLookupInputs(c), pvcplan.DefaultProvider)
+			},
+			run: func(inputs models.UserInputs[models.ConsensusNodeInputs]) error {
+				ac, err := handler.ForAction(intent.Action)
+				if err != nil {
+					return err
+				}
+				return common.RunWorkflow(cmd.Context(), func() (*automa.Report, error) {
+					r, herr := ac.HandleIntent(cmd.Context(), intent, inputs)
+					report = r
+					return r, herr
+				})
+			},
 		}
-
-		if err := common.RunWorkflow(cmd.Context(), func() (*automa.Report, error) {
-			return ac.HandleIntent(cmd.Context(), intent, inputs)
-		}); err != nil {
+		if err := runner.install(force, custom); err != nil {
 			return err
 		}
 
 		logx.As().Info().
-			Int64("nodeId", inputs.Custom.NodeId).
+			Int64("nodeId", custom.NodeId).
 			Msg("Successfully installed consensus node")
 
-		// The node's ConsensusCapsule is created but does not start on its own: a
-		// fresh network stays in genesis-init until the network genesis is generated
-		// (and Manual-start nodes wait for `node start`). The status step's live hint
-		// is transient in the TUI, so print the durable next steps here.
-		printConsensusInstallNextSteps(cmd, flagNamespace, flagDeploymentPkgDir)
+		// The status step's hint is transient in the TUI, so print the next steps here.
+		printConsensusInstallNextSteps(cmd, flagNamespace, flagNodeId, nodeHeldStopped(startPolicy, report), flagDeploymentPkgDir)
 
 		return nil
 	},
@@ -219,6 +238,7 @@ func init() {
 	installCmd.Flags().StringVar(&flagSigningSecret, "signing-secret", "", "Name of K8s Secret containing gossip signing key/cert (keys: s-private.pem, s-public.pem)")
 	installCmd.Flags().StringArrayVar(&flagImagePullSecret, "image-pull-secret", []string{models.ConsensusDefaultImagePullSecret}, "Map a docker-registry Secret to a registry for pulling private consensus/UC images. Repeatable. Bare NAME applies to all registries (default private-registry-creds); keyed HOST=NAME overrides one registry host (e.g. ghcr.io=ghcr-creds). Empty (\"\") disables (public images). Registries come from the deployment manifest; each Secret must already exist in the namespace")
 	installCmd.Flags().StringVar(&flagRegistryStrategy, "registry-selection-strategy", "", "Order the operator probes candidate registries for a multi-registry image: Random or Sequential. Empty uses the weaver default (Sequential — manifest primary first, deterministic failover). Pass Random to spread probe traffic. Applies only when the manifest yields multiple registries")
+	installCmd.Flags().StringVar(&flagStartPolicy, "start-policy", "", "When the consensus process starts: Auto (on pod boot) or Manual (stays stopped until 'consensus node start'). Empty keeps the current policy of an installed node, or uses Auto for a new node")
 
 	// Consensus-node container sizing + JVM tuning. Defaults are a working baseline;
 	// the explicit Java heap is required or the node stalls on startup.
@@ -241,6 +261,8 @@ func init() {
 	installCmd.Flags().StringVar(&flagDefaultPVCAccessMode, "default-pvc-access-mode", "", "Default access mode for pvc-backed volumes: ReadWriteOnce|ReadWriteOncePod (empty = ReadWriteOnce). A consensus node is a single writer; ReadWriteMany/ReadOnlyMany are rejected")
 	installCmd.Flags().StringArrayVar(&flagVolumes, "volume", nil, "Per-volume backing override, repeatable: name=<vol>[,type=,path=,size=,storageClass=,accessMode=] (e.g. name=saved,size=500Gi,storageClass=fast-ssd)")
 	installCmd.Flags().StringVar(&flagVolumesFile, "volumes-file", "", "YAML file of volume backings (defaults: + volumes:). CLI flags override the file")
+	installCmd.Flags().BoolVar(&flagExpandPVCs, "expand-pvcs", false, "Grow a kept PVC that is smaller than the requested size; size must be the only difference, the PVC must be Bound and its StorageClass must allow volume expansion. A PVC that solo-operator did not create for this node needs --force. The data is kept")
+	installCmd.Flags().BoolVar(&flagRecreatePVCs, "recreate-pvcs", false, "Delete each kept PVC that differs from the requested volume settings (the operator then creates it again) or that this install will not mount (emptydir/hostpath). DELETES THE DATA in those PVCs. The node must be uninstalled. A PVC that solo-operator did not create for this node needs --force. Asks for confirmation; without a prompt (--non-interactive, --output=json or no terminal), needs --force")
 	// hostPath dirs are chowned to the canonical hedera user/group (pkg/config, the
 	// single source of "2000"). Hedera*Id() are strings; parse to int for IntVar (the
 	// value is the trusted "2000" constant, so the error can't fire).
@@ -350,6 +372,143 @@ func checkNodeAdminKeys(pkgDir string, allow, interactive bool, confirm func() (
 	return nil
 }
 
+// pvcLookupTimeout bounds the PVC lookup before the PVC prompts.
+const pvcLookupTimeout = 15 * time.Second
+
+// pvcLookupInputs returns the inputs for the PVC lookup, with the OrbitName that the
+// install handler also sets.
+func pvcLookupInputs(custom models.ConsensusNodeInputs) models.ConsensusNodeInputs {
+	custom.OrbitName = models.ConsensusOrbitName(custom.Namespace)
+	return custom
+}
+
+// pvcPromptGates says which PVC prompts can run.
+type pvcPromptGates struct {
+	recreate, force, canConfirm, shouldPrompt bool
+	nodeId                                    int64
+	namespace                                 string
+}
+
+// askRecreate: --force is the consent, so the delete prompt does not run.
+func (g pvcPromptGates) askRecreate() bool { return g.recreate && !g.force && g.canConfirm }
+
+// checkPVCPrompts does one PVC lookup and runs the PVC prompts. It returns the PVCs that
+// the user confirmed to delete and the PVCs the user accepted to leave unmounted.
+// #1360, #1471: without a prompt, the precheck step stops instead.
+func checkPVCPrompts(g pvcPromptGates, find func() (pvcplan.Preview, error),
+	confirm func(title, description string, defaultValue bool) (bool, error)) (confirmed, accepted []models.ConsensusPVCRef, err error) {
+	if !g.askRecreate() && !g.shouldPrompt {
+		return nil, nil, nil
+	}
+	preview, err := find()
+	if err != nil {
+		// #1473: a delete prompt that cannot name the PVCs, or that names a plan that cannot run, is not asked.
+		if g.askRecreate() {
+			return nil, nil, err
+		}
+		logx.As().Debug().Err(err).Msg("Skipping the unmounted PVC prompt: the PVC lookup failed")
+		return nil, nil, nil
+	}
+	if g.askRecreate() {
+		if confirmed, err = checkRecreatePVCs(g.nodeId, g.namespace, preview, confirm); err != nil {
+			return nil, nil, err
+		}
+	}
+	if g.shouldPrompt {
+		if accepted, err = checkUnmountedPVCs(g.nodeId, preview, confirm); err != nil {
+			return nil, nil, err
+		}
+	}
+	return confirmed, accepted, nil
+}
+
+// installRunner holds the prompt, PVC lookup and workflow functions of install. Tests replace them.
+type installRunner struct {
+	canConfirm   func() bool
+	shouldPrompt func(force bool) bool
+	confirm      func(title, description string, defaultValue bool) (bool, error)
+	preview      func(custom models.ConsensusNodeInputs) (pvcplan.Preview, error)
+	run          func(inputs models.UserInputs[models.ConsensusNodeInputs]) error
+}
+
+// install runs the PVC prompts and then the workflow. The inputs carry --force,
+// --non-interactive and the prompt answers, which the PVC steps read.
+func (r installRunner) install(force bool, custom models.ConsensusNodeInputs) error {
+	// The PVC prompts run before the TUI starts. The steps delete only the PVCs confirmed here.
+	g := pvcPromptGates{
+		recreate:     custom.RecreatePVCs,
+		force:        force,
+		canConfirm:   r.canConfirm(),
+		shouldPrompt: r.shouldPrompt(force),
+		nodeId:       custom.NodeId,
+		namespace:    custom.Namespace,
+	}
+	confirmed, accepted, err := checkPVCPrompts(g, func() (pvcplan.Preview, error) { return r.preview(custom) }, r.confirm)
+	if err != nil {
+		return err
+	}
+	custom.ConfirmedPVCRemovals = confirmed
+	custom.AcceptedUnmountedPVCs = accepted
+	return r.run(models.UserInputs[models.ConsensusNodeInputs]{
+		Common: models.CommonInputs{
+			NodeType:         models.NodeTypeConsensus,
+			Force:            force,
+			NonInteractive:   ui.NonInteractive,
+			ExecutionOptions: *workflows.DefaultWorkflowExecutionOptions(),
+		},
+		Custom: custom,
+	})
+}
+
+// checkRecreatePVCs asks the user to confirm the PVCs that --recreate-pvcs deletes.
+// It returns the confirmed PVCs; the steps delete no other PVC.
+func checkRecreatePVCs(nodeId int64, namespace string, preview pvcplan.Preview,
+	confirm func(title, description string, defaultValue bool) (bool, error)) ([]models.ConsensusPVCRef, error) {
+	if len(preview.Remove) == 0 {
+		return nil, nil
+	}
+	ok, err := confirm(
+		fmt.Sprintf("Delete kept PVCs of consensus node %d in namespace %s?", nodeId, namespace),
+		"--recreate-pvcs deletes these PVCs and their data: "+strings.Join(preview.RemoveLines, ", ")+
+			". PVCs that match the requested volume settings are kept.",
+		false)
+	if err != nil {
+		return nil, err
+	}
+	if !ok {
+		return nil, errx.Decorate(
+			errorx.RejectedOperation.New("aborted: --recreate-pvcs was not confirmed"),
+			reasons.PreconditionNotMet,
+			"Run install again without --recreate-pvcs to keep the PVCs")
+	}
+	return preview.Remove, nil
+}
+
+// checkUnmountedPVCs asks the user to confirm an install that does not mount kept PVCs
+// with data. It returns the accepted PVCs.
+func checkUnmountedPVCs(nodeId int64, preview pvcplan.Preview,
+	confirm func(title, description string, defaultValue bool) (bool, error)) ([]models.ConsensusPVCRef, error) {
+	if len(preview.Unmounted) == 0 {
+		return nil, nil
+	}
+	ok, err := confirm(
+		fmt.Sprintf("Install consensus node %d without the data in its kept PVCs?", nodeId),
+		"Existing PVCs hold data that this install will not mount: "+strings.Join(preview.UnmountedLines, "; ")+
+			". The PVCs and their data are kept. Choose No to stop and keep the data.",
+		false)
+	if err != nil {
+		return nil, err
+	}
+	if !ok {
+		return nil, errx.Decorate(
+			errorx.RejectedOperation.New("aborted: consensus node %d not installed, because it would not mount its kept PVCs", nodeId),
+			reasons.PreconditionNotMet,
+			"To keep the data, back the volumes with their PVCs again: "+preview.Keep,
+			"Pass --recreate-pvcs to delete these PVCs (this deletes their data)")
+	}
+	return preview.Unmounted, nil
+}
+
 func confirmGenesisAdminKey() (bool, error) {
 	return prompt.RunConfirm(
 		"Use the genesis key as the node admin key?",
@@ -358,10 +517,35 @@ func confirmGenesisAdminKey() (bool, error) {
 		false)
 }
 
+// nodeHeldStopped tells if the node stays stopped until 'consensus node start'.
+// It uses the live capsule that the status step read; if that read failed, it uses --start-policy.
+func nodeHeldStopped(startPolicy string, report *automa.Report) bool {
+	if held, ok := statusStepHeldStopped(report); ok {
+		return held
+	}
+	return startPolicy == models.StartPolicyManual
+}
+
+func statusStepHeldStopped(r *automa.Report) (bool, bool) {
+	if r == nil {
+		return false, false
+	}
+	if r.Id == steps.ReportCapsuleStatusStepId {
+		v, ok := r.Metadata["heldStopped"]
+		return v == "true", ok
+	}
+	for _, sr := range r.StepReports {
+		if held, ok := statusStepHeldStopped(sr); ok {
+			return held, true
+		}
+	}
+	return false, false
+}
+
 // printConsensusInstallNextSteps writes the post-install guidance to stdout after
 // the workflow TUI has closed and restored the terminal, so it persists in the
 // scrollback (unlike a transient step-detail line).
-func printConsensusInstallNextSteps(cmd *cobra.Command, namespace, pkgDir string) {
+func printConsensusInstallNextSteps(cmd *cobra.Command, namespace string, nodeId int64, heldStopped bool, pkgDir string) {
 	// --experimental is required: the consensus group is gated, and under sudo the
 	// SOLO_PROVISIONER_ENABLE_CONSENSUS_NODE_OPERATOR_MANAGED env var is dropped, so the flag is the
 	// reliable opt-in for a copy-pasted command.
@@ -384,9 +568,14 @@ func printConsensusInstallNextSteps(cmd *cobra.Command, namespace, pkgDir string
 	cmd.Printf("          %s --deployment-package-dir %s\n", base, pkg)
 	cmd.Println("     c) From a custom genesis file:")
 	cmd.Printf("          %s --genesis-file <path/to/genesis-network.json>\n", base)
-	cmd.Println("  2. Watch the node come up:")
+	step := 2
+	if heldStopped {
+		cmd.Println("  2. Start the node (it stays stopped until you do):")
+		cmd.Printf("       sudo solo-provisioner consensus node start --experimental --namespace %s --node-id %d\n", namespace, nodeId)
+		step = 3
+	}
+	cmd.Printf("  %d. Watch the node come up:\n", step)
 	cmd.Printf("       kubectl -n %s get consensuscapsules\n", namespace)
-	cmd.Println("     (A Manual start-policy node stays Stopped until 'consensus node start'.)")
 }
 
 // promptForMissingFlags presents an interactive wizard for the core consensus

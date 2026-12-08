@@ -11,6 +11,7 @@ import (
 	"github.com/hashgraph/solo-weaver/internal/network/firewall"
 	"github.com/hashgraph/solo-weaver/internal/workflows/notify"
 	"github.com/hashgraph/solo-weaver/pkg/config"
+	"github.com/hashgraph/solo-weaver/pkg/models"
 )
 
 // NetworkFirewallCreateStepId is the step ID for NetworkFirewallCreate, so
@@ -127,8 +128,18 @@ func NetworkFirewallCreate(reconcile bool) *automa.StepBuilder {
 			}
 			createdByThisStep := changed && !existedBefore
 			stp.State().Local().Set(FirewallCreatedByThisStep, createdByThisStep)
+			outcome := "Host firewall kept as it was"
+			if changed {
+				outcome = "Host firewall applied from the effective config"
+			}
+			logx.As().Debug().Str("component", "firewall").Bool("changed", changed).
+				Bool("existedBefore", existedBefore).Bool("reconcile", reconcile).Msg(outcome)
 
 			meta := map[string]string{FirewallCreatedByThisStep: strconv.FormatBool(createdByThisStep)}
+			// Only for a new table: a reconcile re-renders on every reconfigure.
+			if hint := firewall.NodeExporterPortHint(t); createdByThisStep && hint != "" {
+				meta[models.ReportMetaWarning] = hint
+			}
 			return automa.SuccessReport(stp, automa.WithMetadata(meta))
 		}).
 		WithRollback(func(ctx context.Context, stp automa.Step) *automa.Report {

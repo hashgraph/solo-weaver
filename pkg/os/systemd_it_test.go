@@ -8,11 +8,14 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"syscall"
 	"testing"
 	"time"
 
+	"github.com/automa-saga/errx"
 	"github.com/coreos/go-systemd/v22/dbus"
 	"github.com/hashgraph/solo-weaver/pkg/models"
+	"github.com/hashgraph/solo-weaver/pkg/reasons"
 
 	"github.com/stretchr/testify/require"
 )
@@ -754,4 +757,64 @@ WantedBy=multi-user.target
 	// Step 6: Final reload
 	err = DaemonReload(ctx)
 	require.NoError(t, err, "final daemon reload should succeed")
+}
+
+// killHungUnit ends a unit whose stop never finishes: SIGKILL ends the ExecStop
+// process, so systemd completes the stop job, then the failed state is cleared.
+func killHungUnit(t *testing.T, unitName string) {
+	t.Helper()
+	ctx := context.Background()
+	conn, err := dbus.NewSystemConnectionContext(ctx)
+	if err != nil {
+		return
+	}
+	defer conn.Close()
+	_ = conn.KillUnitWithTarget(ctx, unitName, dbus.All, int32(syscall.SIGKILL))
+	time.Sleep(500 * time.Millisecond)
+	_ = conn.ResetFailedUnitContext(ctx, unitName)
+}
+
+// StopService on a unit whose stop never finishes gives up at jobTimeout with a
+// timeout the operator can act on, leaving the stop job queued.
+func Test_Systemd_StopService_TimesOutOnAStopThatNeverFinishes_Integration(t *testing.T) {
+	if os.Geteuid() != 0 {
+		t.Skip("This test requires root privileges")
+	}
+
+	//
+	// Given
+	//
+	ctx := context.Background()
+	unitName := "test-systemd-hang.service"
+	unitFilePath := filepath.Join("/etc/systemd/system", unitName)
+	killHungUnit(t, unitName) // a leftover from a crashed run
+	resetSystemdState(t, unitName, unitFilePath)
+	t.Cleanup(func() { killHungUnit(t, unitName) }) // runs before resetSystemdState's cleanup
+
+	// No TimeoutStopSec=infinity: a leaked unit is killed by systemd at its 90s default.
+	unit := "[Unit]\nDescription=Stop never finishes\n\n" +
+		"[Service]\nExecStart=/bin/sleep infinity\nExecStop=/bin/sleep infinity\n"
+	require.NoError(t, os.WriteFile(unitFilePath, []byte(unit), models.DefaultFilePerm))
+	require.NoError(t, DaemonReload(ctx))
+	require.NoError(t, StartService(ctx, unitName))
+
+	//
+	// When
+	//
+	setJobTimeout(t, 2*time.Second)
+	start := time.Now()
+	err := returnsWithin(t, func() error { return StopService(ctx, unitName) })
+	elapsed := time.Since(start)
+
+	//
+	// Then
+	//
+	require.Error(t, err)
+	require.GreaterOrEqual(t, elapsed, 2*time.Second)
+	require.Less(t, elapsed, 30*time.Second)
+	require.Contains(t, err.Error(), "timed out waiting for systemd to stop "+unitName)
+	require.Contains(t, err.Error(), "stopped waiting for job")
+	reason, ok := errx.ReasonOf(err)
+	require.True(t, ok)
+	require.Equal(t, reasons.ServiceOperationFailed, reason)
 }

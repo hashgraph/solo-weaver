@@ -64,9 +64,12 @@ func (p *unixProvider) WriteUserShadowEntry(name string) error {
 	return appendToFileIfExists(unixShadowFile, fmt.Sprintf("%s:!:%d:0:99999:7:::\n", name, days))
 }
 
+// groupFile is the file AddMemberToGroup rewrites; a var so tests can use a temp file.
+var groupFile = unixGroupFile
+
 func (p *unixProvider) AddMemberToGroup(groupName, memberName string) error {
 	// Open read-only: writes go to a sibling temp file and are renamed in atomically.
-	f, err := os.OpenFile(unixGroupFile, os.O_RDONLY, 0)
+	f, err := os.OpenFile(groupFile, os.O_RDONLY, 0)
 	if err != nil {
 		return err
 	}
@@ -107,7 +110,7 @@ func (p *unixProvider) AddMemberToGroup(groupName, memberName string) error {
 		break
 	}
 	if !found {
-		return errorx.IllegalState.New("group %q not found in %s", groupName, unixGroupFile)
+		return errorx.IllegalState.New("group %q not found in %s", groupName, groupFile)
 	}
 
 	// Preserve the original file's permissions on the replacement.
@@ -116,9 +119,28 @@ func (p *unixProvider) AddMemberToGroup(groupName, memberName string) error {
 		return err
 	}
 
-	// Write to a sibling temp file and rename atomically so a crash mid-write
-	// cannot leave /etc/group in a partially-written state.
-	tmp, err := os.CreateTemp(filepath.Dir(unixGroupFile), ".group.tmp.*")
+	return replaceGroupFile(groupFile, lines, stat.Mode().Perm())
+}
+
+// syncDir is syncDirectory; a var so tests can make it fail.
+var syncDir = syncDirectory
+
+// syncDirectory fsyncs dir, so a rename in it survives a power cut. pkg/fsx
+// imports this package, so fsx.SyncDir is not available here.
+func syncDirectory(dir string) error {
+	d, err := os.Open(dir)
+	if err != nil {
+		return err
+	}
+	defer d.Close()
+	return d.Sync()
+}
+
+// replaceGroupFile replaces path with lines through a sibling temp file and a
+// rename, so a crash mid-write cannot leave it partially written, then fsyncs
+// path's directory. A failed directory sync leaves the new file in place.
+func replaceGroupFile(path string, lines []string, perm os.FileMode) error {
+	tmp, err := os.CreateTemp(filepath.Dir(path), ".group.tmp.*")
 	if err != nil {
 		return err
 	}
@@ -139,17 +161,17 @@ func (p *unixProvider) AddMemberToGroup(groupName, memberName string) error {
 	if err := tmp.Sync(); err != nil {
 		return err
 	}
-	if err := os.Chmod(tmpPath, stat.Mode().Perm()); err != nil {
+	if err := os.Chmod(tmpPath, perm); err != nil {
 		return err
 	}
 	if err := tmp.Close(); err != nil {
 		return err
 	}
-	if err := os.Rename(tmpPath, unixGroupFile); err != nil {
+	if err := os.Rename(tmpPath, path); err != nil {
 		return err
 	}
 	success = true
-	return nil
+	return syncDir(filepath.Dir(path))
 }
 
 func (p *unixProvider) EnumerateGroups(m Manager) ([]Group, error) {

@@ -19,6 +19,9 @@ const (
 	publicPerm os.FileMode = 0o644
 )
 
+// atomicWriteFile is fsx.AtomicWriteFile; a var so tests can make a sync fail.
+var atomicWriteFile = fsx.AtomicWriteFile
+
 // WriteToDir writes the key set to dir with neutral, index-free file names and
 // tight permissions (0600 on private material).
 //
@@ -27,9 +30,27 @@ const (
 // the SHA-384 hash of the gRPC certificate, which the caller surfaces from the
 // key set (CertKeyPair.CertHashSHA384) rather than persisting redundantly. The
 // admin key is created in an external wallet and is never generated here.
+//
+// A FileSyncError means every file was written but may not survive a power cut.
 func (ks *NodeKeySet) WriteToDir(dir string) error {
 	if err := os.MkdirAll(dir, dirPerm); err != nil {
 		return errorx.ExternalError.Wrap(err, "create key output directory %q", dir)
+	}
+
+	// A failed directory sync leaves its file in place, so keep writing: stopping
+	// would leave a private key without its certificates, and a re-run without
+	// --overwrite keeps a type whose private key exists. Return the first sync
+	// error even if a later sync succeeds; that one may not cover the earlier loss.
+	var syncErr error
+	write := func(name string, payload []byte, perm os.FileMode) error {
+		err := writeFile(dir, name, payload, perm)
+		if errorx.IsOfType(err, fsx.FileSyncError) {
+			if syncErr == nil {
+				syncErr = err
+			}
+			return nil
+		}
+		return err
 	}
 
 	if ks.Gossip != nil {
@@ -37,13 +58,13 @@ func (ks *NodeKeySet) WriteToDir(dir string) error {
 		if err != nil {
 			return errorx.Decorate(err, "encode gossip private key")
 		}
-		if err := writeFile(dir, FileGossipPrivate, privPEM, privatePerm); err != nil {
+		if err := write(FileGossipPrivate, privPEM, privatePerm); err != nil {
 			return err
 		}
-		if err := writeFile(dir, FileGossipCert, ks.Gossip.CertificatePEM(), publicPerm); err != nil {
+		if err := write(FileGossipCert, ks.Gossip.CertificatePEM(), publicPerm); err != nil {
 			return err
 		}
-		if err := writeFile(dir, FileGossipCertDER, ks.Gossip.Certificate.Raw, publicPerm); err != nil {
+		if err := write(FileGossipCertDER, ks.Gossip.Certificate.Raw, publicPerm); err != nil {
 			return err
 		}
 	}
@@ -53,22 +74,22 @@ func (ks *NodeKeySet) WriteToDir(dir string) error {
 		if err != nil {
 			return errorx.Decorate(err, "encode gRPC private key")
 		}
-		if err := writeFile(dir, FileGrpcKey, privPEM, privatePerm); err != nil {
+		if err := write(FileGrpcKey, privPEM, privatePerm); err != nil {
 			return err
 		}
-		if err := writeFile(dir, FileGrpcCert, ks.Grpc.CertificatePEM(), publicPerm); err != nil {
+		if err := write(FileGrpcCert, ks.Grpc.CertificatePEM(), publicPerm); err != nil {
 			return err
 		}
 	}
 
-	return nil
+	return syncErr
 }
 
 // writeFile atomically writes payload to dir/name with perm (temp file + rename),
 // so a pre-existing file never holds the new payload under its old mode.
 func writeFile(dir, name string, payload []byte, perm os.FileMode) error {
 	path := filepath.Join(dir, name)
-	if err := fsx.AtomicWriteFile(path, payload, perm); err != nil {
+	if err := atomicWriteFile(path, payload, perm); err != nil {
 		return errorx.Decorate(err, "write %q", path)
 	}
 	return nil

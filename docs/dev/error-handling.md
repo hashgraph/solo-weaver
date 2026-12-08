@@ -197,7 +197,7 @@ constant.
 | `Unreachable` | An endpoint did not respond: K8s API server, daemon socket, block-node health | reserved — `internal/kube`, daemon steps, `internal/blocknode` |
 | `K8sAPIFailed` | A Kubernetes API operation failed (ConfigMaps, ServiceAccounts, …) | **declared** — `internal/cilium`; reserved for `internal/kube`, cluster steps |
 | `HelmOperationFailed` | A Helm install/upgrade/uninstall/render failed | reserved — `pkg/helm`, workflow steps |
-| `ServiceOperationFailed` | A systemd unit operation failed, or a unit is in the wrong state | reserved — `pkg/os`, daemon/service steps |
+| `ServiceOperationFailed` | A systemd unit operation failed, or a unit is in the wrong state | **declared** — `pkg/os` (systemd timeouts on start, stop and restart); reserved for the rest of `pkg/os`, daemon/service steps |
 | `DownloadFailed` | An artifact download failed: network error, HTTP status, truncated body — retrying is reasonable | **declared** — `internal/workflows/steps` (Cilium chart); reserved for `pkg/software` |
 | `IntegrityCheckFailed` | A checksum, signature or tamper check failed on a downloaded or installed artifact — do **not** retry; report it | **declared** — `internal/workflows/steps` (Cilium chart); reserved for `pkg/software`, `pkg/helm` |
 | `PreflightFailed` | A hardware/OS validation floor was not met (memory, storage, OS version) | reserved — `internal/workflows` preflight, `pkg/hardware` |

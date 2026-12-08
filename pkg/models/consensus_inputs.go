@@ -7,6 +7,7 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/hashgraph/solo-weaver/pkg/deps"
 	"github.com/joomcode/errorx"
@@ -151,6 +152,28 @@ func NormalizeRegistrySelectionStrategy(s string) (string, error) {
 	}
 }
 
+// Start policies for a ConsensusCapsule. They match the operator's StartPolicy enum.
+const (
+	StartPolicyAuto   = "Auto"
+	StartPolicyManual = "Manual"
+)
+
+// NormalizeStartPolicy validates the --start-policy value, accepts any case and
+// returns the exact enum the operator expects. Empty stays empty (flag not given).
+func NormalizeStartPolicy(s string) (string, error) {
+	switch strings.ToLower(strings.TrimSpace(s)) {
+	case "":
+		return "", nil
+	case "auto":
+		return StartPolicyAuto, nil
+	case "manual":
+		return StartPolicyManual, nil
+	default:
+		return "", errorx.IllegalArgument.New(
+			"invalid start policy %q (allowed: Auto, Manual)", s)
+	}
+}
+
 // RegistryHost returns the host part of an image reference, which is the text
 // before the first "/" after any scheme. For example, "ghcr.io/hashgraph/x"
 // returns "ghcr.io". A reference with no "/" is returned as-is.
@@ -246,6 +269,10 @@ type ConsensusNodeInputs struct {
 	// weaver default (Sequential — manifest primary first).
 	RegistrySelectionStrategy string `json:"registrySelectionStrategy,omitempty"`
 
+	// StartPolicy sets ConsensusCapsule spec.startPolicy (Auto or Manual). A Manual
+	// node stays stopped until `consensus node start`. Empty keeps the live value (Auto if none).
+	StartPolicy string `json:"startPolicy,omitempty"`
+
 	DeploymentPackageDir string `json:"deploymentPackageDir,omitempty"`
 
 	GrpcTlsSecret string `json:"grpcTlsSecret,omitempty"`
@@ -275,6 +302,16 @@ type ConsensusNodeInputs struct {
 	// default). Resolve a volume's effective backing with Volumes.EffectiveSpec.
 	Volumes ConsensusVolumeConfig `json:"volumes,omitempty"`
 
+	// ExpandPVCs grows a kept PVC that is smaller than requested (--expand-pvcs).
+	ExpandPVCs bool `json:"-"`
+	// RecreatePVCs deletes a kept PVC that differs or will not be mounted (--recreate-pvcs).
+	RecreatePVCs bool `json:"-"`
+	// ConfirmedPVCRemovals are the PVCs the user confirmed at the --recreate-pvcs prompt.
+	// A planned delete that is not in this list stops the install.
+	ConfirmedPVCRemovals []ConsensusPVCRef `json:"-"`
+	// AcceptedUnmountedPVCs are the kept PVCs the user accepted to leave unmounted.
+	AcceptedUnmountedPVCs []ConsensusPVCRef `json:"-"`
+
 	// HostPathUID/HostPathGID own the hostPath directories created for hostpath-backed
 	// volumes. Non-positive values fall back to the canonical hedera user/group
 	// (config.HederaUserId/GroupId, 2000:2000), resolved by the chown step.
@@ -287,6 +324,9 @@ type ConsensusNodeInputs struct {
 
 	// SkipHardwareChecks bypasses the preflight hardware floor during cluster bootstrap.
 	SkipHardwareChecks bool `json:"-"`
+
+	// ReadyTimeout bounds how long start/stop wait for the node; 0 skips the wait.
+	ReadyTimeout time.Duration `json:"-"`
 
 	// Resolved config file contents (populated by BLL, not by CLI flags)
 	ConfigLog4j2                string `json:"-"`
@@ -428,6 +468,18 @@ func ValidateConsensusAccountId(s string) error {
 // name; it never appears on any Kubernetes object.
 func ConsensusNodeStateKey(namespace string, nodeId int64) string {
 	return fmt.Sprintf("%s/%s", namespace, ConsensusNodeScope(nodeId))
+}
+
+// ConsensusOrbitName returns the Orbit name of a consensus node. The Orbit is named after its namespace.
+func ConsensusOrbitName(namespace string) string {
+	return namespace
+}
+
+// ConsensusPVCRef identifies one exact PVC that the user confirmed at a prompt.
+// The UID makes sure that a PVC created again with the same name is not covered.
+type ConsensusPVCRef struct {
+	Name string
+	UID  string
 }
 
 // ConsensusCapsuleName returns the CR name for a ConsensusCapsule (e.g. "myorbit-consensus-0").
