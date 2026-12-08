@@ -156,7 +156,7 @@ func nodeServicesHint(ctx context.Context, src LiveSources) string {
 		return ""
 	}
 	var states []string
-	stopped, starting := false, false
+	stopped, starting, crioStopped := false, false, false
 	for _, name := range []string{software.CrioServiceName, software.KubeletServiceName} {
 		st, err := src.ServiceState(ctx, name)
 		if err != nil {
@@ -170,18 +170,20 @@ func nodeServicesHint(ctx context.Context, src LiveSources) string {
 			starting = true
 		default:
 			stopped = true
+			crioStopped = crioStopped || name == software.CrioServiceName
 		}
 		states = append(states, name+" is "+st)
 	}
 	start := steps.StartNodeServicesHint
 	switch {
-	case starting:
+	case starting && !crioStopped:
 		// A start queued behind cri-o shows the kubelet as inactive until
-		// cri-o is up, so a service still starting means wait.
+		// cri-o is up, so a service still starting means wait. A stopped
+		// cri-o never brings the kubelet up, however long it restarts.
 		return fmt.Sprintf("systemd reports %s; cri-o can take minutes to start, as a new cri-o minor removes every pod first. "+
 			"Wait until 'systemctl is-active crio kubelet' prints active twice, then run the command again. "+
 			"If a service stays inactive, %s", strings.Join(states, " and "), strings.ToLower(start[:1])+start[1:])
-	case stopped:
+	case stopped || starting:
 		return fmt.Sprintf("systemd reports %s. %s, then run the command again", strings.Join(states, " and "), start)
 	}
 	return ""

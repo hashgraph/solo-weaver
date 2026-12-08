@@ -287,7 +287,8 @@ command that changes the cluster fails at once with `<record> is being modified 
 
 To stop a run, press Ctrl-C:
 
-- **Once** (or SIGHUP): the step that runs finishes and is recorded, and no other step starts.
+- **Once** (or SIGHUP): the step that runs finishes and is recorded, and no other step starts. A
+  SIGHUP, such as a dropped SSH session, never stops more than that.
 - **Twice** (or SIGTERM): the step is stopped. A stopped Kubernetes step starts cri-o and the
   kubelet again and lifts the node's cordon, which can take minutes.
 - **Three times**: the CLI exits at once with code 130.

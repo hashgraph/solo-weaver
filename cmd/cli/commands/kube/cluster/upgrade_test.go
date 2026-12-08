@@ -98,10 +98,10 @@ func TestRenderPlan_FinishAnInterruptedStep(t *testing.T) {
 func TestRenderApplyResult_Interrupted(t *testing.T) {
 	plan := v035Plan()
 	out := renderApplyResult(clusterupgrade.ApplyResult{Outcome: clusterupgrade.OutcomeInterrupted, Target: plan.Target,
-		Applied: plan.Hops[:1], Remaining: plan.Hops[1:], Cause: "stopped on request after cilium 1.18.1 -> 1.18.16; run the command again to continue"})
+		Applied: plan.Hops[:1], Remaining: plan.Hops[1:], Cause: "on request after cilium 1.18.1 -> 1.18.16; run the command again to continue"})
 
 	assert.Contains(t, out, "Cluster upgrade: 1 step applied (interrupted)")
-	assert.Contains(t, out, "Stopped: stopped on request after cilium 1.18.1 -> 1.18.16")
+	assert.Contains(t, out, "Stopped: on request after cilium 1.18.1 -> 1.18.16")
 	assert.Contains(t, out, "Next: cilium 1.18.16 -> 1.19.10 (8 steps left)")
 }
 
@@ -280,7 +280,7 @@ func TestUpgrade_CtrlCStopsTheWalk(t *testing.T) {
 		require.True(t, opts.Stopping())
 		require.NoError(t, ctx.Err(), "the running hop is not cancelled")
 		return clusterupgrade.ApplyResult{Outcome: clusterupgrade.OutcomeInterrupted, Target: plan.Target,
-				Applied: plan.Hops[:1], Remaining: plan.Hops[1:], Cause: "stopped on request after " + plan.Hops[0].Describe()},
+				Applied: plan.Hops[:1], Remaining: plan.Hops[1:], Cause: "on request after " + plan.Hops[0].Describe()},
 			errx.Decorate(errorx.RejectedOperation.New("the upgrade stopped on request"), reasons.PreconditionNotMet)
 	}
 
@@ -293,7 +293,7 @@ func TestUpgrade_CtrlCStopsTheWalk(t *testing.T) {
 	}
 	require.NoError(t, json.Unmarshal([]byte(out), &got))
 	assert.Equal(t, clusterupgrade.OutcomeInterrupted, got.Outcome)
-	assert.Contains(t, got.Cause, "stopped on request")
+	assert.Contains(t, got.Cause, "on request")
 }
 
 func TestUpgrade_RefusesRollbackAndContinueOnError(t *testing.T) {

@@ -192,7 +192,7 @@ func TestApply_StopFinishesTheRunningHop(t *testing.T) {
 		assert.Equal(t, OutcomeInterrupted, res.Outcome)
 		assert.Equal(t, []Hop{hopA}, res.Applied)
 		assert.Equal(t, []Hop{hopB, hopC}, res.Remaining)
-		assert.Contains(t, res.Cause, "stopped on request after "+hopA.Describe())
+		assert.Contains(t, res.Cause, "on request after "+hopA.Describe())
 		assert.Equal(t, []Hop{hopA}, s.hops)
 	})
 	t.Run("one hop", func(t *testing.T) {
@@ -205,7 +205,7 @@ func TestApply_StopFinishesTheRunningHop(t *testing.T) {
 		require.NoError(t, err, "the one hop asked for was applied")
 		assert.Equal(t, OutcomeApplied, res.Outcome)
 		assert.Equal(t, []Hop{hopA}, res.Applied)
-		assert.Contains(t, res.Cause, "stopped on request")
+		assert.Contains(t, res.Cause, "on request")
 	})
 }
 
@@ -241,7 +241,7 @@ func TestApply_StopNow(t *testing.T) {
 
 		require.Error(t, err)
 		assert.Equal(t, OutcomeFailed, res.Outcome)
-		assert.Contains(t, res.Cause, "stopped on request during "+hopA.Describe())
+		assert.Contains(t, res.Cause, "on request during "+hopA.Describe())
 		assert.Empty(t, res.Applied)
 	})
 	t.Run("the hop finished", func(t *testing.T) {
@@ -257,6 +257,33 @@ func TestApply_StopNow(t *testing.T) {
 		assert.Equal(t, []Hop{hopA}, res.Applied)
 		assert.Equal(t, []Hop{hopB, hopC}, res.Remaining)
 		assert.Len(t, s.hops, 1, "no other hop starts")
+	})
+	t.Run("the one hop asked for finished", func(t *testing.T) {
+		s := scriptApply(t, planABC, planBC)
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		s.onHop = func(int) { cancel() }
+
+		res, err, _ := applyWithContext(t, ctx, ApplyOptions{})
+
+		require.NoError(t, err, "the hop asked for was applied")
+		assert.Equal(t, OutcomeApplied, res.Outcome)
+		assert.Equal(t, []Hop{hopA}, res.Applied)
+		assert.Equal(t, []Hop{hopB, hopC}, res.Remaining)
+		assert.Contains(t, res.Cause, "on request")
+	})
+	t.Run("the last hop finished", func(t *testing.T) {
+		s := scriptApply(t, planC, planDone)
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		s.onHop = func(int) { cancel() }
+
+		res, err, dir := applyWithContext(t, ctx, ApplyOptions{All: true})
+
+		require.NoError(t, err, "nothing was left to skip")
+		assert.Equal(t, OutcomeWalked, res.Outcome)
+		assert.Empty(t, res.Remaining)
+		assert.Len(t, historyEntries(t, dir), 1, "the cluster is still recorded at the target")
 	})
 	t.Run("while the next plan is read", func(t *testing.T) {
 		s := scriptApply(t, planABC)

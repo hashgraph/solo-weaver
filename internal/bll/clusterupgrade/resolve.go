@@ -62,8 +62,16 @@ func Resolve(shape rsl.ClusterShape, m Matrix, opts Options) (Plan, error) {
 		add(Hop{Kind: KindKubernetes, Step: StepResume, Component: componentKubernetes, From: in.kubelet.String(), To: kube.String()})
 	case shape.Kubernetes.UpgradeCordoned:
 		// The kubelet has caught up, but the hop's cordon mark is still on the
-		// node: the hop stopped before it lifted the cordon.
-		add(Hop{Kind: KindKubernetes, Step: StepResume, Component: componentKubernetes, From: kube.String(), To: kube.String()})
+		// node: the hop stopped before it lifted the cordon. A hop can only go
+		// to a catalog version, so when the catalog has moved past kube, its
+		// patch hop goes first instead: it starts on the cordoned node and
+		// lifts the mark too.
+		if r, _ := c.kubeRung(kube.minorOf()); kube.less(r.v) {
+			add(Hop{Kind: KindKubernetes, Step: StepPatch, Component: componentKubernetes, From: kube.String(), To: r.v.String()})
+			kube = r.v
+		} else {
+			add(Hop{Kind: KindKubernetes, Step: StepResume, Component: componentKubernetes, From: kube.String(), To: kube.String()})
+		}
 	}
 
 	for _, s := range structuralSteps {

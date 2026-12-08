@@ -187,6 +187,9 @@ func TestPlanLive_UnreadClusterNamesTheNodeServices(t *testing.T) {
 			"crio is activating and kubelet is inactive; cri-o can take minutes to start", ". " + start},
 		{"wait, then start", map[string]string{"crio": "activating", "kubelet": "inactive"}, nil,
 			"then run the command again. If a service stays inactive, start cri-o and the kubelet: sudo systemctl start crio kubelet", ""},
+		// A kubelet restart loop reads activating, but it waits on a cri-o that is down.
+		{"cri-o failed, kubelet restarting", map[string]string{"crio": "failed", "kubelet": "activating"}, nil,
+			"systemd reports crio is failed and kubelet is activating. " + start, "Wait until"},
 		{"both active", map[string]string{"crio": "active", "kubelet": "active"}, nil, "kubectl get --raw /readyz", "systemd reports"},
 		{"systemd unreadable", nil, assert.AnError, "kubectl get --raw /readyz", "systemd reports"},
 	} {

@@ -431,7 +431,7 @@ A run that applies hops handles Ctrl-C and signals itself. `--plan` and `--dry-r
 
 | Press or signal | What happens |
 |---|---|
-| First Ctrl-C, or SIGHUP | The running hop finishes and is recorded. No other hop starts |
+| First Ctrl-C, or SIGHUP | The running hop finishes and is recorded. No other hop starts. A SIGHUP never goes further than this, so a dropped session does not cut a hop short |
 | Second Ctrl-C, or SIGTERM | The run's context is cancelled. A wait in the running step ends; a binary swap, `kubeadm upgrade apply`, `cilium upgrade` or a chart's Helm install or upgrade finishes. The next step refuses to start, and the hop fails. The Kubernetes hop's failure handler then starts cri-o and the kubelet and lifts the cordon, which can take minutes |
 | Any Ctrl-C or SIGTERM after that | The terminal is restored and the CLI exits 130 at once. Any start the handler queued goes on in systemd. The next run finishes the hop |
 
@@ -440,8 +440,8 @@ A run that applies hops handles Ctrl-C and signals itself. `--plan` and `--dry-r
 - **`nohup`.** SIGHUP is not watched when it was ignored at start, so a run under `nohup` or `systemd-run`
   goes on after the terminal closes.
 - **Outcome.** A walk stopped after a hop ends `interrupted` and exits non-zero; the result lists the hops
-  left. A one-hop run whose hop finished ends `applied`. A stop that fails the hop ends `failed`, with the
-  cause `stopped on request during <hop>`.
+  left. A one-hop run whose hop finished ends `applied`, and a walk whose last hop finished ends `walked`.
+  A stop that fails the hop ends `failed`, with the cause `on request during <hop>`.
 - **The locks** are flocks, so the kernel frees them when the CLI exits, however it exits.
 - **Child processes.** `kubeadm upgrade apply` and `cilium upgrade` are the only commands a hop runs, and
   they run in a session of their own. A Ctrl-C on the terminal signals only the CLI, with or without the

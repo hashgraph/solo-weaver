@@ -115,11 +115,16 @@ func newCiliumHopHarness(t *testing.T, health ...ciliumHealth) *ciliumHopHarness
 
 func runSteps(t *testing.T, builders []automa.Builder) []*automa.Report {
 	t.Helper()
+	return runStepsCtx(t, context.Background(), builders)
+}
+
+func runStepsCtx(t *testing.T, ctx context.Context, builders []automa.Builder) []*automa.Report {
+	t.Helper()
 	var reports []*automa.Report
 	for _, b := range builders {
 		stp, err := b.Build()
 		require.NoError(t, err)
-		rpt := stp.Execute(context.Background())
+		rpt := stp.Execute(ctx)
 		reports = append(reports, rpt)
 		if rpt.Status == automa.StatusFailed {
 			break

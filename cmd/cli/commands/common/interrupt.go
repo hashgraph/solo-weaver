@@ -78,17 +78,35 @@ func (i *Interrupter) Level() InterruptLevel {
 func (i *Interrupter) Stopping() bool { return i.Level() >= InterruptFinish }
 
 // Request moves up one level, or with stopNow to at least InterruptStop, and
-// returns the new level. It is safe to call from the TUI's event loop: the
-// operator is told and the process exits from other goroutines.
+// returns the new level. It logs, so the TUI must call it off its event loop.
 func (i *Interrupter) Request(stopNow bool) InterruptLevel {
+	return i.raise(func(cur InterruptLevel) InterruptLevel {
+		next := cur + 1
+		if stopNow && next < InterruptStop {
+			next = InterruptStop
+		}
+		return next
+	})
+}
+
+// hangup asks for InterruptFinish. A dropped session is not the operator
+// asking again, so it never raises the level past that.
+func (i *Interrupter) hangup() InterruptLevel {
+	return i.raise(func(cur InterruptLevel) InterruptLevel { return max(cur, InterruptFinish) })
+}
+
+// raise moves to the level nextOf returns for the current one, and tells the
+// operator when it changed.
+func (i *Interrupter) raise(nextOf func(InterruptLevel) InterruptLevel) InterruptLevel {
 	i.mu.Lock()
-	next := i.level + 1
-	if stopNow && next < InterruptStop {
-		next = InterruptStop
-	}
+	next := nextOf(i.level)
 	if next > InterruptExit {
 		i.mu.Unlock()
 		return InterruptExit
+	}
+	if next == i.level {
+		i.mu.Unlock()
+		return next
 	}
 	i.level = next
 	notify, beforeExit := i.notify, i.beforeExit
@@ -128,9 +146,9 @@ func (i *Interrupter) takeOver(notify func(level InterruptLevel, msg string), be
 	}
 }
 
-// Watch turns SIGINT and SIGHUP into Request(false) and SIGTERM into
-// Request(true) until the returned function is called. SIGHUP is not watched
-// when it was ignored at start, so nohup keeps working.
+// Watch turns SIGINT into Request(false), SIGTERM into Request(true) and
+// SIGHUP into InterruptFinish at most, until the returned function is called.
+// SIGHUP is not watched when it was ignored at start, so nohup keeps working.
 func (i *Interrupter) Watch() (stop func()) {
 	sigs := []os.Signal{os.Interrupt, syscall.SIGTERM}
 	if !signal.Ignored(syscall.SIGHUP) {
@@ -143,7 +161,11 @@ func (i *Interrupter) Watch() (stop func()) {
 		for {
 			select {
 			case s := <-ch:
-				i.Request(s == syscall.SIGTERM)
+				if s == syscall.SIGHUP {
+					i.hangup()
+				} else {
+					i.Request(s == syscall.SIGTERM)
+				}
 			case <-done:
 				return
 			}

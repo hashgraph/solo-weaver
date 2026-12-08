@@ -153,6 +153,25 @@ func TestInterrupter_WatchesSignals(t *testing.T) {
 	}
 }
 
+func TestInterrupter_HangupOnlyAsksToFinish(t *testing.T) {
+	unignoreSIGHUP()
+	r := newRecordedInterrupter(t)
+	stop := r.Watch()
+	defer stop()
+
+	require.NoError(t, syscall.Kill(syscall.Getpid(), syscall.SIGHUP))
+	assert.Eventually(t, func() bool { return r.Level() == InterruptFinish }, time.Second, time.Millisecond)
+
+	require.NoError(t, syscall.Kill(syscall.Getpid(), syscall.SIGHUP))
+	time.Sleep(50 * time.Millisecond)
+	assert.Equal(t, InterruptFinish, r.Level(), "a second hangup does not stop the step")
+	assert.NoError(t, r.ctx.Err())
+	assert.Len(t, r.told(), 1)
+
+	require.Equal(t, InterruptStop, r.Request(true))
+	assert.Equal(t, InterruptStop, r.hangup(), "a hangup never lowers the level")
+}
+
 // Under nohup SIGHUP is ignored at start, and must stay ignored.
 func TestInterrupter_KeepsAnIgnoredSIGHUP(t *testing.T) {
 	signal.Ignore(syscall.SIGHUP)

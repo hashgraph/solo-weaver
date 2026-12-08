@@ -86,6 +86,61 @@ func TestNodeExporterReplace_SwapsTheBitnamiChart(t *testing.T) {
 	assert.Equal(t, []string{spec.Namespace + "/" + alloy.NodeExporterAppName}, *waits, "the old pods are gone before the install")
 }
 
+// A stop once the Bitnami chart is gone still installs the new chart, so the
+// node is not left without a node-exporter.
+func TestNodeExporterReplace_AStopAfterTheUninstallStillInstalls(t *testing.T) {
+	hm, _ := stubStructural(t)
+	spec := chartSpec("node-exporter")
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	waitForPodsGone = func(ctx context.Context, _ *kube.Client, _, _ string) error {
+		return ctx.Err()
+	}
+	gomock.InOrder(
+		hm.EXPECT().GetRelease(spec.Release, spec.Namespace).Return(releaseOf("node-exporter", "4.4.9", release.StatusDeployed), nil),
+		hm.EXPECT().PullAndVerify(gomock.Any(), chartDownloadsDir(), spec.Chart, spec.Version, spec.Algorithm, spec.Checksum).Return("/charts/ne.tgz", nil),
+		hm.EXPECT().UninstallChart(spec.Release, spec.Namespace).DoAndReturn(func(_, _ string) error {
+			cancel()
+			return nil
+		}),
+		hm.EXPECT().InstallChart(gomock.Any(), spec.Release, "/charts/ne.tgz", "", spec.Namespace, gomock.Any()).
+			DoAndReturn(func(ctx context.Context, _, _, _, _ string, _ helm.InstallChartOptions) (*release.Release, error) {
+				assert.NoError(t, ctx.Err(), "the install is not cut short")
+				return &release.Release{}, nil
+			}),
+	)
+
+	reports := runStepsCtx(t, ctx, NodeExporterReplaceSteps(fakeClient))
+
+	require.GreaterOrEqual(t, len(reports), 3)
+	for _, r := range reports[:3] {
+		require.NoError(t, r.Error, r.Id)
+	}
+	assert.Equal(t, "install-node-exporter-chart", reports[2].Id)
+}
+
+// A stop before the uninstall changes nothing.
+func TestNodeExporterReplace_AStopBeforeTheUninstallKeepsTheOldChart(t *testing.T) {
+	hm, waits := stubStructural(t)
+	spec := chartSpec("node-exporter")
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	gomock.InOrder(
+		hm.EXPECT().GetRelease(spec.Release, spec.Namespace).Return(releaseOf("node-exporter", "4.4.9", release.StatusDeployed), nil),
+		hm.EXPECT().PullAndVerify(gomock.Any(), chartDownloadsDir(), spec.Chart, spec.Version, spec.Algorithm, spec.Checksum).
+			DoAndReturn(func(context.Context, string, string, string, string, string) (string, error) {
+				cancel()
+				return "/charts/ne.tgz", nil
+			}),
+	)
+
+	reports := runStepsCtx(t, ctx, NodeExporterReplaceSteps(fakeClient))
+
+	require.Len(t, reports, 2)
+	assert.Equal(t, automa.StatusFailed, reports[1].Status)
+	assert.Empty(t, *waits)
+}
+
 func TestNodeExporterReplace_DoneSwapChangesNothing(t *testing.T) {
 	hm, waits := stubStructural(t)
 	spec := chartSpec("node-exporter")

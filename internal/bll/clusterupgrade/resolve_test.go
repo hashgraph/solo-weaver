@@ -261,6 +261,20 @@ func TestResolve_FinishesAnInterruptedKubernetesHop(t *testing.T) {
 	assert.Equal(t, []Hop{kubeHop(StepResume, "1.36.5", "1.36.5")}, plan.Hops, "at the target too")
 }
 
+// A mark on a version the catalog has moved past cannot be finished at that
+// version, so the patch hop, which lifts the mark too, goes first.
+func TestResolve_MarkOnAnOldPatchStartsWithThePatchHop(t *testing.T) {
+	unmarked := resolve(t, clusterShape("1.33.4", "1.18.1"), Options{}).Hops
+	plan := resolve(t, clusterShape("1.33.4", "1.18.1", withUpgradeMark()), Options{})
+
+	require.NotEmpty(t, plan.Hops)
+	assert.Equal(t, kubeHop(StepPatch, "1.33.4", "1.33.13"), plan.Hops[0])
+	assert.ElementsMatch(t, unmarked, plan.Hops, "the same hops, the patch hop first")
+	for _, h := range plan.Hops {
+		assert.NotEqual(t, StepResume, h.Step)
+	}
+}
+
 // A kubelet behind already plans a resume hop, which lifts the cordon too.
 func TestResolve_OneResumeHopWhenTheKubeletIsBehindAndMarked(t *testing.T) {
 	plan := resolve(t, clusterShape("1.36.5", "1.20.2", withKubelet("1.36.2"), withUpgradeMark()), Options{})

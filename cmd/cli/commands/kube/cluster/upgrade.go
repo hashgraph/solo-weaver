@@ -79,7 +79,9 @@ var (
 				}
 				confirm = confirmHops
 			}
-			ctx, interrupter, err := common.NewInterrupter(cmd.Context(), upgradeInterruptMessages)
+			runCtx, cancel := context.WithCancel(cmd.Context())
+			defer cancel()
+			ctx, interrupter, err := common.NewInterrupter(runCtx, upgradeInterruptMessages)
 			if err != nil {
 				return errx.Decorate(err, reasons.Internal)
 			}

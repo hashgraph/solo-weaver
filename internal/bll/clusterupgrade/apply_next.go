@@ -235,7 +235,7 @@ func Apply(ctx context.Context, src LiveSources, locks *state.HeldLocks, run Wor
 			res.Remaining = plan.Hops
 			logx.As().Warn().Err(err).Str("kind", string(hop.Kind)).Msg("The cluster upgrade hop failed")
 			if ctx.Err() != nil {
-				res.Cause = "stopped on request during " + hop.Describe() + ": " + doctor.OperatorMessage(err)
+				res.Cause = "on request during " + hop.Describe() + ": " + doctor.OperatorMessage(err)
 			}
 			return res, err
 		}
@@ -245,8 +245,7 @@ func Apply(ctx context.Context, src LiveSources, locks *state.HeldLocks, run Wor
 		// Stopped now, but the hop finished: a cancelled context cannot plan
 		// again, so the rest of this plan is what is left.
 		if ctx.Err() != nil {
-			res.Remaining = plan.Hops[1:]
-			return interrupted(res, hop)
+			return stoppedAfter(ctx, src, run, opts, res, hop, plan.Hops[1:])
 		}
 		if err != nil || len(next.Blockers) > 0 {
 			cause := "the next plan could not be made"
@@ -284,7 +283,7 @@ func Apply(ctx context.Context, src LiveSources, locks *state.HeldLocks, run Wor
 		if !opts.All {
 			res.Outcome = OutcomeApplied
 			if opts.stopping() {
-				res.Cause = "stopped on request; the hop finished first"
+				res.Cause = causeFinishedFirst
 			}
 			return res, nil
 		}
@@ -300,10 +299,37 @@ func Apply(ctx context.Context, src LiveSources, locks *state.HeldLocks, run Wor
 	}
 }
 
+// causeFinishedFirst is the cause of a run stopped on request whose last hop
+// finished and had nothing after it to skip.
+const causeFinishedFirst = "on request; the hop finished first"
+
+// stoppedAfter ends a run whose ctx was cancelled after hop finished, with
+// rest the hops the plan had after it. A run with nothing left to skip ends as
+// if it had not been stopped.
+func stoppedAfter(ctx context.Context, src LiveSources, run WorkflowRunner, opts ApplyOptions, res ApplyResult, hop Hop, rest []Hop) (ApplyResult, error) {
+	res.Remaining = rest
+	switch {
+	case len(rest) == 0:
+		res.Outcome, res.Cause = OutcomeWalked, causeFinishedFirst
+		if !opts.All {
+			res.Outcome = OutcomeApplied
+		}
+		if err := recordAtTarget(context.WithoutCancel(ctx), src, run); err != nil {
+			res.Cause = "the cluster is at the target, but recording it failed: " + doctor.OperatorMessage(err)
+			logx.As().Warn().Err(err).Msg("The cluster is at the target, but recording it failed")
+		}
+		return res, nil
+	case !opts.All:
+		res.Outcome, res.Cause = OutcomeApplied, causeFinishedFirst
+		return res, nil
+	}
+	return interrupted(res, hop)
+}
+
 // interrupted ends a run the operator stopped after hop.
 func interrupted(res ApplyResult, hop Hop) (ApplyResult, error) {
 	res.Outcome = OutcomeInterrupted
-	res.Cause = "stopped on request after " + hop.Describe() + "; run the command again to continue"
+	res.Cause = "on request after " + hop.Describe() + "; run the command again to continue"
 	return res, errx.Decorate(errorx.RejectedOperation.New("the upgrade stopped on request after %s", hop.Describe()),
 		reasons.PreconditionNotMet, "Run the command again to apply the remaining steps.")
 }
