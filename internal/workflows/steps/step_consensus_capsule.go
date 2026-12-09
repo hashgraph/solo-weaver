@@ -51,6 +51,7 @@ type CapsuleKubeClient interface {
 	GetResourceNestedString(ctx context.Context, apiVersion, kind, namespace, name string, fields ...string) (string, error)
 	GetResourceNestedMap(ctx context.Context, apiVersion, kind, namespace, name string, fields ...string) (map[string]interface{}, bool, error)
 	ApplyTyped(ctx context.Context, obj runtime.Object, opts ...kube.ApplyOption) error
+	GetResource(ctx context.Context, apiVersion, kind, namespace, name string) (*unstructured.Unstructured, bool, error)
 	List(ctx context.Context, kind kube.ResourceKind, namespace string, opts kube.WaitOptions) (*unstructured.UnstructuredList, error)
 	DeleteResource(ctx context.Context, apiVersion, kind, namespace, name string) (bool, error)
 	RemoveOwnerReference(ctx context.Context, kind kube.ResourceKind, namespace, name, ownerKind, ownerName string) (bool, error)
@@ -747,7 +748,9 @@ func buildConsensusCapsule(ctx context.Context, kc CapsuleKubeClient, inputs mod
 // unblocked out-of-band by `consensus network genesis`) and the start policy
 // (held-stopped nodes stay Stopped until `consensus node start`), so blocking here would
 // wrongly time out. The step surfaces the phase plus the right next-step hint and
-// always succeeds — a live readiness check is the job of `consensus node status`.
+// always succeeds. A capsule whose current spec the operator has not read yet shows
+// as "not reconciled yet", not as Pending. `consensus network genesis` waits for the
+// nodes to become Active.
 func ReportConsensusCapsuleStatus(inputs models.ConsensusNodeInputs, provider CapsuleKubeProvider) automa.Builder {
 	return automa.NewStepBuilder().WithId(ReportCapsuleStatusStepId).
 		WithExecute(func(ctx context.Context, stp automa.Step) *automa.Report {
@@ -765,6 +768,13 @@ func ReportConsensusCapsuleStatus(inputs models.ConsensusNodeInputs, provider Ca
 			if phase == "" {
 				phase = string(operatorv1alpha1.PhasePending)
 			}
+			reconciled := true
+			if obj, found, err := kc.GetResource(ctx, apiVersion, string(kube.KindConsensusCapsule), inputs.Namespace, capsuleName); err == nil && found {
+				reconciled = capsuleReconciled(obj)
+			}
+			if !reconciled {
+				phase = capsuleNotReconciledLabel
+			}
 			policy, _ := kc.GetResourceNestedString(ctx, apiVersion, string(kube.KindConsensusCapsule), inputs.Namespace, capsuleName, "spec", "startPolicy")
 			desired, _ := kc.GetResourceNestedString(ctx, apiVersion, string(kube.KindConsensusCapsule), inputs.Namespace, capsuleName, "spec", "desiredRunState")
 			held := consensusStopIntended(policy, desired)
@@ -776,6 +786,8 @@ func ReportConsensusCapsuleStatus(inputs models.ConsensusNodeInputs, provider Ca
 			// Pick the most actionable next step for the operator.
 			var hint string
 			switch {
+			case !reconciled:
+				hint = fmt.Sprintf("the solo-operator has not read the current spec yet — check: kubectl -n %s get consensuscapsule %s", inputs.Namespace, capsuleName)
 			case !genesisExists:
 				hint = fmt.Sprintf("awaiting network genesis — run 'solo-provisioner consensus network genesis --namespace %s'", inputs.Namespace)
 			case held:
@@ -785,7 +797,7 @@ func ReportConsensusCapsuleStatus(inputs models.ConsensusNodeInputs, provider Ca
 			case operatorv1alpha1.Phase(phase) == operatorv1alpha1.PhaseFailed:
 				hint = fmt.Sprintf("Failed — inspect: kubectl -n %s describe consensuscapsule %s", inputs.Namespace, capsuleName)
 			default:
-				hint = "starting — track with 'solo-provisioner consensus node status'"
+				hint = fmt.Sprintf("starting — track with 'kubectl -n %s get consensuscapsule %s'", inputs.Namespace, capsuleName)
 			}
 
 			notify.As().StepDetail(ctx, stp, fmt.Sprintf("node %d: phase=%s (%s)", inputs.NodeId, phase, hint))
@@ -793,6 +805,7 @@ func ReportConsensusCapsuleStatus(inputs models.ConsensusNodeInputs, provider Ca
 				"phase":       phase,
 				"startPolicy": policy,
 				"heldStopped": strconv.FormatBool(held),
+				"reconciled":  strconv.FormatBool(reconciled),
 			}))
 		}).
 		WithPrepare(func(ctx context.Context, stp automa.Step) (context.Context, error) {

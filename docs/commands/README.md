@@ -104,7 +104,7 @@ sudo solo-provisioner daemon service check          # alias: status
 sudo solo-provisioner daemon service start|stop
 
 # CONSENSUS NODE (experimental: needs --experimental)
-sudo solo-provisioner consensus node install   --experimental --namespace=<ns> --node-id=<id> --profile=<profile> [--deployment-package-dir=<dir>] [--start-policy=Auto|Manual]
+sudo solo-provisioner consensus node install   --experimental --namespace=<ns> --node-id=<id> --profile=<profile> [--deployment-package-dir=<dir>] [--start-policy=Auto|Manual] [--reconcile-timeout=<duration>]
 sudo solo-provisioner consensus node uninstall --experimental --namespace=<ns> --node-id=<id> [--force]
 sudo solo-provisioner consensus node start     --experimental --namespace=<ns> --node-id=<id> [--ready-timeout=<duration>]
 sudo solo-provisioner consensus node stop      --experimental --namespace=<ns> --node-id=<id> [--ready-timeout=<duration>]
@@ -732,6 +732,51 @@ sudo solo-provisioner consensus node install --experimental --namespace hiero-ne
 sudo solo-provisioner consensus network genesis --experimental --namespace hiero-network-1
 sudo solo-provisioner consensus node start --experimental --namespace hiero-network-1 --node-id 0
 ```
+
+### Install: reconcile wait
+
+After `consensus node install` applies the ConsensusCapsule, it waits until the solo-operator
+reads the current spec: `status.observedGeneration` reaches `metadata.generation`. Any phase is
+a success. Install does not wait for the node to run. If the operator does not reconcile the
+capsule within `--reconcile-timeout`, install fails with a non-zero exit code. Before this check,
+an operator that could not reconcile the capsule (for example, an RBAC error) gave exit 0 and no pod.
+
+```bash
+# Wait up to 5 minutes, for example on a slow registry
+sudo solo-provisioner consensus node install --experimental --namespace hiero-network-1 --node-id 0 \
+  --profile local --reconcile-timeout 5m
+
+# Do not wait
+sudo solo-provisioner consensus node install --experimental --namespace hiero-network-1 --node-id 0 \
+  --profile local --reconcile-timeout 0
+```
+
+| Flag | What it does |
+|---|---|
+| `--reconcile-timeout` | How long to wait for the solo-operator to reconcile the ConsensusCapsule (read its new spec). The install fails after this time; it does not wait for the node to run. 0 skips the wait. Default `3m`. |
+
+Example error:
+
+```text
+Error: the solo-operator did not reconcile consensus node 0 in 3m0s
+Hints:
+  - Read the operator log: kubectl -n solo-operator logs deploy/solo-operator-controller-manager
+  - Inspect the capsule conditions and events: kubectl -n hiero-network-1 describe consensuscapsule <capsule>
+  - After you repair the cause, the operator reconciles the node automatically. Do not install it again.
+```
+
+If the capsule has conditions with `status=False` at the timeout, the error shows them first, for example
+`condition ApplicationPropertiesReady=False (ConfigMapNotFound): referenced config "app-props" has no ConfigMap "app-props" yet`.
+
+If install cannot read the capsule at the timeout, the error gives the API error, not the operator.
+
+After this failure, the capsule, the Orbit and the config CRs stay in the cluster, and the node is
+in `state.yaml`. `--rollback-on-error` does not remove them. When you repair the cause, the operator
+reconciles the existing capsule. To remove the node, run `consensus node uninstall`.
+
+The install status line and the `consensus network genesis` readiness wait show a capsule that the
+operator has not reconciled as `not reconciled yet`, not as `Pending`. Genesis counts such a
+capsule as not ready, so it fails at `--ready-timeout`.
 
 ### Uninstall
 
