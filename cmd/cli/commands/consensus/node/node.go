@@ -3,6 +3,8 @@
 package node
 
 import (
+	"time"
+
 	"github.com/hashgraph/solo-weaver/cmd/cli/commands/common"
 	"github.com/hashgraph/solo-weaver/pkg/models"
 	"github.com/spf13/cobra"
@@ -38,6 +40,7 @@ var (
 	flagProvisionerDaemon bool
 
 	flagAllowGenesisAdminKey bool
+	flagReconcileTimeout     time.Duration
 
 	// Kept-PVC actions on install.
 	flagExpandPVCs   bool

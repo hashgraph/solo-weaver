@@ -93,6 +93,12 @@ var installCmd = &cobra.Command{
 				fmt.Sprintf("Pass --profile with one of: %v", models.SupportedProfiles()),
 				"Interactive runs prompt for it; --non-interactive and --force require it explicitly")
 		}
+		if flagReconcileTimeout < 0 {
+			return errx.Decorate(
+				errorx.IllegalArgument.New("--reconcile-timeout must not be negative, got %s", flagReconcileTimeout),
+				reasons.InvalidArgument,
+				"Pass a duration such as 3m, or 0 to skip the wait")
+		}
 		if !hardware.IsValidProfile(flagProfile) {
 			return errx.Decorate(
 				errorx.IllegalArgument.New("unsupported profile: %q", flagProfile),
@@ -179,6 +185,7 @@ var installCmd = &cobra.Command{
 			RecreatePVCs:              flagRecreatePVCs,
 			HostPathUID:               flagHostPathUID,
 			HostPathGID:               flagHostPathGID,
+			ReconcileTimeout:          flagReconcileTimeout,
 		}
 
 		logx.As().Info().
@@ -273,6 +280,7 @@ func init() {
 
 	// flagProfile is a binding target for Cobra; install reads it after the prompts.
 	common.FlagProfile().SetVarP(installCmd, &flagProfile, false)
+	installCmd.Flags().DurationVar(&flagReconcileTimeout, "reconcile-timeout", steps.DefaultCapsuleReconcileTimeout, "How long to wait for the solo-operator to reconcile the ConsensusCapsule (read its new spec). The install fails after this time; it does not wait for the node to run. 0 skips the wait")
 	installCmd.Flags().BoolVar(&flagAllowGenesisAdminKey, "allow-genesis-admin-key", false, "Install even when the deployment package has no data/config/node-admin-keys.json; the node then uses the genesis key as its admin key (local dev/test only)")
 }
 
