@@ -22,11 +22,12 @@ import (
 // matching what the production CLI would provide.
 func newTestBlockNodeInputs(profile string) models.BlockNodeInputs {
 	return models.BlockNodeInputs{
-		Profile:      profile,
-		Namespace:    deps.BLOCK_NODE_NAMESPACE,
-		Release:      deps.BLOCK_NODE_RELEASE,
-		Chart:        deps.BLOCK_NODE_CHART,
-		ChartVersion: deps.BLOCK_NODE_VERSION,
+		OperatorManaged: true,
+		Profile:         profile,
+		Namespace:       deps.BLOCK_NODE_NAMESPACE,
+		Release:         deps.BLOCK_NODE_RELEASE,
+		Chart:           deps.BLOCK_NODE_CHART,
+		ChartVersion:    deps.BLOCK_NODE_VERSION,
 		Storage: models.BlockNodeStorage{
 			BasePath: deps.BLOCK_NODE_STORAGE_BASE_PATH,
 		},
@@ -47,7 +48,7 @@ func TestSetupBlockNode_FreshInstall(t *testing.T) {
 
 	testutil.Reset(t)
 	SetupPrerequisitesToLevel(t, SetupMetalLBLevel)
-	runSteps(t, "install-solo-operator", InstallSoloOperator("", false))
+	mustRunWorkflow(t, "install-solo-operator", InstallSoloOperator("", false))
 	inputs := newTestBlockNodeInputs(models.ProfileMainnet)
 
 	wb := SetupBlockNode(inputs)
@@ -131,7 +132,7 @@ func TestSetupBlockNodeLocal_FreshInstall(t *testing.T) {
 
 	testutil.Reset(t)
 	SetupPrerequisitesToLevel(t, SetupMetalLBLevel)
-	runSteps(t, "install-solo-operator", InstallSoloOperator("", false))
+	mustRunWorkflow(t, "install-solo-operator", InstallSoloOperator("", false))
 
 	inputs := newTestBlockNodeInputs(models.ProfileLocal)
 
@@ -263,7 +264,7 @@ func TestResetBlockNode_Success(t *testing.T) {
 
 	testutil.Reset(t)
 	SetupPrerequisitesToLevel(t, SetupMetalLBLevel)
-	runSteps(t, "install-solo-operator", InstallSoloOperator("", false))
+	mustRunWorkflow(t, "install-solo-operator", InstallSoloOperator("", false))
 
 	// Install block node first
 	inputs := newTestBlockNodeInputs(models.ProfileLocal)

@@ -32,18 +32,28 @@ flowchart TB
 `block node install` builds all of it except solo-operator, which `kube operator install`
 adds first (see the prerequisite below).
 
-> **How the block node is deployed.** solo-provisioner no longer runs the Helm
-> chart itself. Instead it applies a **`HelmCapsule`** custom resource (component
-> `block-node`) and **solo-operator** installs and reconciles the
-> `block-node-server` chart from it. solo-provisioner still owns the host-level
+> **Two ways to deploy.** By default solo-provisioner installs and upgrades the
+> `block-node-server` chart itself, with Helm. The **operator-managed** path is
+> experimental and off by default: pass the hidden `--experimental` flag, or set
+> `SOLO_PROVISIONER_ENABLE_BLOCK_NODE_OPERATOR_MANAGED=1` (under `sudo`, use the flag,
+> because `sudo` drops the environment), to apply a **`HelmCapsule`** custom resource
+> (component `block-node`) and let **solo-operator** install and reconcile the chart.
+> The rest of this page describes that path. Without the opt-in, every command runs the
+> direct Helm path and ignores the solo-operator notes below.
+>
+> A block node managed by solo-operator cannot be changed by the direct Helm path: without the
+> opt-in, `install`, `upgrade`, `reconfigure`, `reset` and `uninstall` refuse it, because
+> the operator would revert a Helm change.
+>
+> On the operator path, solo-provisioner still owns the host-level
 > pieces — storage directories, PVs/PVCs, namespace, and the network plane — and
 > renders the chart values, but the release itself is operator-managed. Every
 > lifecycle command below drives that CR (apply, patch, or delete); the operator
 > continuously reconciles the release to match it.
 >
 > This changes the meaning of a few flags — see the per-command notes. A block node
-> installed by an **older** solo-provisioner (a direct Helm release, with no
-> HelmCapsule) is a *legacy* release. The next `upgrade` or `reconfigure` adopts it
+> installed by the direct Helm path (a Helm release, with no HelmCapsule) is a *legacy*
+> release. The next `upgrade` or `reconfigure` with the opt-in adopts it
 > in place: solo-provisioner creates the `HelmCapsule` for the existing release, and
 > solo-operator takes it over with a `helm upgrade` — no reinstall, and the pod keeps
 > its data. With `--reuse-values` (default) the capsule uses `valuesMode: Reuse`, so Helm
@@ -52,7 +62,7 @@ adds first (see the prerequisite below).
 > A cluster set up by an older solo-provisioner has no solo-operator: run
 > `kube operator install` before the first `upgrade` or `reconfigure`.
 
-> **solo-operator is a prerequisite.** `block node install`, `upgrade` and `reconfigure`
+> **solo-operator is a prerequisite of the operator path.** With the opt-in, `block node install`, `upgrade` and `reconfigure`
 > require the solo-operator
 > (with the `HelmCapsule` CRD, operator v0.9.0+) already installed in the cluster — it
 > is **not** installed by `kube cluster install`. Install it first with

@@ -108,6 +108,10 @@ func (m *Manager) ComputeValues(ctx context.Context, profile string, valuesFile 
 		return nil, errorx.InternalError.Wrap(err, "failed to inject service annotations into values file")
 	}
 
+	if !m.blockNodeInputs.OperatorManaged {
+		return valuesContent, nil
+	}
+
 	// Pin replicaCount: 0 for --no-scale-up; the operator would revert an out-of-band scale.
 	valuesContent, err = m.injectReplicaCount(valuesContent)
 	if err != nil {

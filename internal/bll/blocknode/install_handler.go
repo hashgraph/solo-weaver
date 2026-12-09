@@ -92,11 +92,12 @@ func (h *InstallHandler) BuildWorkflow(
 		daemonConfigStep = []automa.Builder{workflows.BlockNodeDaemonConfigWorkflow(ins.Namespace, daemon.StatuszConfig{BaseURL: ins.StatuszBaseURL, PollInterval: ins.StatuszPollInterval})}
 	}
 
-	// solo-operator is installed separately (kube operator install); check it before any host change.
-	prechecks := append(steps.OperatorPrechecks(steps.BlockNodeCRDs...),
+	// Checked before any host change. solo-operator is installed separately (kube operator install).
+	prechecks := blockNodePrechecks(ins)
+	if ins.OperatorManaged {
 		// A legacy release reaches here only with --force; the capsule apply adopts it.
-		steps.PrecheckBlockNode(ins, inputs.Common.Force, steps.DefaultCapsuleKubeProvider),
-	)
+		prechecks = append(prechecks, steps.PrecheckBlockNode(ins, inputs.Common.Force, steps.DefaultCapsuleKubeProvider))
+	}
 	deploySteps := append([]automa.Builder{steps.SetupBlockNode(ins)}, daemonConfigStep...)
 
 	var wb *automa.WorkflowBuilder

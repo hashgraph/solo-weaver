@@ -41,7 +41,7 @@ const (
 	VerifyBlockNodeReachableStepId   = "verify-block-node-reachable"
 )
 
-// SetupBlockNode prepares the host (owner, storage, namespace, PVs) and deploys the block node through solo-operator (#1319).
+// SetupBlockNode prepares the host (owner, storage, namespace, PVs) and deploys the block node, through solo-operator (#1319) or direct Helm.
 func SetupBlockNode(inputs models.BlockNodeInputs) *automa.WorkflowBuilder {
 	blockNodeManagerProvider := newBlockNodeManagerProvider(inputs)
 
@@ -52,8 +52,7 @@ func SetupBlockNode(inputs models.BlockNodeInputs) *automa.WorkflowBuilder {
 			createBlockNodeNamespace(blockNodeManagerProvider),
 			createBlockNodePVs(blockNodeManagerProvider),
 		},
-		// Install never reuses values: a --force re-apply is intentionally a clean render.
-		deployBlockNodeCapsule(inputs, blockNodeManagerProvider, false),
+		deployBlockNode(inputs, blockNodeManagerProvider),
 		[]automa.Builder{verifyBlockNodeReachable(blockNodeManagerProvider)},
 	)...).
 		WithPrepare(func(ctx context.Context, stp automa.Step) (context.Context, error) {
@@ -204,55 +203,72 @@ func UninstallBlockNode(inputs models.BlockNodeInputs) *automa.WorkflowBuilder {
 	)
 }
 
-// uninstallBlockNode deletes the HelmCapsule (the operator uninstalls the release), or helm-uninstalls a legacy release. PVs and PVCs stay.
+// deleteBlockNodeCapsule deletes the HelmCapsule, if any, and waits for the operator to uninstall the release; it reports whether a capsule existed.
+func deleteBlockNodeCapsule(ctx context.Context, inputs models.BlockNodeInputs, capsuleProvider CapsuleKubeProvider) (bool, error) {
+	kc, err := capsuleProvider(ctx)
+	if err != nil {
+		return false, err
+	}
+
+	apiVersion := kube.SoloOperatorGroup + "/" + kube.SoloOperatorVersion
+	name := blockNodeCapsuleName(inputs)
+
+	exists, err := kc.ResourceExists(ctx, apiVersion, string(kube.KindHelmCapsule), inputs.Namespace, name)
+	if err != nil || !exists {
+		return false, err
+	}
+
+	if _, err := kc.DeleteResource(ctx, apiVersion, string(kube.KindHelmCapsule), inputs.Namespace, name); err != nil {
+		return false, err
+	}
+	// The operator's finalizer drops the CR only after its helm uninstall succeeds.
+	if err := waitForResourceGone(ctx, kc, apiVersion, string(kube.KindHelmCapsule), inputs.Namespace, name, nil); err != nil {
+		return false, errx.Decorate(err, reasons.PreconditionNotMet,
+			fmt.Sprintf("Inspect the capsule and its finalizer: kubectl -n %s describe helmcapsule %s", inputs.Namespace, name),
+			"Check the solo-operator logs: kubectl -n solo-operator logs deploy/solo-operator-controller-manager")
+	}
+	logx.As().Info().Str("name", name).Msg("HelmCapsule deleted and its Helm release uninstalled by the operator")
+	return true, nil
+}
+
+// uninstallBlockNode deletes the HelmCapsule when operator-managed, otherwise helm-uninstalls the release. PVs and PVCs stay.
 func uninstallBlockNode(
 	inputs models.BlockNodeInputs,
 	getManager func() (*blocknode.Manager, error),
 	capsuleProvider CapsuleKubeProvider,
 ) *automa.StepBuilder {
-	return automa.NewStepBuilder().WithId(UninstallBlockNodeStepId).
+	stepId := UninstallBlockNodeStepId
+	if !inputs.OperatorManaged {
+		stepId = InstallBlockNodeStepId // main's id for this step
+	}
+	return automa.NewStepBuilder().WithId(stepId).
 		WithExecute(func(ctx context.Context, stp automa.Step) *automa.Report {
-			kc, err := capsuleProvider(ctx)
-			if err != nil {
-				return automa.StepFailureReport(stp.Id(), automa.WithError(err))
-			}
-
-			apiVersion := kube.SoloOperatorGroup + "/" + kube.SoloOperatorVersion
-			name := blockNodeCapsuleName(inputs)
-
-			exists, err := kc.ResourceExists(ctx, apiVersion, string(kube.KindHelmCapsule), inputs.Namespace, name)
-			if err != nil {
-				return automa.StepFailureReport(stp.Id(), automa.WithError(err))
-			}
-
-			if exists {
-				// Operator-managed: delete the CR; the operator uninstalls the release.
-				if _, err := kc.DeleteResource(ctx, apiVersion, string(kube.KindHelmCapsule), inputs.Namespace, name); err != nil {
+			if inputs.OperatorManaged {
+				deleted, err := deleteBlockNodeCapsule(ctx, inputs, capsuleProvider)
+				if err != nil {
 					return automa.StepFailureReport(stp.Id(), automa.WithError(err))
 				}
-				// The operator's finalizer drops the CR only after its helm uninstall succeeds.
-				if err := waitForResourceGone(ctx, kc, apiVersion, string(kube.KindHelmCapsule), inputs.Namespace, name, nil); err != nil {
-					return automa.StepFailureReport(stp.Id(), automa.WithError(errx.Decorate(err, reasons.PreconditionNotMet,
-						fmt.Sprintf("Inspect the capsule and its finalizer: kubectl -n %s describe helmcapsule %s", inputs.Namespace, name),
-						"Check the solo-operator logs: kubectl -n solo-operator logs deploy/solo-operator-controller-manager")))
+				if deleted {
+					return automa.StepSuccessReport(stp.Id())
 				}
-				logx.As().Info().Str("name", name).Msg("HelmCapsule deleted and its Helm release uninstalled by the operator")
-				return automa.StepSuccessReport(stp.Id())
 			}
 
-			// Legacy path: no operator CR, so uninstall any weaver-helm-managed release.
+			// No capsule: uninstall the weaver-helm-managed release.
 			manager, err := getManager()
 			if err != nil {
 				return automa.StepFailureReport(stp.Id(), automa.WithError(err))
 			}
 
-			installed, err := manager.IsInstalled()
-			if err != nil {
-				return automa.StepFailureReport(stp.Id(), automa.WithError(err))
-			}
-			if !installed {
-				logx.As().Info().Str("release", inputs.Release).Msg("No HelmCapsule and no Helm release found; nothing to uninstall")
-				return automa.StepSuccessReport(stp.Id())
+			// Direct Helm keeps main's behavior: UninstallChart runs unconditionally and reports a missing release itself.
+			if inputs.OperatorManaged {
+				installed, err := manager.IsInstalled()
+				if err != nil {
+					return automa.StepFailureReport(stp.Id(), automa.WithError(err))
+				}
+				if !installed {
+					logx.As().Info().Str("release", inputs.Release).Msg("No HelmCapsule and no Helm release found; nothing to uninstall")
+					return automa.StepSuccessReport(stp.Id())
+				}
 			}
 
 			if err := manager.UninstallChart(ctx); err != nil {
@@ -305,6 +321,9 @@ func waitForBlockNode(getManager func() (*blocknode.Manager, error)) automa.Buil
 
 // UpgradeBlockNode applies the capsule for both upgrade and reconfigure, adopting a legacy Helm release in place.
 func UpgradeBlockNode(inputs models.BlockNodeInputs) *automa.WorkflowBuilder {
+	if !inputs.OperatorManaged {
+		return upgradeBlockNodeHelm(inputs)
+	}
 	blockNodeManagerProvider := newBlockNodeManagerProvider(inputs)
 
 	// Restart Cilium if the Service shape changed (#619).
@@ -373,6 +392,17 @@ func EnsureBlockNodeStorageMigrations(inputs models.BlockNodeInputs) automa.Buil
 		WithOnCompletion(func(ctx context.Context, stp automa.Step, rpt *automa.Report) {
 			notify.As().StepCompletion(ctx, stp, rpt, "Storage prepared for chart changes")
 		})
+}
+
+// deployBlockNode installs the block node: the capsule path never reuses values (a --force re-apply is a clean render), the Helm path installs and waits for the pod.
+func deployBlockNode(inputs models.BlockNodeInputs, getManager func() (*blocknode.Manager, error)) []automa.Builder {
+	if inputs.OperatorManaged {
+		return deployBlockNodeCapsule(inputs, getManager, false)
+	}
+	return []automa.Builder{
+		installBlockNode(inputs.Profile, inputs.ValuesFile, getManager),
+		waitForBlockNode(getManager),
+	}
 }
 
 // deployBlockNodeCapsule ensures the Orbit, applies the HelmCapsule, and waits for it to be ready.
@@ -497,8 +527,20 @@ func PurgeBlockNodeStorage(inputs models.BlockNodeInputs) *automa.WorkflowBuilde
 		})
 }
 
-// setBlockNodeReplicas re-applies the capsule with the new replicaCount, or scales the StatefulSet of a legacy release.
-func setBlockNodeReplicas(ctx context.Context, inputs models.BlockNodeInputs, manager *blocknode.Manager, kc CapsuleKubeClient, scaledDown bool) error {
+// setBlockNodeReplicas re-applies the capsule with the new replicaCount when operator-managed, otherwise scales the StatefulSet.
+func setBlockNodeReplicas(ctx context.Context, inputs models.BlockNodeInputs, manager *blocknode.Manager, capsuleProvider CapsuleKubeProvider, scaledDown bool) error {
+	replicas := int32(1)
+	if scaledDown {
+		replicas = 0
+	}
+	if !inputs.OperatorManaged {
+		return manager.ScaleStatefulSet(ctx, replicas)
+	}
+
+	kc, err := capsuleProvider(ctx)
+	if err != nil {
+		return err
+	}
 	apiVersion := kube.SoloOperatorGroup + "/" + kube.SoloOperatorVersion
 	name := blockNodeCapsuleName(inputs)
 
@@ -509,10 +551,6 @@ func setBlockNodeReplicas(ctx context.Context, inputs models.BlockNodeInputs, ma
 
 	if !exists {
 		// Legacy release: no operator to fight, scale the StatefulSet directly.
-		replicas := int32(1)
-		if scaledDown {
-			replicas = 0
-		}
 		return manager.ScaleStatefulSet(ctx, replicas)
 	}
 
@@ -524,11 +562,7 @@ func setBlockNodeReplicas(ctx context.Context, inputs models.BlockNodeInputs, ma
 	if deployed == nil {
 		deployed = map[string]interface{}{}
 	}
-	if scaledDown {
-		deployed["replicaCount"] = 0
-	} else {
-		deployed["replicaCount"] = 1
-	}
+	deployed["replicaCount"] = replicas
 	valuesYAML, err := yaml.Marshal(deployed)
 	if err != nil {
 		return err
@@ -544,16 +578,12 @@ func setBlockNodeReplicas(ctx context.Context, inputs models.BlockNodeInputs, ma
 func scaleDownBlockNode(inputs models.BlockNodeInputs, getManager func() (*blocknode.Manager, error), capsuleProvider CapsuleKubeProvider, stepId string) automa.Builder {
 	return automa.NewStepBuilder().WithId(stepId).
 		WithExecute(func(ctx context.Context, stp automa.Step) *automa.Report {
-			kc, err := capsuleProvider(ctx)
-			if err != nil {
-				return automa.StepFailureReport(stp.Id(), automa.WithError(err))
-			}
 			manager, err := getManager()
 			if err != nil {
 				return automa.StepFailureReport(stp.Id(), automa.WithError(err))
 			}
 
-			if err := setBlockNodeReplicas(ctx, inputs, manager, kc, true); err != nil {
+			if err := setBlockNodeReplicas(ctx, inputs, manager, capsuleProvider, true); err != nil {
 				return automa.StepFailureReport(stp.Id(), automa.WithError(err))
 			}
 
@@ -566,28 +596,24 @@ func scaleDownBlockNode(inputs models.BlockNodeInputs, getManager func() (*block
 			if v, _ := stp.State().Local().Bool(ConfiguredByThisStep); v == false {
 				return automa.StepSkippedReport(stp.Id())
 			}
-			kc, err := capsuleProvider(ctx)
-			if err != nil {
-				return automa.StepFailureReport(stp.Id(), automa.WithError(err))
-			}
 			manager, err := getManager()
 			if err != nil {
 				return automa.StepFailureReport(stp.Id(), automa.WithError(err))
 			}
-			if err := setBlockNodeReplicas(ctx, inputs, manager, kc, false); err != nil {
+			if err := setBlockNodeReplicas(ctx, inputs, manager, capsuleProvider, false); err != nil {
 				return automa.StepFailureReport(stp.Id(), automa.WithError(err))
 			}
 			return automa.StepSuccessReport(stp.Id())
 		}).
 		WithPrepare(func(ctx context.Context, stp automa.Step) (context.Context, error) {
-			notify.As().StepStart(ctx, stp, "Scaling down Block Node")
+			notify.As().StepStart(ctx, stp, "Scaling down Block Node StatefulSet")
 			return ctx, nil
 		}).
 		WithOnFailure(func(ctx context.Context, stp automa.Step, rpt *automa.Report) {
-			notify.As().StepFailure(ctx, stp, rpt, "Failed to scale down Block Node")
+			notify.As().StepFailure(ctx, stp, rpt, "Failed to scale down Block Node StatefulSet")
 		}).
 		WithOnCompletion(func(ctx context.Context, stp automa.Step, rpt *automa.Report) {
-			notify.As().StepCompletion(ctx, stp, rpt, "Block Node scaled down successfully")
+			notify.As().StepCompletion(ctx, stp, rpt, "Block Node StatefulSet scaled down successfully")
 		})
 }
 
@@ -655,16 +681,12 @@ func clearBlockNodeStorage(getManager func() (*blocknode.Manager, error)) automa
 func scaleUpBlockNode(inputs models.BlockNodeInputs, getManager func() (*blocknode.Manager, error), capsuleProvider CapsuleKubeProvider) automa.Builder {
 	return automa.NewStepBuilder().WithId(ScaleUpBlockNodeStepId).
 		WithExecute(func(ctx context.Context, stp automa.Step) *automa.Report {
-			kc, err := capsuleProvider(ctx)
-			if err != nil {
-				return automa.StepFailureReport(stp.Id(), automa.WithError(err))
-			}
 			manager, err := getManager()
 			if err != nil {
 				return automa.StepFailureReport(stp.Id(), automa.WithError(err))
 			}
 
-			if err := setBlockNodeReplicas(ctx, inputs, manager, kc, false); err != nil {
+			if err := setBlockNodeReplicas(ctx, inputs, manager, capsuleProvider, false); err != nil {
 				return automa.StepFailureReport(stp.Id(), automa.WithError(err))
 			}
 
@@ -677,28 +699,24 @@ func scaleUpBlockNode(inputs models.BlockNodeInputs, getManager func() (*blockno
 			if v, _ := stp.State().Local().Bool(ConfiguredByThisStep); v == false {
 				return automa.StepSkippedReport(stp.Id())
 			}
-			kc, err := capsuleProvider(ctx)
-			if err != nil {
-				return automa.StepFailureReport(stp.Id(), automa.WithError(err))
-			}
 			manager, err := getManager()
 			if err != nil {
 				return automa.StepFailureReport(stp.Id(), automa.WithError(err))
 			}
-			if err := setBlockNodeReplicas(ctx, inputs, manager, kc, true); err != nil {
+			if err := setBlockNodeReplicas(ctx, inputs, manager, capsuleProvider, true); err != nil {
 				return automa.StepFailureReport(stp.Id(), automa.WithError(err))
 			}
 			return automa.StepSuccessReport(stp.Id())
 		}).
 		WithPrepare(func(ctx context.Context, stp automa.Step) (context.Context, error) {
-			notify.As().StepStart(ctx, stp, "Scaling up Block Node")
+			notify.As().StepStart(ctx, stp, "Scaling up Block Node StatefulSet")
 			return ctx, nil
 		}).
 		WithOnFailure(func(ctx context.Context, stp automa.Step, rpt *automa.Report) {
-			notify.As().StepFailure(ctx, stp, rpt, "Failed to scale up Block Node")
+			notify.As().StepFailure(ctx, stp, rpt, "Failed to scale up Block Node StatefulSet")
 		}).
 		WithOnCompletion(func(ctx context.Context, stp automa.Step, rpt *automa.Report) {
-			notify.As().StepCompletion(ctx, stp, rpt, "Block Node scaled up successfully")
+			notify.As().StepCompletion(ctx, stp, rpt, "Block Node StatefulSet scaled up successfully")
 		})
 }
 

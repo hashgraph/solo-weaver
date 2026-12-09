@@ -44,12 +44,13 @@ func deployedStateForUpgrade(trafficShapingEnabled bool) state.State {
 func upgradeInputs() models.UserInputs[models.BlockNodeInputs] {
 	return models.UserInputs[models.BlockNodeInputs]{
 		Custom: models.BlockNodeInputs{
-			Namespace:    "block-node-ns",
-			Release:      "block-node",
-			Chart:        "oci://example.com/block-node",
-			ChartVersion: "0.31.0",
-			Storage:      models.BlockNodeStorage{BasePath: "/mnt/storage"},
-			ReuseValues:  true,
+			OperatorManaged: true,
+			Namespace:       "block-node-ns",
+			Release:         "block-node",
+			Chart:           "oci://example.com/block-node",
+			ChartVersion:    "0.31.0",
+			Storage:         models.BlockNodeStorage{BasePath: "/mnt/storage"},
+			ReuseValues:     true,
 		},
 	}
 }

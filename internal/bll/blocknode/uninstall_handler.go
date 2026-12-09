@@ -66,10 +66,10 @@ func (h *UninstallHandler) BuildWorkflow(
 	// Each step is idempotent and skips gracefully when the plane was never
 	// installed or was already removed, so this runs unconditionally.
 	withPlaneTeardown := func(chartSteps ...automa.Builder) []automa.Builder {
-		out := []automa.Builder{
+		out := append(directHelmGuard(ins), []automa.Builder{
 			steps.WriteBlockNodeDaemonConfigStep(models.Paths(), ins.Namespace, daemon.StatuszConfig{}, false),
 			steps.RestartDaemonServiceStep(),
-		}
+		}...)
 		out = append(out, chartSteps...)
 		return append(out,
 			steps.NetworkPolicyDeleteAll(),

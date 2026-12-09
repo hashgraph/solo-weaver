@@ -21,6 +21,16 @@ task uat:alloy         # Alloy install/uninstall (requires setup + Docker)
 task uat:teardown      # Uninstall everything
 ```
 
+The block node runs on the direct Helm path by default. To run any scenario on the experimental
+solo-operator path (the `BlockNodeOperatorManaged` feature gate, which adds `--experimental` to every
+`block node` command), set `BN_OPERATOR=true`, or use the operator variants:
+
+```bash
+task uat:lifecycle:operator       # same as BN_OPERATOR=true task uat:lifecycle
+task uat:compat:operator          # the legacy Helm release is adopted into a HelmCapsule
+task uat:purge-storage:operator
+```
+
 These tasks are designed to run inside any Linux VM — both the local UTM VM
 (via `task vm:ssh:proxy`) and CI QEMU VMs (via the `zxc-uat-test.yaml` workflow).
 

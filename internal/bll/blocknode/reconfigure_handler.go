@@ -107,9 +107,8 @@ func (h *ReconfigureHandler) BuildWorkflow(
 		return nil, err
 	}
 
-	stepList := append(steps.OperatorPrechecks(steps.BlockNodeCRDs...), networkSteps...)
+	stepList := append(blockNodePrechecks(ins), networkSteps...)
 
-	// The operator rolls the pod on a values change, so there is no restart step; --no-restart has no effect.
 	var workflowId string
 	switch {
 	case plan.recreate:
@@ -128,9 +127,32 @@ func (h *ReconfigureHandler) BuildWorkflow(
 			steps.PurgeBlockNodeStorage(plan.purgeIns),
 			steps.UpgradeBlockNode(ins),
 		)
-	default:
+	case ins.OperatorManaged:
+		// The operator rolls the pod on a values change, so there is no restart step; --no-restart has no effect.
 		workflowId = "block-node-reconfigure"
 		stepList = append(stepList, steps.UpgradeBlockNode(ins))
+	default:
+		stepList = append(stepList, steps.UpgradeBlockNode(ins))
+		switch {
+		case ins.NoRestart:
+			// Opt-out: apply new values via helm but skip the rollout-restart.
+			workflowId = "block-node-reconfigure-no-restart"
+		case ins.LeaveScaledDown:
+			// A rollout-restart would recreate the pod only for the trailing
+			// scale-down to remove it again.
+			workflowId = "block-node-reconfigure-scaled-down"
+		default:
+			// Default: apply new values then trigger a rolling restart so ConfigMap-only
+			// changes are picked up by the running pod.
+			workflowId = "block-node-reconfigure"
+			stepList = append(stepList, steps.RolloutRestartBlockNode(ins))
+		}
+	}
+
+	// Helm path: --no-scale-up must be the last word, as the branches it can reach all end in
+	// a helm upgrade, which re-asserts the chart's replica default. The operator path pins replicaCount in the values.
+	if !ins.OperatorManaged && ins.LeaveScaledDown {
+		stepList = append(stepList, steps.ScaleDownBlockNodeAfterUpgrade(ins))
 	}
 
 	return automa.NewWorkflowBuilder().WithId(workflowId).Steps(stepList...), nil

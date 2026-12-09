@@ -38,6 +38,12 @@ func Catalog() gatekit.Registry {
 				{ActiveFrom: 1, Default: true, Maturity: gatekit.Alpha},
 			},
 		},
+		BlockNodeOperatorManaged: {
+			Description: "Manage block node lifecycle through solo-operator.",
+			Specs: gatekit.VersionedSpecs{
+				{ActiveFrom: 1, Default: true, Maturity: gatekit.Alpha},
+			},
+		},
 		KubeClusterUpgrade: {
 			Description: "Upgrade the Kubernetes cluster along the k8s/Cilium ladder (`kube cluster upgrade`).",
 			Specs: gatekit.VersionedSpecs{
@@ -51,20 +57,9 @@ func Catalog() gatekit.Registry {
 		// it is ready to dogfood), register it Default:false — dormant, so no opt-in
 		// can switch the half-done path on — and flip to Default:true once ready.
 		// Uncomment each (and its constant in features.go) in its implementing PR:
-		//   - BlockNodeOperatorManaged (operator HelmCapsule path) -> PR #1364.
-		//     Block node has two deployment models: BlockNodeProvisionerManaged
-		//     (direct Helm, GA, in the floor above) is today's default; the
-		//     operator model is the Alpha alternative the gate selects, with the
-		//     provisioner model as the fallback.
 		//   - ConsensusNodeMigrationSoak (`consensus migration soak` watcher).
 		//   - SelfUpgrade (paired CLI/daemon self-upgrade, #500).
 		//
-		// BlockNodeOperatorManaged: {
-		// 	Description: "Manage block node lifecycle through solo-operator.",
-		// 	Specs: gatekit.VersionedSpecs{
-		// 		{ActiveFrom: 1, Default: false, Maturity: gatekit.Alpha},
-		// 	},
-		// },
 		// ConsensusNodeMigrationSoak: {
 		// 	Description: "Soak-watch health during consensus migration (`consensus migration soak`).",
 		// 	Specs: gatekit.VersionedSpecs{

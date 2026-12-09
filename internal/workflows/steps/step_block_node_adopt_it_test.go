@@ -27,7 +27,7 @@ import (
 
 const legacyOnlyAnnotation = "legacy.test/adopted"
 
-func runSteps(t *testing.T, id string, builders ...automa.Builder) {
+func mustRunWorkflow(t *testing.T, id string, builders ...automa.Builder) {
 	t.Helper()
 	wf, err := automa.NewWorkflowBuilder().WithId(id).Steps(builders...).Build()
 	require.NoError(t, err)
@@ -40,7 +40,7 @@ func runSteps(t *testing.T, id string, builders ...automa.Builder) {
 // both the HelmCapsule and the Helm release are gone.
 func removeBlockNode(t *testing.T, inputs models.BlockNodeInputs, hm helm.Manager, kc *kube.Client) {
 	t.Helper()
-	runSteps(t, "remove-existing-block-node", UninstallBlockNode(inputs))
+	mustRunWorkflow(t, "remove-existing-block-node", UninstallBlockNode(inputs))
 
 	require.Eventually(t, func() bool {
 		capsule, _ := kc.ResourceExists(context.Background(), kube.SoloOperatorAPIVersion, string(kube.KindHelmCapsule), inputs.Namespace, blockNodeCapsuleName(inputs))
@@ -104,7 +104,7 @@ func TestUpgradeBlockNode_AdoptsLegacyHelmRelease(t *testing.T) {
 
 	testutil.Reset(t)
 	SetupPrerequisitesToLevel(t, SetupMetalLBLevel)
-	runSteps(t, "install-solo-operator", InstallSoloOperator("", false))
+	mustRunWorkflow(t, "install-solo-operator", InstallSoloOperator("", false))
 
 	inputs := newTestBlockNodeInputs(models.ProfileLocal)
 	inputs.ReuseValues = true
@@ -118,7 +118,7 @@ func TestUpgradeBlockNode_AdoptsLegacyHelmRelease(t *testing.T) {
 	removeBlockNode(t, inputs, hm, kc)
 
 	getManager := newBlockNodeManagerProvider(inputs)
-	runSteps(t, "legacy-block-node-prereqs",
+	mustRunWorkflow(t, "legacy-block-node-prereqs",
 		EnsureHederaOwnerStep(),
 		setupBlockNodeStorage(getManager),
 		createBlockNodeNamespace(getManager),

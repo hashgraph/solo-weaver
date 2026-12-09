@@ -32,6 +32,7 @@ import (
 // Block-node steps that drive a HelmCapsule instead of the Helm SDK (#1319).
 const (
 	PrecheckBlockNodeStepId            = "precheck-block-node"
+	PrecheckBlockNodeNotOperatorStepId = "precheck-block-node-not-operator-managed"
 	EnsureBlockNodeOrbitStepId         = "ensure-block-node-orbit"
 	CreateBlockNodeCapsuleStepId       = "create-block-node-capsule"
 	WaitForBlockNodeCapsuleReadyStepId = "wait-block-node-capsule-ready"
@@ -125,6 +126,59 @@ func buildBlockNodeHelmCapsule(inputs models.BlockNodeInputs, valuesYAML []byte,
 // freshRetryAnnotation makes each apply a new attempt, so a re-run after a failure is not stuck on exhausted retries.
 func freshRetryAnnotation() map[string]string {
 	return map[string]string{operatorv1alpha1.HelmCapsuleRetryAnnotation: time.Now().UTC().Format(time.RFC3339Nano)}
+}
+
+// PrecheckBlockNodeNotOperatorManaged guards the direct-Helm path: an operator-managed block node would revert any out-of-band Helm change, so it is refused.
+func PrecheckBlockNodeNotOperatorManaged(inputs models.BlockNodeInputs, provider CapsuleKubeProvider) automa.Builder {
+	return automa.NewStepBuilder().WithId(PrecheckBlockNodeNotOperatorStepId).
+		WithExecute(func(ctx context.Context, stp automa.Step) *automa.Report {
+			kc, err := provider(ctx)
+			if err != nil {
+				return automa.StepFailureReport(stp.Id(), automa.WithError(errx.Decorate(
+					errorx.IllegalState.Wrap(err, "cannot connect to Kubernetes cluster"),
+					reasons.PreconditionNotMet,
+					"Verify your kubeconfig and that 'kubectl get nodes' works")))
+			}
+
+			crdName := string(kube.KindHelmCapsule)
+			crdExists, err := kc.ResourceExists(ctx, "apiextensions.k8s.io/v1", "CustomResourceDefinition", "", "helmcapsules."+kube.SoloOperatorGroup)
+			if err != nil {
+				return automa.StepFailureReport(stp.Id(), automa.WithError(errx.Decorate(
+					errorx.IllegalState.Wrap(err, "failed to check the %s CRD", crdName),
+					reasons.PreconditionNotMet,
+					"Verify cluster connectivity and that your kubeconfig has RBAC to read CustomResourceDefinitions")))
+			}
+			if !crdExists {
+				return automa.StepSuccessReport(stp.Id())
+			}
+
+			name := blockNodeCapsuleName(inputs)
+			exists, err := kc.ResourceExists(ctx, kube.SoloOperatorAPIVersion, crdName, inputs.Namespace, name)
+			if err != nil {
+				return automa.StepFailureReport(stp.Id(), automa.WithError(errx.Decorate(
+					errorx.IllegalState.Wrap(err, "failed to check HelmCapsule %s", name),
+					reasons.PreconditionNotMet,
+					"Verify cluster connectivity and RBAC for reading HelmCapsule resources")))
+			}
+			if exists {
+				return automa.StepFailureReport(stp.Id(), automa.WithError(errx.Decorate(
+					errorx.IllegalState.New("block node is managed by solo-operator (HelmCapsule %q exists); direct Helm management is disabled for it", name),
+					reasons.PreconditionNotMet,
+					"Run this command with --experimental (or SOLO_PROVISIONER_ENABLE_BLOCK_NODE_OPERATOR_MANAGED=1) to manage it through solo-operator")))
+			}
+
+			return automa.StepSuccessReport(stp.Id())
+		}).
+		WithPrepare(func(ctx context.Context, stp automa.Step) (context.Context, error) {
+			notify.As().StepStart(ctx, stp, "Checking block node is not operator-managed")
+			return ctx, nil
+		}).
+		WithOnFailure(func(ctx context.Context, stp automa.Step, rpt *automa.Report) {
+			notify.As().StepFailure(ctx, stp, rpt, "Block node is operator-managed")
+		}).
+		WithOnCompletion(func(ctx context.Context, stp automa.Step, rpt *automa.Report) {
+			notify.As().StepCompletion(ctx, stp, rpt, "Block node is not operator-managed")
+		})
 }
 
 // PrecheckBlockNode fails when the HelmCapsule already exists, unless --force.

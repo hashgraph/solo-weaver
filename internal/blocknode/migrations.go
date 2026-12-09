@@ -40,6 +40,23 @@ import (
 // version, so the new optional-storage volumes exist when the operator renders the
 // chart against them.
 func BuildStorageMigrationWorkflow(manager *Manager, profile, valuesFile string) (*automa.WorkflowBuilder, error) {
+	plan, err := planStorageMigrations(manager, profile, valuesFile)
+	if err != nil || plan == nil {
+		return nil, err
+	}
+	return plan.workflow, nil
+}
+
+// storageMigrationPlan is the applicable storage migrations and the workflow that runs them.
+type storageMigrationPlan struct {
+	workflow         *automa.WorkflowBuilder
+	mctx             *migration.Context
+	migrations       []migration.Migration
+	installedVersion string
+}
+
+// planStorageMigrations returns nil when the installed version is unknown or no migration applies.
+func planStorageMigrations(manager *Manager, profile, valuesFile string) (*storageMigrationPlan, error) {
 	installedVersion, err := manager.GetInstalledVersion()
 	if err != nil {
 		return nil, errorx.IllegalState.Wrap(err, "failed to get installed version")
@@ -76,7 +93,10 @@ func BuildStorageMigrationWorkflow(manager *Manager, profile, valuesFile string)
 	mctx.Data.Set(ctxKeyProfile, profile)
 	mctx.Data.Set(ctxKeyValuesFile, valuesFile)
 
-	// Storage-prep steps only (PV/PVC creation); the chart move is the operator-driven
-	// HelmCapsule patch in steps.UpgradeBlockNode.
-	return migration.MigrationsToWorkflow(migrations, mctx), nil
+	return &storageMigrationPlan{
+		workflow:         migration.MigrationsToWorkflow(migrations, mctx),
+		mctx:             mctx,
+		migrations:       migrations,
+		installedVersion: installedVersion,
+	}, nil
 }

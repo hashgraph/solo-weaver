@@ -2,6 +2,11 @@
 
 version: 3
 
+# BN_OPERATOR=true (env or task arg) runs the block node commands on the experimental solo-operator path;
+# the default is the direct Helm path.
+env:
+  BN_FLAGS: '{{if eq (default "false" .BN_OPERATOR) "true"}}--experimental{{end}}'
+
 tasks:
   uat:bootstrap:
     desc: "Bootstrap VM: self-install the solo-provisioner binary only"
@@ -182,7 +187,7 @@ tasks:
         [ "$NON_INTERACTIVE" = "true" ] && INSTALL_ARGS="$INSTALL_ARGS --non-interactive"
 
         echo -e "\n▶ Block node install (${BN_VERSION:-config default})"
-        sudo solo-provisioner --skip-hardware-checks block node install $INSTALL_ARGS
+        sudo solo-provisioner --skip-hardware-checks block node install $BN_FLAGS $INSTALL_ARGS
 
 
         echo -e "\n▶ Verify install (${BN_VERSION:-config default})"
@@ -234,7 +239,7 @@ tasks:
 
 
         echo -e '\n▶ Block node uninstall'
-        sudo solo-provisioner block node uninstall -p local \
+        sudo solo-provisioner block node uninstall $BN_FLAGS -p local \
           -c /mnt/solo-weaver/test/config/config_with_proxy.yaml -y || true
 
 
@@ -263,7 +268,7 @@ tasks:
 
 
         echo -e '\n▶ Upgrade to v0.29.0'
-        sudo solo-provisioner --skip-hardware-checks block node upgrade -p local \
+        sudo solo-provisioner --skip-hardware-checks block node upgrade $BN_FLAGS -p local \
           --chart-version 0.29.0 \
           -c /mnt/solo-weaver/test/config/config_with_proxy.yaml
 
@@ -282,7 +287,7 @@ tasks:
 
 
         echo -e '\n▶ Upgrade to v0.30.2 using --chart-version flag'
-        sudo solo-provisioner --skip-hardware-checks block node upgrade -p local \
+        sudo solo-provisioner --skip-hardware-checks block node upgrade $BN_FLAGS -p local \
           --chart-version 0.30.2 \
           -c /mnt/solo-weaver/test/config/config_with_proxy.yaml
 
@@ -301,7 +306,7 @@ tasks:
 
 
         echo -e '\n▶ Upgrade to latest (v0.44.3) using updated chartVersion in config'
-        sudo solo-provisioner --skip-hardware-checks block node upgrade -p local \
+        sudo solo-provisioner --skip-hardware-checks block node upgrade $BN_FLAGS -p local \
           -c /mnt/solo-weaver/test/config/config_with_proxy_latest.yaml
 
 
@@ -325,7 +330,7 @@ tasks:
 
 
         echo -e '\n▶ Block node reset'
-        sudo solo-provisioner --skip-hardware-checks block node reset -p local \
+        sudo solo-provisioner --skip-hardware-checks block node reset $BN_FLAGS -p local \
           -c /mnt/solo-weaver/test/config/config_with_proxy.yaml
 
         echo ''
@@ -382,7 +387,7 @@ tasks:
 
 
         echo -e '\n▶ Variant 1/3: uninstall (no flag) — helm release should go; PV/PVC + data should stay'
-        sudo solo-provisioner block node uninstall -p local -c "$CONFIG" -y
+        sudo solo-provisioner block node uninstall $BN_FLAGS -p local -c "$CONFIG" -y
 
         helm list -n "$NS" -q | grep -q . && { echo "FAIL: helm release still present"; exit 1; }
         PVCS=$(count_release_pvcs); PVS=$(count_release_pvs)
@@ -393,11 +398,11 @@ tasks:
 
 
         echo -e '\n▶ Re-installing for variant 2'
-        sudo solo-provisioner --skip-hardware-checks block node install -p local -c "$CONFIG"
+        sudo solo-provisioner --skip-hardware-checks block node install $BN_FLAGS -p local -c "$CONFIG"
 
 
         echo -e '\n▶ Variant 2/3: uninstall --with-reset — helm + data should go; PV/PVC should stay'
-        sudo solo-provisioner block node uninstall -p local -c "$CONFIG" --with-reset -y
+        sudo solo-provisioner block node uninstall $BN_FLAGS -p local -c "$CONFIG" --with-reset -y
 
         helm list -n "$NS" -q | grep -q . && { echo "FAIL: helm release still present"; exit 1; }
         PVCS=$(count_release_pvcs); PVS=$(count_release_pvs)
@@ -408,11 +413,11 @@ tasks:
 
 
         echo -e '\n▶ Re-installing for variant 3'
-        sudo solo-provisioner --skip-hardware-checks block node install -p local -c "$CONFIG"
+        sudo solo-provisioner --skip-hardware-checks block node install $BN_FLAGS -p local -c "$CONFIG"
 
 
         echo -e '\n▶ Variant 3/3: uninstall --purge-storage — everything (helm + data + PV/PVC) should go'
-        sudo solo-provisioner block node uninstall -p local -c "$CONFIG" --purge-storage -y
+        sudo solo-provisioner block node uninstall $BN_FLAGS -p local -c "$CONFIG" --purge-storage -y
 
         helm list -n "$NS" -q | grep -q . && { echo "FAIL: helm release still present"; exit 1; }
         PVCS=$(count_release_pvcs); PVS=$(count_release_pvs)
@@ -621,10 +626,14 @@ tasks:
         echo "   New version: $NEW_VER"
 
 
-        echo -e '\n▶ Step 9: Install solo-operator, then upgrade block node (adopts the legacy Helm release; triggers startup migrations if needed)'
-        (cd /mnt/solo-weaver && task uat:operator)
+        if [ "${BN_OPERATOR:-false}" = "true" ]; then
+          echo -e '\n▶ Step 9: Install solo-operator, then upgrade block node (adopts the legacy Helm release; triggers startup migrations if needed)'
+          (cd /mnt/solo-weaver && task uat:operator)
+        else
+          echo -e '\n▶ Step 9: Upgrade block node with direct Helm (triggers startup migrations if needed)'
+        fi
         REV_BEFORE=$(helm history block-node -n block-node -o json | tr '{' '\n' | sed -n 's/.*"revision":\([0-9]*\).*/\1/p' | tail -1)
-        sudo solo-provisioner --skip-hardware-checks block node upgrade -p local \
+        sudo solo-provisioner --skip-hardware-checks block node upgrade $BN_FLAGS -p local \
           -c /mnt/solo-weaver/test/config/config_with_proxy_latest.yaml
 
 
@@ -656,14 +665,19 @@ tasks:
         fi
 
 
-        echo -e '\n▶ Step 11: Verify block node is running under solo-operator'
+        echo -e '\n▶ Step 11: Verify block node is running'
         kubectl get pods -n block-node
-        PHASE=$(kubectl get helmcapsule block-node -n block-node -o jsonpath='{.status.phase}' 2>/dev/null || echo "MISSING")
-        [ "$PHASE" = "Succeeded" ] || { echo "FAIL: expected the legacy release to be adopted into HelmCapsule block-node (phase Succeeded), got: $PHASE"; exit 1; }
         REV_AFTER=$(helm history block-node -n block-node -o json | tr '{' '\n' | sed -n 's/.*"revision":\([0-9]*\).*/\1/p' | tail -1)
-        [ "$REV_AFTER" -gt "$REV_BEFORE" ] || { echo "FAIL: expected a new Helm revision after adoption (before $REV_BEFORE, after $REV_AFTER)"; exit 1; }
-        echo "   HelmCapsule block-node: $PHASE; Helm revision $REV_BEFORE -> $REV_AFTER"
-        CHART_VER=$(helm list -n block-node -o json | sed -n 's/.*"chart":"[^"]*-\([0-9]*\.[0-9]*\.[0-9]*\)".*/\1/p')
+        [ "$REV_AFTER" -gt "$REV_BEFORE" ] || { echo "FAIL: expected a new Helm revision after the upgrade (before $REV_BEFORE, after $REV_AFTER)"; exit 1; }
+        if [ "${BN_OPERATOR:-false}" = "true" ]; then
+          PHASE=$(kubectl get helmcapsule block-node -n block-node -o jsonpath='{.status.phase}' 2>/dev/null || echo "MISSING")
+          [ "$PHASE" = "Succeeded" ] || { echo "FAIL: expected the legacy release to be adopted into HelmCapsule block-node (phase Succeeded), got: $PHASE"; exit 1; }
+          echo "   HelmCapsule block-node: $PHASE; Helm revision $REV_BEFORE -> $REV_AFTER"
+        else
+          ! kubectl get helmcapsule block-node -n block-node >/dev/null 2>&1 || { echo "FAIL: direct Helm upgrade must not create a HelmCapsule"; exit 1; }
+          echo "   Direct Helm release; revision $REV_BEFORE -> $REV_AFTER; no HelmCapsule"
+        fi
+        CHART_VER=$(helm list -n block-node -o json | sed -n 's/.*"chart":"[^"]*-\([0-9]*\.[0-9]*\.[0-9]*\).*/\1/p')
         echo "   Chart version: $CHART_VER"
 
 
@@ -791,7 +805,7 @@ tasks:
 
 
         echo -e "\n▶ Upgrade to BN ${POST_35_VERSION} with tier1-rfh preset"
-        sudo solo-provisioner --skip-hardware-checks block node upgrade -p local \
+        sudo solo-provisioner --skip-hardware-checks block node upgrade $BN_FLAGS -p local \
           --chart-version "$POST_35_VERSION" \
           --plugin-preset tier1-rfh \
           --non-interactive \
@@ -811,7 +825,7 @@ tasks:
 
 
         echo -e "\n▶ Upgrade to BN ${POST_391_VERSION} with tier1-rfh preset"
-        sudo solo-provisioner --skip-hardware-checks block node upgrade -p local \
+        sudo solo-provisioner --skip-hardware-checks block node upgrade $BN_FLAGS -p local \
           --chart-version "$POST_391_VERSION" \
           --plugin-preset tier1-rfh \
           --non-interactive \
@@ -835,7 +849,7 @@ tasks:
 
 
         echo -e "\n▶ Upgrade to BN ${POST_APP_STATE_VERSION} with tier1-rfh preset"
-        sudo solo-provisioner --skip-hardware-checks block node upgrade -p local \
+        sudo solo-provisioner --skip-hardware-checks block node upgrade $BN_FLAGS -p local \
           --chart-version "$POST_APP_STATE_VERSION" \
           --plugin-preset tier1-rfh \
           --non-interactive \
@@ -863,6 +877,33 @@ tasks:
       - task: uat:setup
       - task: uat:core
       - task: uat:teardown
+
+  uat:lifecycle:operator:
+    desc: "uat:lifecycle with the block node on the experimental solo-operator path"
+    interactive: true
+    env:
+      BN_OPERATOR: "true"
+      BN_FLAGS: "--experimental"
+    cmds:
+      - task uat:lifecycle
+
+  uat:compat:operator:
+    desc: "uat:compat with the legacy release adopted into a HelmCapsule (solo-operator path)"
+    interactive: true
+    env:
+      BN_OPERATOR: "true"
+      BN_FLAGS: "--experimental"
+    cmds:
+      - task uat:compat
+
+  uat:purge-storage:operator:
+    desc: "uat:purge-storage with the block node on the experimental solo-operator path"
+    interactive: true
+    env:
+      BN_OPERATOR: "true"
+      BN_FLAGS: "--experimental"
+    cmds:
+      - task uat:purge-storage
 
   uat:all:
     desc: "Run all acceptance tests (inside VM: lifecycle + teleport + alloy + compat). Requires Docker."

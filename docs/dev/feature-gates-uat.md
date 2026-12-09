@@ -2,8 +2,9 @@
 
 How to verify the feature-gate system (epic #1275) end to end. Design and background:
 [feature-gates.md](feature-gates.md). Alphas under test today: `ConsensusNodeOperatorManaged`
-(the `consensus` group) and `KubeClusterUpgrade` (`kube cluster upgrade`); both are ready
-(`Default: true`).
+(the `consensus` group), `BlockNodeOperatorManaged` (the operator path of `block node`, which is
+always available and switches on `--experimental`) and `KubeClusterUpgrade` (`kube cluster upgrade`);
+all are ready (`Default: true`).
 
 ## 1. Automated tests
 

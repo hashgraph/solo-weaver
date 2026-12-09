@@ -78,6 +78,7 @@ func reconfigureInputsWithFlags(basePath string, resetStorage, purgeStorage bool
 func reconfigureInputsTS(basePath string, trafficShapingEnabled bool) models.UserInputs[models.BlockNodeInputs] {
 	return models.UserInputs[models.BlockNodeInputs]{
 		Custom: models.BlockNodeInputs{
+			OperatorManaged:       true,
 			Namespace:             "block-node-ns",
 			Release:               "block-node",
 			Chart:                 "oci://example.com/block-node",

@@ -53,7 +53,7 @@ func (h *ResetHandler) BuildWorkflow(
 	}
 
 	wb := automa.NewWorkflowBuilder().WithId(workflowId).
-		Steps(steps.ResetBlockNode(plan.purgeIns.Storage, inputs.Custom))
+		Steps(append(directHelmGuard(inputs.Custom), steps.ResetBlockNode(plan.purgeIns.Storage, inputs.Custom))...)
 	return wb, nil
 }
 

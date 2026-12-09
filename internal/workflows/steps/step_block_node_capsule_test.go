@@ -21,11 +21,12 @@ import (
 
 func bnCapsuleInputs() models.BlockNodeInputs {
 	return models.BlockNodeInputs{
-		Namespace:    "block-node",
-		Release:      "block-node",
-		Chart:        "oci://ghcr.io/hiero-ledger/hiero-block-node",
-		ChartName:    "block-node-server",
-		ChartVersion: "0.44.2",
+		OperatorManaged: true,
+		Namespace:       "block-node",
+		Release:         "block-node",
+		Chart:           "oci://ghcr.io/hiero-ledger/hiero-block-node",
+		ChartName:       "block-node-server",
+		ChartVersion:    "0.44.2",
 	}
 }
 
@@ -242,9 +243,9 @@ func TestWaitForBlockNodeCapsuleReady_StaleSucceededIsNotReady(t *testing.T) {
 // readyOnApply turns the capsule Ready once a spec is applied, as the operator would.
 type readyOnApply struct{ *fakeCapsuleClient }
 
-func (r readyOnApply) ApplyTyped(ctx context.Context, obj runtime.Object) error {
+func (r readyOnApply) ApplyTyped(ctx context.Context, obj runtime.Object, opts ...kube.ApplyOption) error {
 	r.objects["block-node"] = capsuleStatus(string(operatorv1alpha1.PhaseSucceeded), "True", 3, 3).objects["block-node"]
-	return r.fakeCapsuleClient.ApplyTyped(ctx, obj)
+	return r.fakeCapsuleClient.ApplyTyped(ctx, obj, opts...)
 }
 
 func TestWaitForBlockNodeCapsuleReady_FailureRestoresPreviousSpec(t *testing.T) {

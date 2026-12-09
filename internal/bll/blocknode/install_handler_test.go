@@ -31,6 +31,7 @@ func newMinimalInstallHandler(managed ...bll.Component) *InstallHandler {
 func installInputs(basePath string, trafficShapingEnabled bool) models.UserInputs[models.BlockNodeInputs] {
 	return models.UserInputs[models.BlockNodeInputs]{
 		Custom: models.BlockNodeInputs{
+			OperatorManaged:       true,
 			Namespace:             "block-node-ns",
 			Release:               "block-node",
 			Chart:                 "oci://example.com/block-node",
