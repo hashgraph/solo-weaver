@@ -9,8 +9,11 @@ import (
 	"testing"
 	"time"
 
+	"github.com/automa-saga/automa"
 	"github.com/hashgraph/solo-weaver/internal/bll"
 	"github.com/hashgraph/solo-weaver/internal/rsl"
+	"github.com/hashgraph/solo-weaver/internal/state"
+	"github.com/hashgraph/solo-weaver/internal/workflows/steps"
 	"github.com/hashgraph/solo-weaver/pkg/models"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -175,4 +178,41 @@ func TestResolveStartPolicy(t *testing.T) {
 		require.NoError(t, resolveStartPolicy(context.Background(), c, in))
 		assert.Equal(t, models.StartPolicyAuto, in.StartPolicy)
 	})
+}
+
+// The reconcile wait runs after the apply and before the status report.
+func TestInstall_BuildWorkflow_WaitsForReconcileAfterCreate(t *testing.T) {
+	h := &InstallHandler{}
+	cur := state.State{}
+	cur.ClusterState.Created = true
+	in := models.UserInputs[models.ConsensusNodeInputs]{
+		Custom: models.ConsensusNodeInputs{Namespace: "ns", OrbitName: "ns", NodeId: 0, ReconcileTimeout: time.Minute},
+	}
+
+	wb, err := h.BuildWorkflow(cur, in)
+	require.NoError(t, err)
+	wf, err := wb.Build()
+	require.NoError(t, err)
+
+	ids := flattenStepIDs(t, wf)
+	n := len(ids)
+	require.GreaterOrEqual(t, n, 3)
+	assert.Equal(t, []string{
+		steps.CreateConsensusCapsuleStepId,
+		steps.WaitCapsuleReconciledStepId,
+		steps.ReportCapsuleStatusStepId,
+	}, ids[n-3:])
+}
+
+// A failed reconcile wait still records the node, so a later uninstall finds it.
+func TestPatchConsensusNodeState_RecordsTheNodeAfterAFailedWait(t *testing.T) {
+	full := &state.State{}
+	in := models.UserInputs[models.ConsensusNodeInputs]{
+		Custom: models.ConsensusNodeInputs{Namespace: "ns", OrbitName: "ns", NodeId: 0, LedgerId: "0x01"},
+	}
+	failed := automa.StepFailureReport(steps.WaitCapsuleReconciledStepId, automa.WithError(errors.New("not reconciled")))
+
+	require.NoError(t, patchConsensusNodeState()(full, in, failed))
+	assert.Contains(t, full.ConsensusNodes, models.ConsensusNodeStateKey("ns", 0))
+	assert.Contains(t, full.ConsensusOrbits, "ns")
 }

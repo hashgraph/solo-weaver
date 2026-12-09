@@ -328,6 +328,10 @@ type ConsensusNodeInputs struct {
 	// ReadyTimeout bounds how long start/stop wait for the node; 0 skips the wait.
 	ReadyTimeout time.Duration `json:"-"`
 
+	// ReconcileTimeout bounds how long install waits for the operator to reconcile
+	// the applied capsule; 0 skips the wait.
+	ReconcileTimeout time.Duration `json:"-"`
+
 	// Resolved config file contents (populated by BLL, not by CLI flags)
 	ConfigLog4j2                string `json:"-"`
 	ConfigSettings              string `json:"-"`
