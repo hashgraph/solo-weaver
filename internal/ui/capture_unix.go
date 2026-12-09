@@ -30,7 +30,9 @@ var dup2 = unix.Dup2
 // Returns an *os.File backed by a copy of the original stdout (for the output
 // handler to write to) and a cleanup function that restores both fds. Cleanup
 // runs once; later calls do nothing. If the capture cannot be set up, fd 1 and
-// 2 are left as they were and it returns os.Stdout with a no-op cleanup.
+// 2 are put back and it returns os.Stdout with a no-op cleanup. If they cannot
+// be put back, it returns as if the capture worked, so the caller still draws
+// on the terminal and cleanup tries the restore again.
 func CaptureOutput() (origStdout *os.File, cleanup func()) {
 	noCapture := func(err error) (*os.File, func()) {
 		logx.As().Warn().Err(err).Msg("Could not capture stdout/stderr; running without output capture")
@@ -59,15 +61,16 @@ func CaptureOutput() (origStdout *os.File, cleanup func()) {
 
 	// w.Fd() also puts the pipe in blocking mode, which writers on fd 1/2 expect.
 	if err := redirectStdio(int(w.Fd())); err != nil {
-		if restoreErr := restoreStdio(origStdoutFd, origStderrFd); restoreErr != nil {
-			logRestoreFailure(restoreErr)
-		} else {
+		restoreErr := restoreStdio(origStdoutFd, origStderrFd)
+		if restoreErr == nil {
 			_ = w.Close()
 			_ = r.Close()
 			_ = unix.Close(origStdoutFd)
 			_ = unix.Close(origStderrFd)
+			return noCapture(err)
 		}
-		return noCapture(err)
+		logx.As().Error().Err(errors.Join(err, restoreErr)).
+			Msg("Could not redirect stdout/stderr, nor put them back; cleanup will retry")
 	}
 
 	origStdout = os.NewFile(uintptr(origStdoutFd), "/dev/stdout")
@@ -75,7 +78,10 @@ func CaptureOutput() (origStdout *os.File, cleanup func()) {
 	return origStdout, func() {
 		once.Do(func() {
 			if err := restoreStdio(origStdoutFd, origStderrFd); err != nil {
-				logRestoreFailure(err)
+				// fd 1 or 2 stays on the pipe. The drain goroutine keeps the
+				// reader open; GC may close w and the saved fds later, which
+				// does not affect fd 1 or 2.
+				reportRestoreFailure(origStderrFd, err)
 				return
 			}
 			_ = w.Close()
@@ -111,8 +117,10 @@ func restoreStdio(origStdoutFd, origStderrFd int) error {
 	return errors.Join(errs...)
 }
 
-// logRestoreFailure is called when fd 1 or 2 is still on the capture pipe. The
-// caller then keeps the pipe and the saved fds open.
-func logRestoreFailure(err error) {
+// reportRestoreFailure tells the operator that terminal output stopped. The
+// log alone is not enough: console logging is off during a TUI run, and fd 2
+// may be on the pipe, so the notice goes to the saved stderr.
+func reportRestoreFailure(origStderrFd int, err error) {
 	logx.As().Error().Err(err).Msg("Could not restore stdout/stderr after output capture; terminal output stays discarded")
+	_, _ = unix.Write(origStderrFd, []byte("Terminal output stopped: could not restore stdout/stderr. See the log file.\n"))
 }

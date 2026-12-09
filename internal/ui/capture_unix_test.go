@@ -5,6 +5,7 @@
 package ui
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"os/exec"
@@ -61,7 +62,9 @@ func runCaptureHelper(t *testing.T, scenario string) (stdout, stderr string) {
 	require.NoError(t, err)
 	defer errFile.Close()
 
-	cmd := exec.Command(os.Args[0], "-test.run=^TestCaptureHelperProcess$")
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestCaptureHelperProcess$")
 	cmd.Env = append(os.Environ(), captureScenarioEnv+"="+scenario, captureResultEnv+"="+resultPath)
 	cmd.Stdout = outFile
 	cmd.Stderr = errFile
@@ -117,8 +120,25 @@ func TestCaptureOutput_StderrRedirectFails(t *testing.T) {
 	assert.Contains(t, stderr, "stderr after failed capture")
 }
 
-func TestCaptureOutput_RestoreFailsKeepsDraining(t *testing.T) {
-	runCaptureHelper(t, "restore-fails")
+func TestCaptureOutput_RedirectAndUndoFail(t *testing.T) {
+	// The error log goes to fd 1 while it is still on the pipe, so it is not checked here.
+	stdout, _ := runCaptureHelper(t, "redirect-and-undo-fail")
+	assert.Contains(t, stdout, "orig after failed undo")
+	assert.Contains(t, stdout, "stdout after cleanup")
+}
+
+func TestCaptureOutput_StdoutRestoreFailsKeepsDraining(t *testing.T) {
+	stdout, stderr := runCaptureHelper(t, "restore-fails-stdout")
+	assert.NotContains(t, stdout, "stdout after failed restore")
+	assert.Contains(t, stderr, "stderr after failed restore")
+	assert.Contains(t, stderr, "Terminal output stopped")
+}
+
+func TestCaptureOutput_StderrRestoreFailsKeepsDraining(t *testing.T) {
+	stdout, stderr := runCaptureHelper(t, "restore-fails-stderr")
+	assert.Contains(t, stdout, "stdout after failed restore")
+	assert.NotContains(t, stderr, "stderr after failed restore")
+	assert.Contains(t, stderr, "Terminal output stopped")
 }
 
 // --- child side ---
@@ -177,14 +197,16 @@ func (c *checker) write(stage string, f *os.File, msg string) {
 	}
 }
 
-// failDup2On makes the n-th dup2 call (1-based) fail and returns a restore func.
-func failDup2On(n int) func() {
+// failDup2On makes the given dup2 calls (1-based) fail and returns a restore func.
+func failDup2On(ns ...int) func() {
 	orig := dup2
 	calls := 0
 	dup2 = func(oldfd, newfd int) error {
 		calls++
-		if calls == n {
-			return unix.EBADF
+		for _, n := range ns {
+			if calls == n {
+				return unix.EBADF
+			}
 		}
 		return orig(oldfd, newfd)
 	}
@@ -278,13 +300,38 @@ func runCaptureScenario(scenario string) []string {
 		c.write("failed capture", os.Stdout, "stdout after failed capture")
 		c.write("failed capture", os.Stderr, "stderr after failed capture")
 
-	case "restore-fails":
+	case "redirect-and-undo-fail":
+		// Calls: redirect fd 1 (ok), redirect fd 2 (fails), undo fd 1 (fails), undo fd 2 (ok).
+		restoreSeam := failDup2On(2, 3)
+		orig, cleanup := CaptureOutput()
+		restoreSeam()
+		if orig == os.Stdout {
+			c.failf("fd 1 is still on the pipe, so os.Stdout draws nothing; want the saved stdout")
+		} else if id, err := identify(int(orig.Fd())); err != nil || id != stdio[0] {
+			c.failf("origStdout is not the original stdout (err=%v)", err)
+		} else {
+			c.write("failed undo", orig, "orig after failed undo")
+		}
+		cleanup()
+		c.sameStdio("cleanup after failed undo", stdio)
+		c.write("cleanup after failed undo", os.Stdout, "stdout after cleanup")
+
+	case "restore-fails-stdout", "restore-fails-stderr":
+		stuck, restored := 1, 2
+		if scenario == "restore-fails-stderr" {
+			stuck, restored = 2, 1
+		}
 		_, cleanup := CaptureOutput()
-		restoreSeam := failDup2On(1)
+		restoreSeam := failDup2On(stuck)
 		cleanup()
 		restoreSeam()
-		// fd 1 is still on the pipe. The reader must stay open, or this write
-		// gets EPIPE and the Go runtime kills the process with SIGPIPE.
+		cleanup = nil
+		forceGC()
+		if id, err := identify(restored); err != nil || id != stdio[restored-1] {
+			c.failf("fd %d was not restored (err=%v)", restored, err)
+		}
+		// The stuck fd is still on the pipe. Its reader must stay open, even
+		// after GC, or this write gets EPIPE and the runtime kills the process.
 		c.write("restore failed", os.Stdout, "stdout after failed restore")
 		c.write("restore failed", os.Stderr, "stderr after failed restore")
 
