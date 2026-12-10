@@ -129,7 +129,7 @@ task clean
 
 ### Test Tags
 
-- Unit tests: tagged `!integration` — run with `go test -race -cover -tags='!integration' ./internal/... ./pkg/... ./cmd/...`
+- Unit tests: tagged `!integration` — run with `go test -race -cover -tags='!integration' ./internal/... ./pkg/... ./cmd/... ./scripts/...`
 - Integration tests: tagged `integration` — require a running environment
 - Cluster-dependent tests: tagged `require_cluster` — require a Kubernetes cluster
 - Integration test files follow the naming convention `*_it_test.go`
