@@ -256,7 +256,8 @@ func runChartUpgrade(ctx context.Context, stp automa.Step, hm helm.Manager, spec
 		return automa.FailureReport(stp, automa.WithError(errx.Decorate(err, reasons.DownloadFailed,
 			fmt.Sprintf("Check that the host can download %s %s, then re-run the upgrade", spec.Chart, spec.Version))))
 	}
-	_, err = hm.UpgradeChart(ctx, spec.Release, local, "", spec.Namespace, helm.UpgradeChartOptions{
+	// A stop must not cut a Helm upgrade short: that leaves a failed release.
+	_, err = hm.UpgradeChart(context.WithoutCancel(ctx), spec.Release, local, "", spec.Namespace, helm.UpgradeChartOptions{
 		ValueOpts:   vals,
 		ReuseValues: recipe.reuse,
 		Wait:        true,

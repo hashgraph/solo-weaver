@@ -11,6 +11,7 @@ import (
 	"os"
 	"path"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/automa-saga/automa"
@@ -91,8 +92,26 @@ func RunWorkflow(ctx context.Context, fn func() (*automa.Report, error)) error {
 	// (Helm OCI pull, syspkg) write to the captured pipe, not the terminal.
 	origStdout, restoreStdout := ui.CaptureOutput()
 
+	restore := sync.OnceFunc(restoreStdout)
+
 	m := ui.NewModel()
-	program := tea.NewProgram(m, tea.WithOutput(origStdout))
+	opts := []tea.ProgramOption{tea.WithOutput(origStdout)}
+	it := InterrupterFrom(ctx)
+	if it != nil {
+		// Ctrl-C is a key press while the TUI owns the terminal.
+		m = m.WithInterrupt(func() { it.Request(false) })
+		opts = append(opts, tea.WithoutSignalHandler())
+	}
+	program := tea.NewProgram(m, opts...)
+	if it != nil {
+		defer it.takeOver(
+			func(level InterruptLevel, msg string) { program.Send(ui.InterruptMsg{Level: int(level), Text: msg}) },
+			func() {
+				program.Kill()
+				waitAtMost(program.Wait, tuiShutdownWait)
+				restore()
+			})()
+	}
 
 	// Replace the default notify handler to feed messages into the TUI.
 	prevHandler := *notify.As()
@@ -124,7 +143,7 @@ func RunWorkflow(ctx context.Context, fn func() (*automa.Report, error)) error {
 	finalModel, tuiErr := program.Run()
 
 	// Restore stdout, log, and detach the TUI log hook before printing the summary.
-	restoreStdout()
+	restore()
 	log.SetOutput(origLogOutput)
 	ui.SuppressConsoleLogging(ensureLogConfig())
 
@@ -163,6 +182,23 @@ func RunWorkflow(ctx context.Context, fn func() (*automa.Report, error)) error {
 		return fnErr
 	}
 	return finalizeWorkflowReport(report)
+}
+
+// tuiShutdownWait bounds how long an exit on Ctrl-C waits for the TUI to give
+// the terminal back.
+const tuiShutdownWait = 2 * time.Second
+
+// waitAtMost runs wait and returns when it does, or after d.
+func waitAtMost(wait func(), d time.Duration) {
+	done := make(chan struct{})
+	go func() {
+		wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(d):
+	}
 }
 
 // RunWorkflowBuilder is a convenience wrapper that builds an automa workflow

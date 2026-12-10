@@ -37,3 +37,25 @@ func TestKubernetesHopWorkflow_FailureCarriesTheRecoveryHints(t *testing.T) {
 	assert.Equal(t, "recovery hint", hints[len(hints)-1])
 	assert.Greater(t, len(hints), 1, "the step's own hints are kept")
 }
+
+func TestKubernetesHopWorkflow_StopRunsTheFailureHandler(t *testing.T) {
+	orig := recoverKubernetesHop
+	t.Cleanup(func() { recoverKubernetesHop = orig })
+	var handlerCtx context.Context
+	recoverKubernetesHop = func(ctx context.Context, _ kube.ClientProviderFromContext, _ *automa.Report) []string {
+		handlerCtx = ctx
+		return nil
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	wf, err := KubernetesHopWorkflow("1.35.10", "1.36.5", "1.36.7").Build()
+	require.NoError(t, err)
+	report := wf.Execute(ctx)
+
+	require.Equal(t, automa.StatusFailed, report.Status)
+	require.NotNil(t, handlerCtx, "the handler runs on a stopped hop")
+	failure := doctor.DeepestFailureError(report)
+	require.Error(t, failure)
+	assert.Contains(t, failure.Error(), "the run was stopped")
+}

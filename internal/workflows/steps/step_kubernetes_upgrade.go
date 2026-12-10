@@ -30,10 +30,6 @@ import (
 	"github.com/hashgraph/solo-weaver/pkg/software"
 )
 
-// UpgradeCordonAnnotation marks a node the Kubernetes hop cordoned, so only
-// that cordon is lifted afterwards and an operator's own cordon stays.
-const UpgradeCordonAnnotation = "solo-provisioner/cordoned-for-upgrade"
-
 // StartNodeServicesHint tells an operator how to start cri-o and the kubelet.
 const StartNodeServicesHint = "Start cri-o and the kubelet: sudo systemctl start crio kubelet"
 
@@ -450,7 +446,7 @@ func defaultReadKubeHealth(ctx context.Context, k *kube.Client) (kubeHealth, err
 		h.Node = nodes.Items[0].GetName()
 		h.Ready = conditionTrue(n, "Ready")
 		h.Unschedulable, _, _ = unstructured.NestedBool(n, "spec", "unschedulable")
-		h.OurCordon = nodes.Items[0].GetAnnotations()[UpgradeCordonAnnotation] == "true"
+		h.OurCordon = nodes.Items[0].GetAnnotations()[kube.UpgradeCordonAnnotation] == "true"
 		kubelet, _, _ := unstructured.NestedString(n, "status", "nodeInfo", "kubeletVersion")
 		h.Kubelet = strings.TrimPrefix(kubelet, "v")
 		h.Runtime, _, _ = unstructured.NestedString(n, "status", "nodeInfo", "containerRuntimeVersion")
@@ -498,7 +494,7 @@ func defaultSetNodeCordon(ctx context.Context, k *kube.Client, node string, cord
 	}
 	patch, err := json.Marshal(map[string]any{
 		"spec":     map[string]any{"unschedulable": unschedulable},
-		"metadata": map[string]any{"annotations": map[string]any{UpgradeCordonAnnotation: mark}},
+		"metadata": map[string]any{"annotations": map[string]any{kube.UpgradeCordonAnnotation: mark}},
 	})
 	if err != nil {
 		return errorx.InternalError.Wrap(err, "failed to build the cordon patch")
@@ -548,9 +544,22 @@ func (h *kubeHop) skipDone(ctx context.Context, stp automa.Step) *automa.Report 
 
 func detail(msg string) func(context.Context, automa.Step) (context.Context, error) {
 	return func(ctx context.Context, stp automa.Step) (context.Context, error) {
+		if err := notStopped(ctx); err != nil {
+			return ctx, err
+		}
 		notify.As().StepDetail(ctx, stp, msg)
 		return ctx, nil
 	}
+}
+
+// notStopped fails a step's prepare once ctx is cancelled. automa starts the
+// next step even then, and after a stop no step may start another change.
+func notStopped(ctx context.Context) error {
+	if ctx.Err() == nil {
+		return nil
+	}
+	return errx.Decorate(errorx.RejectedOperation.Wrap(ctx.Err(), "not started: the run was stopped"),
+		reasons.PreconditionNotMet, "Run the command again to finish the upgrade.")
 }
 
 // checkHealthyBefore waits a little for the cluster to be ready to start,
@@ -559,6 +568,9 @@ func (h *kubeHop) checkHealthyBefore() automa.Builder {
 	return automa.NewStepBuilder().WithId("check-kubernetes-healthy").
 		WithPrepare(detail("checking the cluster before the upgrade...")).
 		WithExecute(func(ctx context.Context, stp automa.Step) *automa.Report {
+			if err := noHopCommandRunning(); err != nil {
+				return automa.FailureReport(stp, automa.WithError(err))
+			}
 			k, rpt := h.client(ctx, stp)
 			if rpt != nil {
 				return rpt
@@ -671,7 +683,7 @@ func (h *kubeHop) apply() automa.Builder {
 					fmt.Sprintf("Check %s/kubeadm; re-run the upgrade to install kubeadm %s again", models.Paths().SandboxBinDir, h.to))))
 			}
 			cmd := kubeadmUpgradeApplyCommand(h.to)
-			if _, err := runBashScript([]string{cmd}, ""); err != nil {
+			if _, err := runHopScript([]string{cmd}, ""); err != nil {
 				return automa.FailureReport(stp, automa.WithError(errx.Decorate(
 					errorx.ExternalError.Wrap(err, "kubeadm upgrade apply %s failed; kubeadm rolls back its own failed apply", h.to),
 					ReasonHostCommandFailed,

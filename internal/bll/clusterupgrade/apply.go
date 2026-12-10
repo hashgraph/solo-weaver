@@ -120,7 +120,7 @@ func readHopLive(ctx context.Context, src LiveSources) (rsl.ClusterShape, Matrix
 		return rsl.ClusterShape{}, Matrix{}, errx.Decorate(err, reasons.StateOperationFailed,
 			"Run the command with sudo, check that 'kubectl get nodes' works on this host, and see the log for the cause.")
 	case !reach.Observed():
-		cause, remedy := unreachable(reach)
+		cause, remedy := unreachableOnNode(ctx, src, reach)
 		logx.As().Warn().Msg("Cannot reach the cluster; the hop will not run: " + cause)
 		return rsl.ClusterShape{}, Matrix{}, errx.Decorate(
 			errorx.RejectedOperation.New("the hop cannot run: %s", cause),

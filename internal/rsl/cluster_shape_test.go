@@ -188,6 +188,14 @@ func TestResolveClusterShape_Kubernetes(t *testing.T) {
 	require.True(t, k.UnexpectedNodes)
 }
 
+func TestResolveClusterShape_UpgradeCordoned(t *testing.T) {
+	live := liveCluster()
+	require.False(t, ResolveClusterShape(live, nil, shapeManaged).Kubernetes.UpgradeCordoned)
+
+	live.ClusterState.UpgradeCordoned = true
+	require.True(t, ResolveClusterShape(live, nil, shapeManaged).Kubernetes.UpgradeCordoned)
+}
+
 func TestResolveClusterShape_Unobserved(t *testing.T) {
 	live := liveCluster()
 	live.ClusterState.Unobserved = true

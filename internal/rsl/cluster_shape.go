@@ -55,6 +55,9 @@ type KubernetesShape struct {
 	// UnexpectedNodes is set when the cluster has more than the one node the
 	// provisioner creates.
 	UnexpectedNodes bool
+	// UpgradeCordoned is set when the node carries the upgrade's cordon mark:
+	// a Kubernetes upgrade stopped before it lifted its cordon.
+	UpgradeCordoned bool
 }
 
 type CiliumShape struct {
@@ -101,6 +104,7 @@ func ResolveClusterShape(live state.State, recorded *state.State, managed []real
 			ContainerRuntime: cs.ContainerRuntimeVersion,
 			NodeCount:        cs.NodeCount,
 			UnexpectedNodes:  cs.NodeCount > 1,
+			UpgradeCordoned:  cs.UpgradeCordoned,
 		},
 		Charts: map[string]ChartShape{},
 	}

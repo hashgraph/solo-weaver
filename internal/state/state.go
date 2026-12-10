@@ -581,6 +581,9 @@ type ClusterState struct {
 	// cluster and kept the recorded one; a writer then keeps the recorded
 	// cluster. Never written or hashed.
 	Unobserved bool `yaml:"-" json:"-"`
+	// UpgradeCordoned is set by a refresh that found the upgrade's cordon mark
+	// on the node. The node holds the fact, so it is never written or hashed.
+	UpgradeCordoned bool `yaml:"-" json:"-"`
 }
 
 // TeleportState represents the persisted state of Teleport agents.

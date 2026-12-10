@@ -19,6 +19,7 @@ import (
 
 	"github.com/hashgraph/solo-weaver/internal/alloy"
 	"github.com/hashgraph/solo-weaver/internal/kube"
+	"github.com/hashgraph/solo-weaver/internal/workflows/notify"
 	"github.com/hashgraph/solo-weaver/pkg/helm"
 	"github.com/hashgraph/solo-weaver/pkg/reasons"
 )
@@ -100,6 +101,7 @@ type nodeExporterSwap struct {
 	newClient  kube.ClientProviderFromContext
 	done       bool
 	legacy     bool // the Bitnami release is still there
+	removed    bool // this run uninstalled the Bitnami release
 	localChart string
 }
 
@@ -185,7 +187,10 @@ func (s *nodeExporterSwap) uninstallLegacy() automa.Builder {
 				return automa.FailureReport(stp, automa.WithError(errx.Decorate(err, reasons.K8sAPIFailed,
 					fmt.Sprintf("Check the release: helm status %s -n %s", s.spec.Release, s.spec.Namespace))))
 			}
-			if err := waitForPodsGone(ctx, k, s.spec.Namespace, alloy.NodeExporterAppName); err != nil {
+			s.removed = true
+			// From here a stop must not keep the new chart from installing, or
+			// the node is left with no node-exporter.
+			if err := waitForPodsGone(context.WithoutCancel(ctx), k, s.spec.Namespace, alloy.NodeExporterAppName); err != nil {
 				return automa.FailureReport(stp, automa.WithError(errx.Decorate(err, reasons.PreconditionNotMet,
 					fmt.Sprintf("Check the pods: sudo kubectl --kubeconfig /etc/kubernetes/admin.conf -n %s get pods", s.spec.Namespace),
 					"Then run: sudo solo-provisioner alloy cluster install, which installs the prometheus-community node-exporter")))
@@ -199,8 +204,15 @@ func defaultWaitForPodsGone(ctx context.Context, k *kube.Client, namespace, pref
 }
 
 func (s *nodeExporterSwap) install() automa.Builder {
+	const msg = "installing the prometheus-community node-exporter..."
 	return automa.NewStepBuilder().WithId("install-node-exporter-chart").
-		WithPrepare(detail("installing the prometheus-community node-exporter...")).
+		WithPrepare(func(ctx context.Context, stp automa.Step) (context.Context, error) {
+			if s.removed {
+				notify.As().StepDetail(ctx, stp, msg)
+				return ctx, nil
+			}
+			return detail(msg)(ctx, stp)
+		}).
 		WithExecute(func(ctx context.Context, stp automa.Step) *automa.Report {
 			if s.done {
 				return automa.SkippedReport(stp, automa.WithDetail("node-exporter already runs the prometheus-community chart"))
@@ -209,7 +221,7 @@ func (s *nodeExporterSwap) install() automa.Builder {
 			if rpt != nil {
 				return rpt
 			}
-			_, err := hm.InstallChart(ctx, s.spec.Release, s.localChart, "", s.spec.Namespace, helm.InstallChartOptions{
+			_, err := hm.InstallChart(context.WithoutCancel(ctx), s.spec.Release, s.localChart, "", s.spec.Namespace, helm.InstallChartOptions{
 				ValueOpts:       alloy.NodeExporterHelmValues(),
 				CreateNamespace: true,
 				Atomic:          true,
@@ -411,7 +423,8 @@ func (m *esoMigration) upgrade() automa.Builder {
 			if rpt != nil {
 				return rpt
 			}
-			_, err := hm.UpgradeChart(ctx, m.spec.Release, m.localChart, "", m.spec.Namespace, helm.UpgradeChartOptions{
+			// A stop must not cut a Helm upgrade short: that leaves a failed release.
+			_, err := hm.UpgradeChart(context.WithoutCancel(ctx), m.spec.Release, m.localChart, "", m.spec.Namespace, helm.UpgradeChartOptions{
 				ValueOpts: esoChartValues(),
 				Wait:      true,
 				Timeout:   helm.DefaultTimeout,

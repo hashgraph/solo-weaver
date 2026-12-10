@@ -70,7 +70,8 @@ func KubernetesHopChecks(shape rsl.ClusterShape, m Matrix, hop Hop) (Checks, err
 	case StepMinor:
 		oneStep = from.minorOf().next() == to.minorOf()
 	case StepResume:
-		oneStep = from.less(to) && resumable(from, to)
+		// From == To only lifts a cordon the hop left, so it needs the mark.
+		oneStep = (from.less(to) && resumable(from, to)) || (from == to && k.UpgradeCordoned)
 	}
 	cs.add("one step at a time", oneStep, fmt.Sprintf("%s -> %s is not a %s hop", from, to, hop.Step))
 
@@ -140,10 +141,10 @@ func crioFor(cat *software.InfrastructureCatalog, kube string) (string, error) {
 
 // ApplyKubernetesHop moves the cluster by one Kubernetes hop. The caller holds
 // the system and cluster locks in locks for the whole run. It reads the
-// cluster, does nothing when the hop is already applied, and refuses when a
-// check fails. Otherwise one workflow runs the hop, waits for the cluster to
-// settle and records the host binaries and the cluster, and one entry goes to
-// the action history. A failed hop still records the host binaries it may
+// cluster, does nothing when the hop is already applied and its cordon lifted,
+// and refuses when a check fails. Otherwise one workflow runs the hop, waits
+// for the cluster to settle and records the host binaries and the cluster, and
+// one entry goes to the action history. A failed hop still records the host binaries it may
 // have replaced.
 func ApplyKubernetesHop(ctx context.Context, src LiveSources, locks *state.HeldLocks, run WorkflowRunner, hop Hop) error {
 	if run == nil {
@@ -166,7 +167,7 @@ func ApplyKubernetesHop(ctx context.Context, src LiveSources, locks *state.HeldL
 	}
 	crio, crioErr := crioFor(cat, hop.To)
 	k := shape.Kubernetes
-	if crioErr == nil && k.ControlPlane == hop.To && k.Kubelet == hop.To && k.ContainerRuntime == "cri-o://"+crio {
+	if crioErr == nil && k.ControlPlane == hop.To && k.Kubelet == hop.To && k.ContainerRuntime == "cri-o://"+crio && !k.UpgradeCordoned {
 		logx.As().Info().Str("kubernetes", hop.To).Str("cri-o", crio).Msg("The cluster already runs the hop's target; nothing to do")
 		return nil
 	}
