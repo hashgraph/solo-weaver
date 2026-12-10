@@ -7,10 +7,14 @@ import (
 
 	"github.com/automa-saga/automa"
 
+	"github.com/hashgraph/solo-weaver/internal/doctor"
 	"github.com/hashgraph/solo-weaver/internal/kube"
 	"github.com/hashgraph/solo-weaver/internal/workflows/steps"
 	"github.com/hashgraph/solo-weaver/pkg/software"
 )
+
+// Seam so tests need no node.
+var recoverKubernetesHop = steps.RecoverKubernetesHop
 
 // CiliumHopWorkflow moves the running Cilium from one catalog version to the
 // next with the cilium CLI at cli, which it first installs when the host has
@@ -25,14 +29,15 @@ func CiliumHopWorkflow(from, to, cli string) *automa.WorkflowBuilder {
 // KubernetesHopWorkflow moves a single-node cluster from one Kubernetes
 // version to the next, with cri-o at crio. It stops at the first failed step
 // and has no rollback, since Kubernetes cannot be downgraded; a failure starts
-// cri-o and the kubelet again and lifts the hop's cordon.
+// cri-o and the kubelet again and lifts the hop's cordon; what it could not
+// finish is added to the failure's hints.
 func KubernetesHopWorkflow(from, to, crio string) *automa.WorkflowBuilder {
 	return automa.NewWorkflowBuilder().
 		WithId("kubernetes-hop").
 		WithExecutionMode(automa.StopOnError).
 		Steps(steps.KubernetesHopSteps(from, to, crio, kube.ClientFromContext)...).
-		WithOnFailure(func(ctx context.Context, _ automa.Step, _ *automa.Report) {
-			steps.RecoverKubernetesHop(ctx, kube.ClientFromContext)
+		WithOnFailure(func(ctx context.Context, _ automa.Step, report *automa.Report) {
+			doctor.AddFailureHints(report, recoverKubernetesHop(ctx, kube.ClientFromContext, report)...)
 		})
 }
 

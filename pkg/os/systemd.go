@@ -157,6 +157,33 @@ func StartService(ctx context.Context, name string) error {
 	return runJob(ctx, name, "start", (*dbus.Conn).StartUnitContext)
 }
 
+// StartServiceNoBlock queues a start of the specified service and returns once
+// systemd holds the job, without waiting for the unit to come up. It is
+// equivalent to running "systemctl start --no-block <service>". systemd
+// finishes the job even after the caller exits.
+// The service name can be provided with or without the .service suffix.
+// It gives up after jobTimeout, or the caller's deadline if shorter.
+func StartServiceNoBlock(ctx context.Context, name string) (err error) {
+	serviceName := ensureServiceSuffix(name)
+
+	ctx, cancel := context.WithTimeout(ctx, jobTimeout)
+	defer cancel()
+	defer func() { err = timedOut(ctx, err, "queue a start of "+serviceName) }()
+
+	conn, err := dbus.NewSystemConnectionContext(ctx)
+	if err != nil {
+		return ErrSystemdConnection.Wrap(err, "failed to connect to systemd")
+	}
+	defer conn.Close()
+
+	// A nil channel: go-systemd then does not wait for the job's result.
+	if _, err := conn.StartUnitContext(ctx, serviceName, "replace", nil); err != nil {
+		return ErrSystemdOperation.Wrap(err, "failed to queue a start of service %s", serviceName).
+			WithProperty(errorx.RegisterProperty("service"), serviceName)
+	}
+	return nil
+}
+
 // RestartService restarts the specified service, stopping it first if running.
 // This function waits until the service is fully started.
 // It is equivalent to running "systemctl restart <service>".
@@ -365,8 +392,16 @@ func onDeadline(ctx context.Context, err error, verb, serviceName string) error 
 // IsServiceRunning checks if the specified service is running.
 // The service name can be provided with or without the .service suffix.
 // It gives up after jobTimeout, or the caller's deadline if shorter.
-func IsServiceRunning(ctx context.Context, name string) (running bool, err error) {
-	// Ensure the service name has the .service suffix
+func IsServiceRunning(ctx context.Context, name string) (bool, error) {
+	state, err := ServiceActiveState(ctx, name)
+	return state == "active", err
+}
+
+// ServiceActiveState returns the specified service's ActiveState, for example
+// active, activating or failed.
+// The service name can be provided with or without the .service suffix.
+// It gives up after jobTimeout, or the caller's deadline if shorter.
+func ServiceActiveState(ctx context.Context, name string) (state string, err error) {
 	serviceName := ensureServiceSuffix(name)
 
 	ctx, cancel := context.WithTimeout(ctx, jobTimeout)
@@ -375,16 +410,16 @@ func IsServiceRunning(ctx context.Context, name string) (running bool, err error
 
 	conn, err := dbus.NewSystemConnectionContext(ctx)
 	if err != nil {
-		return false, ErrSystemdConnection.Wrap(err, "failed to connect to systemd")
+		return "", ErrSystemdConnection.Wrap(err, "failed to connect to systemd")
 	}
 	defer conn.Close()
 
 	props, err := conn.GetUnitPropertiesContext(ctx, serviceName)
 	if err != nil {
-		return false, err
+		return "", err
 	}
-
-	return props["ActiveState"] == "active", nil
+	state, _ = props["ActiveState"].(string)
+	return state, nil
 }
 
 // ensureServiceSuffix defaults a bare unit name to .service, for callers that
