@@ -227,7 +227,7 @@ Name the behaviour, namespaced by its command area (`BlockNode*`, `ConsensusNode
 BlockNodeOperatorManaged: {
     Description: "Manage block node lifecycle through solo-operator.",
     Specs: gatekit.VersionedSpecs{
-        {ActiveFrom: 1, Default: false, Maturity: gatekit.Alpha},
+        {ActiveFrom: 1, Default: true, Maturity: gatekit.Alpha},
     },
 },
 ```

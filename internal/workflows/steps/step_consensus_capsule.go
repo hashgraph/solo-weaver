@@ -169,7 +169,7 @@ func EnsureOrbit(inputs models.ConsensusNodeInputs, provider CapsuleKubeProvider
 				live := state.ConsensusOrbitStateFromSpec(spec)
 				desired := DesiredOrbitState(inputs)
 
-				// A non-empty live value that differs is a conflict; empty live fields are filled in (#1319).
+				// A non-empty live value that differs is a conflict; empty live fields are filled in.
 				if conflicts := desired.Conflicts(live); len(conflicts) > 0 {
 					parts := make([]string, 0, len(conflicts))
 					for _, d := range conflicts {

@@ -191,7 +191,7 @@ func TestUpgrade_ShapingCleanup_NothingLive(t *testing.T) {
 // TestUpgrade_LeaveScaledDown_NoTrailingScaleDownStep pins --no-scale-up on both
 // upgrade branches under the operator model: there is no trailing scale-down step
 // — scaling down is declarative (replicaCount: 0 in the applied values), so each
-// branch ends in the HelmCapsule patch (#1319).
+// branch ends in the HelmCapsule patch.
 func TestUpgrade_LeaveScaledDown_NoTrailingScaleDownStep(t *testing.T) {
 	h := newMinimalUpgradeHandler()
 

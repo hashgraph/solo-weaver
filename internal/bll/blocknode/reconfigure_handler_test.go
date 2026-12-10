@@ -205,7 +205,7 @@ func TestBuildWorkflow_PurgeStorage_IncludesRecreateStep(t *testing.T) {
 
 // TestBuildWorkflow_NoReset_SamePathsUpgradeOnly verifies the default non-reset
 // path: a single UpgradeBlockNode (HelmCapsule patch). There is no separate
-// rollout-restart — the operator rolls the pod when the values hash changes (#1319).
+// rollout-restart — the operator rolls the pod when the values hash changes.
 func TestBuildWorkflow_NoReset_SamePathsUpgradeOnly(t *testing.T) {
 	h := newMinimalReconfigureHandler()
 
@@ -302,7 +302,7 @@ func TestBuildWorkflow_NotInstalled_ReturnsError(t *testing.T) {
 // operator model --no-scale-up adds NO trailing scale-down step across every
 // reconfigure branch: scaling down is declarative (replicaCount: 0 in the applied
 // values), so each branch ends in the HelmCapsule patch (UpgradeBlockNode) with no
-// extra imperative scale-down the operator would revert (#1319). The branch
+// extra imperative scale-down the operator would revert. The branch
 // workflow ids are unchanged except that --no-scale-up no longer renames them.
 func TestBuildWorkflow_LeaveScaledDown_NoTrailingScaleDownStep(t *testing.T) {
 	h := newMinimalReconfigureHandler()
@@ -359,7 +359,7 @@ func TestBuildWorkflow_LeaveScaledDown_NoTrailingScaleDownStep(t *testing.T) {
 // TestBuildWorkflow_NoRestart_HasNoEffect verifies that --no-restart no longer
 // changes the workflow under the operator model: any values change triggers the
 // operator to reconcile (and roll) the release, so the flag is accepted but the
-// workflow is the plain reconfigure with a single HelmCapsule patch (#1319).
+// workflow is the plain reconfigure with a single HelmCapsule patch.
 func TestBuildWorkflow_NoRestart_HasNoEffect(t *testing.T) {
 	h := newMinimalReconfigureHandler()
 

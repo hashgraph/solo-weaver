@@ -41,7 +41,7 @@ const (
 	VerifyBlockNodeReachableStepId   = "verify-block-node-reachable"
 )
 
-// SetupBlockNode prepares the host (owner, storage, namespace, PVs) and deploys the block node, through solo-operator (#1319) or direct Helm.
+// SetupBlockNode prepares the host (owner, storage, namespace, PVs) and deploys the block node, through solo-operator or direct Helm.
 func SetupBlockNode(inputs models.BlockNodeInputs) *automa.WorkflowBuilder {
 	blockNodeManagerProvider := newBlockNodeManagerProvider(inputs)
 
@@ -326,7 +326,7 @@ func UpgradeBlockNode(inputs models.BlockNodeInputs) *automa.WorkflowBuilder {
 	}
 	blockNodeManagerProvider := newBlockNodeManagerProvider(inputs)
 
-	// Restart Cilium if the Service shape changed (#619).
+	// Restart Cilium if the Service shape changed.
 	recordShape, healCilium := BlockNodeServiceShapeGuard(inputs, DefaultCapsuleKubeProvider)
 
 	return automa.NewWorkflowBuilder().WithId(UpgradeBlockNodeStepId).Steps(slices.Concat(

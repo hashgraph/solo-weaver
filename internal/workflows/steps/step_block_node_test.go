@@ -98,7 +98,7 @@ func TestSetupBlockNode_FreshInstall(t *testing.T) {
 	require.Equal(t, automa.StatusSuccess, pvsReport.Status)
 	require.Equal(t, "true", pvsReport.Metadata[ConfiguredByThisStep])
 
-	// Verify Orbit-ensure step (operator-driven install prerequisite, #1319)
+	// Verify Orbit-ensure step (operator-driven install prerequisite)
 	orbitReport := report.StepReports[4]
 	require.Equal(t, EnsureBlockNodeOrbitStepId, orbitReport.Id)
 	require.Equal(t, automa.StatusSuccess, orbitReport.Status)
@@ -183,7 +183,7 @@ func TestSetupBlockNodeLocal_FreshInstall(t *testing.T) {
 	require.Equal(t, automa.StatusSuccess, pvsReport.Status)
 	require.Equal(t, "true", pvsReport.Metadata[ConfiguredByThisStep])
 
-	// Verify Orbit-ensure step (operator-driven install prerequisite, #1319)
+	// Verify Orbit-ensure step (operator-driven install prerequisite)
 	orbitReport := report.StepReports[4]
 	require.Equal(t, EnsureBlockNodeOrbitStepId, orbitReport.Id)
 	require.Equal(t, automa.StatusSuccess, orbitReport.Status)

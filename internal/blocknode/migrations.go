@@ -9,7 +9,7 @@
 //
 // Each applicable StorageMigration creates its storage dir + PV/PVC for an optional
 // storage that a newer chart version requires (verification @0.26.2, plugins
-// @0.28.1, application-state @0.37.0). Under the operator model (#1319) the chart
+// @0.28.1, application-state @0.37.0). Under the operator model the chart
 // move itself is a HelmCapsule patch driven by the upgrade step
 // (steps.UpgradeBlockNode), so this workflow is storage-prep only — it no longer
 // performs the Helm upgrade. The volumes must exist before the operator renders the

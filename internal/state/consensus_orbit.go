@@ -145,7 +145,7 @@ func (o ConsensusOrbitState) Diff(live ConsensusOrbitState) []OrbitFieldDiff {
 	return diffs
 }
 
-// Conflicts reports tracked fields where the live Orbit holds a different non-empty value; empty live fields are fillable (#1319).
+// Conflicts reports tracked fields where the live Orbit holds a different non-empty value; empty live fields are fillable.
 func (o ConsensusOrbitState) Conflicts(live ConsensusOrbitState) []OrbitFieldDiff {
 	var diffs []OrbitFieldDiff
 	addStr := func(field, want, have string) {

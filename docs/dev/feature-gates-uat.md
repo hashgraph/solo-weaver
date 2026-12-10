@@ -112,6 +112,27 @@ sudo solo-provisioner consensus node install               # refused without opt
 sudo solo-provisioner consensus node install --experimental   # passes the gate; then fails 'profile flag is required'
 ```
 
+### U10. `block node` follows `BlockNodeOperatorManaged`
+
+`block node` is always available. The gate picks the deployment model, and `--experimental` is hidden on the
+`block node` commands.
+
+```bash
+sudo solo-provisioner block node install -p local ...                 # gate off: direct Helm, no HelmCapsule
+sudo solo-provisioner block node install --experimental -p local ...  # gate on: needs solo-operator, creates a HelmCapsule
+sudo solo-provisioner block node reconfigure ...                      # gate off over an operator-managed node: refused
+```
+
+Expected:
+
+- Gate off: a Helm release and no `HelmCapsule`.
+- Gate on without solo-operator: fails with `Install solo-operator first: 'sudo solo-provisioner kube operator install'`.
+- Gate on over a legacy Helm release (`upgrade` or `reconfigure`): the release is adopted in place. The capsule reaches
+  `Succeeded`, the Helm revision goes up, and PVC UIDs and the Service are unchanged.
+- Gate off over an operator-managed node: install, upgrade, reconfigure, reset and uninstall are refused with a hint to
+  pass `--experimental`, and nothing on the host changes.
+- `SOLO_PROVISIONER_ENABLE_BLOCK_NODE_OPERATOR_MANAGED=0` wins over `--experimental`; unset it to opt in.
+
 ## 3. Regression checks
 
 - GA commands unchanged: `sudo solo-provisioner block node check`, `solo-provisioner version` work with no opt-in.

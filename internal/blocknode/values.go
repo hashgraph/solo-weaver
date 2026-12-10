@@ -22,7 +22,7 @@ import (
 	"helm.sh/helm/v3/pkg/chartutil"
 )
 
-// ConfigHashAnnotation is the pod annotation whose value changes with the config, so the StatefulSet rolls on a config change (#1319).
+// ConfigHashAnnotation is the pod annotation whose value changes with the config, so the StatefulSet rolls on a config change.
 const ConfigHashAnnotation = kube.SoloOperatorGroup + "/config-hash"
 
 // ComputeValuesFile generates the values file for helm installation based on profile and version.

@@ -29,7 +29,7 @@ import (
 	"sigs.k8s.io/yaml"
 )
 
-// Block-node steps that drive a HelmCapsule instead of the Helm SDK (#1319).
+// Block-node steps that drive a HelmCapsule instead of the Helm SDK.
 const (
 	PrecheckBlockNodeStepId            = "precheck-block-node"
 	PrecheckBlockNodeNotOperatorStepId = "precheck-block-node-not-operator-managed"
@@ -41,7 +41,7 @@ const (
 	HealCiliumServiceShapeStepId       = "heal-cilium-on-service-shape-change"
 )
 
-// Cilium DaemonSet coordinates for the #619 service-shape heal.
+// Cilium DaemonSet coordinates for the service-shape heal.
 const (
 	ciliumNamespace      = "kube-system"
 	ciliumDaemonSet      = "cilium"
@@ -613,7 +613,7 @@ type blockNodeServiceShape struct {
 	recorded bool
 }
 
-// BlockNodeServiceShapeGuard restarts Cilium after a Service type change, which it would otherwise blackhole (#619).
+// BlockNodeServiceShapeGuard restarts Cilium after a Service type change, which it would otherwise blackhole.
 func BlockNodeServiceShapeGuard(inputs models.BlockNodeInputs, provider CapsuleKubeProvider) (record, heal automa.Builder) {
 	shape := &blockNodeServiceShape{}
 	return recordBlockNodeServiceShape(inputs, provider, shape), healCiliumOnServiceShapeChange(inputs, provider, shape)
@@ -669,7 +669,7 @@ func healCiliumOnServiceShapeChange(inputs models.BlockNodeInputs, provider Caps
 			logx.As().Info().
 				Str("before", shape.before).
 				Str("after", after).
-				Msg("Block node Service shape changed; restarting Cilium to rebuild eBPF LoadBalancer entries (#619)")
+				Msg("Block node Service shape changed; restarting Cilium to rebuild eBPF LoadBalancer entries")
 
 			if err := restartCiliumDaemonSet(ctx); err != nil {
 				return automa.StepFailureReport(stp.Id(), automa.WithError(errx.Decorate(
