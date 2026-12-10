@@ -509,6 +509,10 @@ func (m *unixManager) AtomicWriteFile(path string, payload []byte, perm fs.FileM
 	return atomicWriteFile(path, payload, perm, m.syncDir)
 }
 
+func (m *unixManager) AtomicCopyFile(src, dst string, perm fs.FileMode) error {
+	return atomicCopyFile(src, dst, perm, m.syncDir)
+}
+
 func (m *unixManager) AppendToFile(path string, payload []byte) error {
 	file, err := os.OpenFile(path, os.O_APPEND|os.O_WRONLY|os.O_CREATE, defaultFileMode)
 	if err != nil {
