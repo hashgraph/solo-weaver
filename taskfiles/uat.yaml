@@ -162,7 +162,7 @@ tasks:
         sudo solo-provisioner kube operator install -c /mnt/solo-weaver/test/config/config_with_proxy.yaml
 
   uat:setup:
-    desc: "Set up cluster for acceptance tests (inside VM: self-install + cluster + solo-operator + block node install)"
+    desc: "Set up cluster for acceptance tests (inside VM: self-install + cluster + block node install; solo-operator first when BN_OPERATOR=true)"
     interactive: true
     vars:
       BN_VERSION: '{{.BN_VERSION | default "0.26.2"}}'
@@ -170,7 +170,11 @@ tasks:
       NON_INTERACTIVE: '{{.NON_INTERACTIVE | default "false"}}'
     cmds:
       - task: uat:bootstrap
-      - task: uat:operator
+      - |
+        set -e
+        if [ "${BN_OPERATOR:-false}" = "true" ]; then
+          (cd /mnt/solo-weaver && task uat:operator)
+        fi
       - |
         set -e
         echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
