@@ -5,6 +5,7 @@ package steps
 import (
 	"context"
 	"maps"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -31,6 +32,9 @@ type fakeNode struct {
 	failOn        map[string]error // event -> error returned once
 	kubeletStalls bool             // the kubelet never comes back Ready
 	settling      int              // reads during which the scheduler is not Ready
+	apiDown       int              // reads that fail before the API server answers
+	cordonFails   bool             // every uncordon fails
+	crioStates    []string         // cri-o's ActiveState per read; active once empty
 }
 
 func healthyNode(kubeVersion, crio string) kubeHealth {
@@ -79,15 +83,25 @@ func newFakeNode(t *testing.T, kubeVersion, crio, to string) *fakeNode {
 	origHealth, origCordon, origStop, origStart, origRestart, origReload := readKubeHealth, setNodeCordon, stopService, startService, restartService, daemonReload
 	origAside, origRegistries, origPoll, origTimeout, origInstallers, origRegistry := moveCrioAside, installRegistries, kubePollInterval, kubeHealthTimeout, kubeHopInstallers, containerRegistryOf
 	origStartTimeout := kubeStartTimeout
-	origIdentify, origScript, origVerify := identifyInstalledVersions, runBashScript, verifyExecutables
+	origQueue, origState, origHostname := queueStart, serviceActiveState, hostname
+	origCrioTimeout, origCordonTimeout, origProgress := kubeCrioStartTimeout, kubeRecoverCordonTimeout, kubeProgressInterval
+	origQuick := kubeRecoverQuickTimeout
+	origIdentify, origScript, origVerify, origProc := identifyInstalledVersions, runHopScript, verifyExecutables, procDir
 	t.Cleanup(func() {
 		readKubeHealth, setNodeCordon, stopService, startService, restartService, daemonReload = origHealth, origCordon, origStop, origStart, origRestart, origReload
 		moveCrioAside, installRegistries, kubePollInterval, kubeHealthTimeout, kubeHopInstallers, containerRegistryOf = origAside, origRegistries, origPoll, origTimeout, origInstallers, origRegistry
-		identifyInstalledVersions, runBashScript, verifyExecutables = origIdentify, origScript, origVerify
+		identifyInstalledVersions, runHopScript, verifyExecutables, procDir = origIdentify, origScript, origVerify, origProc
 		kubeStartTimeout = origStartTimeout
+		queueStart, serviceActiveState, hostname = origQueue, origState, origHostname
+		kubeCrioStartTimeout, kubeRecoverCordonTimeout, kubeProgressInterval = origCrioTimeout, origCordonTimeout, origProgress
+		kubeRecoverQuickTimeout = origQuick
 	})
 
 	readKubeHealth = func(context.Context, *kube.Client) (kubeHealth, error) {
+		if f.apiDown > 0 {
+			f.apiDown--
+			return kubeHealth{}, assert.AnError
+		}
 		h := f.health
 		h.ControlPlane = maps.Clone(f.health.ControlPlane)
 		if f.settling > 0 {
@@ -102,6 +116,10 @@ func newFakeNode(t *testing.T, kubeVersion, crio, to string) *fakeNode {
 		name := "uncordon " + node
 		if cordon {
 			name = "cordon " + node
+		}
+		if !cordon && f.cordonFails {
+			f.events = append(f.events, name)
+			return assert.AnError
 		}
 		if err := f.event(name); err != nil {
 			return err
@@ -121,6 +139,16 @@ func newFakeNode(t *testing.T, kubeVersion, crio, to string) *fakeNode {
 		}
 		return f.event("start " + svc)
 	}
+	queueStart = startService
+	serviceActiveState = func(context.Context, string) (string, error) {
+		if len(f.crioStates) == 0 {
+			return "active", nil
+		}
+		st := f.crioStates[0]
+		f.crioStates = f.crioStates[1:]
+		return st, nil
+	}
+	hostname = func() (string, error) { return "host1", nil }
 	restartService = func(_ context.Context, svc string) error {
 		if svc == software.KubeletServiceName {
 			f.kubeletUp()
@@ -137,10 +165,13 @@ func newFakeNode(t *testing.T, kubeVersion, crio, to string) *fakeNode {
 	installRegistries = func(reg string) error { return f.event("registries " + reg) }
 	containerRegistryOf = func() string { return f.registry }
 	kubePollInterval, kubeHealthTimeout, kubeStartTimeout = time.Millisecond, 50*time.Millisecond, 50*time.Millisecond
+	kubeCrioStartTimeout, kubeRecoverCordonTimeout, kubeProgressInterval = 50*time.Millisecond, 50*time.Millisecond, time.Millisecond
+	kubeRecoverQuickTimeout = 5 * time.Millisecond
 
 	identifyInstalledVersions = func(name string) ([]string, error) { return []string{f.binaries[name]}, nil }
 	verifyExecutables = func(string) error { return nil }
-	runBashScript = func(scripts []string, _ string) (string, error) {
+	procDir = t.TempDir()
+	runHopScript = func(scripts []string, _ string) (string, error) {
 		if err := f.event("run " + strings.Join(scripts, "; ")); err != nil {
 			return "", err
 		}
@@ -471,6 +502,19 @@ func TestKubernetesHop_UnhealthyAfterFails(t *testing.T) {
 	assert.True(t, f.health.OurCordon, "the cordon is lifted by the failure handler, not here")
 }
 
+// hopReport is a failed hop's report with steps id -> status.
+func hopReport(steps ...any) *automa.Report {
+	r := &automa.Report{Id: "kubernetes-hop", Status: automa.StatusFailed}
+	for i := 0; i < len(steps); i += 2 {
+		r.StepReports = append(r.StepReports, &automa.Report{Id: steps[i].(string), Status: steps[i+1].(automa.TypeStatus)})
+	}
+	return r
+}
+
+// swapFailed is a hop that failed after it cordoned the node and stopped its services.
+var swapFailed = hopReport("check-kubernetes-healthy", automa.StatusSuccess, stepCordonNode, automa.StatusSuccess,
+	stepStopServices, automa.StatusSuccess, "wait-kubernetes-healthy", automa.StatusFailed)
+
 func TestRecoverKubernetesHop(t *testing.T) {
 	client := func(context.Context) (*kube.Client, error) { return &kube.Client{}, nil }
 
@@ -478,31 +522,121 @@ func TestRecoverKubernetesHop(t *testing.T) {
 		f := newFakeNode(t, "1.33.13", "1.33.13", "1.34.13")
 		f.health.Unschedulable, f.health.OurCordon = true, true
 
-		RecoverKubernetesHop(context.Background(), client)
+		hints := RecoverKubernetesHop(context.Background(), client, swapFailed)
 
 		assert.Equal(t, []string{"daemon-reload", "start crio", "start kubelet", "uncordon node1"}, f.events)
 		assert.False(t, f.health.Unschedulable)
+		assert.Empty(t, hints)
+	})
+	t.Run("a cri-o start slower than the handler still starts the kubelet", func(t *testing.T) {
+		f := newFakeNode(t, "1.33.13", "1.33.13", "1.34.13")
+		f.health.Unschedulable, f.health.OurCordon = true, true
+		f.apiDown = 10 // cri-o removes every pod; the API server is back only after it
+		queueStart = func(_ context.Context, svc string) error {
+			return f.event("queue " + svc) // returns at once, as systemd's queue does
+		}
+
+		hints := RecoverKubernetesHop(context.Background(), client, swapFailed)
+
+		assert.Equal(t, []string{"daemon-reload", "queue crio", "queue kubelet", "uncordon node1"}, f.events)
+		assert.False(t, f.health.Unschedulable)
+		assert.Empty(t, hints)
+	})
+	t.Run("the cordon has a time limit of its own", func(t *testing.T) {
+		f := newFakeNode(t, "1.33.13", "1.33.13", "1.34.13")
+		f.health.Unschedulable, f.health.OurCordon = true, true
+		kubeRecoverCordonTimeout = 20 * time.Millisecond
+		queueStart = func(_ context.Context, svc string) error {
+			time.Sleep(30 * time.Millisecond) // longer than the cordon's limit
+			return f.event("start " + svc)
+		}
+		f.apiDown = 3
+
+		hints := RecoverKubernetesHop(context.Background(), client, swapFailed)
+
+		assert.Equal(t, []string{"daemon-reload", "start crio", "start kubelet", "uncordon node1"}, f.events)
+		assert.Empty(t, hints)
+	})
+	t.Run("the API server never answers", func(t *testing.T) {
+		f := newFakeNode(t, "1.33.13", "1.33.13", "1.34.13")
+		f.health.OurCordon = true
+		f.apiDown = 1 << 30
+
+		hints := RecoverKubernetesHop(context.Background(), client, swapFailed)
+
+		assert.Equal(t, []string{"daemon-reload", "start crio", "start kubelet"}, f.events)
+		assert.Equal(t, []string{
+			"Check cri-o and the kubelet: sudo systemctl status crio kubelet",
+			"Once the API server answers, if the node is still cordoned for the upgrade: " +
+				"sudo kubectl --kubeconfig /etc/kubernetes/admin.conf uncordon host1",
+		}, hints)
+		assert.True(t, f.health.OurCordon, "the mark stays")
+	})
+	t.Run("the cordon cannot be lifted", func(t *testing.T) {
+		f := newFakeNode(t, "1.33.13", "1.33.13", "1.34.13")
+		f.health.Unschedulable, f.health.OurCordon = true, true
+		f.cordonFails = true
+		kubeRecoverCordonTimeout = time.Minute // the rejections end the wait, not the limit
+
+		hints := RecoverKubernetesHop(context.Background(), client, swapFailed)
+
+		assert.Equal(t, []string{
+			"Check cri-o and the kubelet: sudo systemctl status crio kubelet",
+			"Uncordon the node by hand: sudo kubectl --kubeconfig /etc/kubernetes/admin.conf uncordon node1",
+		}, hints)
+		assert.True(t, f.health.OurCordon, "the mark stays")
+		assert.Equal(t, []string{"daemon-reload", "start crio", "start kubelet", "uncordon node1", "uncordon node1", "uncordon node1"}, f.events)
+	})
+	t.Run("a hop that did not change the node reads the cluster once", func(t *testing.T) {
+		for name, report := range map[string]*automa.Report{
+			"failed before the cordon": hopReport("check-kubernetes-healthy", automa.StatusFailed),
+			"failed after the uncordon": hopReport(stepCordonNode, automa.StatusSuccess, stepStopServices, automa.StatusSuccess,
+				stepUncordonNode, automa.StatusSuccess, "wait-cluster-readable", automa.StatusFailed),
+		} {
+			t.Run(name, func(t *testing.T) {
+				f := newFakeNode(t, "1.33.13", "1.33.13", "1.34.13")
+				f.apiDown = 1 << 30
+				kubeRecoverCordonTimeout = time.Minute // must not be waited for
+
+				start := time.Now()
+				hints := RecoverKubernetesHop(context.Background(), client, report)
+
+				assert.Less(t, time.Since(start), 5*time.Second)
+				assert.Equal(t, []string{"daemon-reload", "start crio", "start kubelet"}, f.events)
+				assert.Empty(t, hints)
+			})
+		}
+	})
+	t.Run("a hop that did not change the node still lifts a marked cordon it finds", func(t *testing.T) {
+		f := newFakeNode(t, "1.33.13", "1.33.13", "1.34.13")
+		f.health.Unschedulable, f.health.OurCordon = true, true
+
+		hints := RecoverKubernetesHop(context.Background(), client, hopReport("check-kubernetes-healthy", automa.StatusFailed))
+
+		assert.Equal(t, []string{"daemon-reload", "start crio", "start kubelet", "uncordon node1"}, f.events)
+		assert.Empty(t, hints)
 	})
 	t.Run("runs when the hop was cancelled", func(t *testing.T) {
 		f := newFakeNode(t, "1.33.13", "1.33.13", "1.34.13")
 		f.health.OurCordon = true
 		ctx, cancel := context.WithCancel(context.Background())
 		cancel()
-		start := startService
-		startService = func(ctx context.Context, svc string) error {
+		queue := queueStart
+		queueStart = func(ctx context.Context, svc string) error {
 			require.NoError(t, ctx.Err(), "recovery must not use the cancelled context")
-			return start(ctx, svc)
+			return queue(ctx, svc)
 		}
 
-		RecoverKubernetesHop(ctx, client)
+		hints := RecoverKubernetesHop(ctx, client, swapFailed)
 
 		assert.Equal(t, []string{"daemon-reload", "start crio", "start kubelet", "uncordon node1"}, f.events)
+		assert.Empty(t, hints)
 	})
 	t.Run("puts back the pull-through cache's registries.conf", func(t *testing.T) {
 		f := newFakeNode(t, "1.33.13", "1.33.13", "1.34.13")
 		f.registry = "localhost:5050"
 
-		RecoverKubernetesHop(context.Background(), client)
+		RecoverKubernetesHop(context.Background(), client, swapFailed)
 
 		assert.Equal(t, []string{"registries localhost:5050", "daemon-reload", "start crio", "start kubelet"}, f.events)
 	})
@@ -510,20 +644,83 @@ func TestRecoverKubernetesHop(t *testing.T) {
 		f := newFakeNode(t, "1.33.13", "1.33.13", "1.34.13")
 		f.health.Unschedulable = true
 
-		RecoverKubernetesHop(context.Background(), client)
+		hints := RecoverKubernetesHop(context.Background(), client, swapFailed)
 
 		assert.Equal(t, []string{"daemon-reload", "start crio", "start kubelet"}, f.events)
 		assert.True(t, f.health.Unschedulable)
+		assert.Empty(t, hints)
 	})
-	t.Run("a start failure does not stop the rest", func(t *testing.T) {
+	t.Run("a start that cannot be queued does not stop the rest", func(t *testing.T) {
 		f := newFakeNode(t, "1.33.13", "1.33.13", "1.34.13")
 		f.health.OurCordon = true
 		f.failOn["start crio"] = assert.AnError
 
-		RecoverKubernetesHop(context.Background(), client)
+		hints := RecoverKubernetesHop(context.Background(), client, swapFailed)
 
 		assert.Equal(t, []string{"daemon-reload", "start crio", "start kubelet", "uncordon node1"}, f.events)
+		assert.Equal(t, []string{StartNodeServicesHint}, hints)
 	})
+	t.Run("a failed reload is named", func(t *testing.T) {
+		f := newFakeNode(t, "1.33.13", "1.33.13", "1.34.13")
+		f.failOn["daemon-reload"] = assert.AnError
+
+		hints := RecoverKubernetesHop(context.Background(), client, swapFailed)
+
+		assert.Equal(t, []string{"daemon-reload", "start crio", "start kubelet"}, f.events)
+		assert.Equal(t, []string{"Reload systemd: sudo systemctl daemon-reload"}, hints)
+	})
+}
+
+func TestKubernetesHop_WaitsForASlowCrio(t *testing.T) {
+	f := newFakeNode(t, "1.33.13", "1.33.13", "1.34.13")
+	// A stale failed from an earlier start, then the new minor removing pods.
+	f.crioStates = []string{"failed", "activating", "activating", "activating"}
+
+	reports := kubeHopRun(t, "1.33.13", "1.34.13", "1.34.15")
+
+	requireAllSucceeded(t, reports)
+	assert.Empty(t, f.crioStates, "the step read cri-o's state until it was active")
+}
+
+func TestKubernetesHop_CrioThatDoesNotStartFails(t *testing.T) {
+	for _, tc := range []struct {
+		name, state, want string
+	}{
+		{name: "failed", state: "failed", want: "crio did not start: it is failed"},
+		{name: "inactive", state: "inactive", want: "crio did not start: it is inactive"},
+		{name: "never active", state: "activating", want: "crio is not active after 50ms: it is activating"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newFakeNode(t, "1.33.13", "1.33.13", "1.34.13")
+			f.crioStates = make([]string, 1<<16)
+			for i := range f.crioStates {
+				f.crioStates[i] = tc.state
+			}
+
+			reports := kubeHopRun(t, "1.33.13", "1.34.13", "1.34.15")
+
+			last := reports[len(reports)-1]
+			assert.Equal(t, "start-node-services", last.Id)
+			require.Error(t, last.Error)
+			assert.Contains(t, last.Error.Error(), tc.want)
+			hints, _ := errx.Hints(last.Error)
+			assert.Equal(t, []string{"Check cri-o: sudo systemctl status crio; sudo journalctl -u crio"}, hints)
+			assert.NotContains(t, f.events, "restart kubelet")
+		})
+	}
+}
+
+func TestWaitServiceActive_StoppedWaiting(t *testing.T) {
+	newFakeNode(t, "1.33.13", "1.33.13", "1.34.13")
+	serviceActiveState = func(context.Context, string) (string, error) { return "activating", nil }
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	err := waitServiceActive(ctx, "crio", time.Minute)
+
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "stopped waiting for crio to start")
+	assert.NotContains(t, err.Error(), "not active after")
 }
 
 func TestKubeHealth_Problems(t *testing.T) {
@@ -542,4 +739,121 @@ func TestKubeHealth_Problems(t *testing.T) {
 	start := healthyNode("1.34.13", "1.34.15")
 	start.Kubelet = "1.33.13"
 	assert.Empty(t, start.startProblems("1.33.13", "1.34.13"), "a hop stopped after the apply can run again")
+}
+
+func TestKubernetesHop_FinishesAnInterruptedHop(t *testing.T) {
+	for name, unschedulable := range map[string]bool{
+		"the node is still cordoned":    true,
+		"an operator lifted the cordon": false, // the mark stays until the hop lifts it
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newFakeNode(t, "1.34.13", "1.34.15", "1.34.13")
+			f.health.Unschedulable, f.health.OurCordon = unschedulable, true
+
+			reports := kubeHopRun(t, "1.34.13", "1.34.13", "1.34.15")
+
+			requireAllSucceeded(t, reports)
+			assert.Equal(t, []string{"daemon-reload", "start crio", "start kubelet", "uncordon node1"}, f.events,
+				"no stop, swap, apply or restart: only the start and the uncordon act")
+			assert.False(t, f.health.Unschedulable)
+			assert.False(t, f.health.OurCordon)
+		})
+	}
+}
+
+// kubeHopWorkflowRun runs the hop's steps as a workflow, which calls each
+// step's prepare, as the real hop does.
+func kubeHopWorkflowRun(t *testing.T, ctx context.Context, from, to, crio string) *automa.Report {
+	t.Helper()
+	wf, err := automa.NewWorkflowBuilder().WithId("kubernetes-hop").WithExecutionMode(automa.StopOnError).
+		Steps(KubernetesHopSteps(from, to, crio, func(context.Context) (*kube.Client, error) { return &kube.Client{}, nil })...).
+		Build()
+	require.NoError(t, err)
+	return wf.Execute(ctx)
+}
+
+// lastStep is the report of the last step that ran.
+func lastStep(t *testing.T, report *automa.Report) *automa.Report {
+	t.Helper()
+	require.NotEmpty(t, report.StepReports)
+	return report.StepReports[len(report.StepReports)-1]
+}
+
+func TestKubernetesHop_StopStartsNoOtherStep(t *testing.T) {
+	client := func(context.Context) (*kube.Client, error) { return &kube.Client{}, nil }
+
+	t.Run("after the services stopped", func(t *testing.T) {
+		f := newFakeNode(t, "1.33.13", "1.33.13", "1.34.13")
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		stop := stopService
+		stopService = func(c context.Context, svc string) error {
+			err := stop(c, svc)
+			if svc == software.CrioServiceName {
+				cancel() // the stop arrives while cri-o stops
+			}
+			return err
+		}
+
+		report := kubeHopWorkflowRun(t, ctx, "1.33.13", "1.34.13", "1.34.15")
+
+		require.Equal(t, automa.StatusFailed, report.Status)
+		assert.Equal(t, "stop crio", f.events[len(f.events)-1], "the running step finishes; no other starts")
+		failed := lastStep(t, report)
+		assert.Equal(t, "upgrade-"+software.CrioArtifactName, failed.Id)
+		assert.ErrorContains(t, failed.Error, "the run was stopped")
+
+		// The workflow's failure handler gets this report: the hop stopped the
+		// services, so it starts them and lifts the cordon.
+		f.events = nil
+		RecoverKubernetesHop(ctx, client, report)
+		assert.Equal(t, []string{"daemon-reload", "start crio", "start kubelet", "uncordon node1"}, f.events)
+		assert.False(t, f.health.Unschedulable)
+	})
+	t.Run("before the cordon", func(t *testing.T) {
+		f := newFakeNode(t, "1.33.13", "1.33.13", "1.34.13")
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel() // the stop arrives before the hop starts a step
+
+		report := kubeHopWorkflowRun(t, ctx, "1.33.13", "1.34.13", "1.34.15")
+
+		require.Equal(t, automa.StatusFailed, report.Status)
+		assert.Empty(t, f.events)
+		require.Len(t, report.StepReports, 1)
+		assert.ErrorContains(t, report.StepReports[0].Error, "the run was stopped")
+
+		RecoverKubernetesHop(ctx, client, report)
+		assert.NotContains(t, f.events, "uncordon node1")
+		assert.False(t, f.health.Unschedulable, "the hop never cordoned the node")
+	})
+}
+
+// A command left by a stopped run keeps running in its own session; the hop
+// waits for it instead of starting a second change on top of it.
+func TestKubernetesHop_RefusesWhileAnUpgradeCommandRuns(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		args []string
+		want string
+	}{
+		{"kubeadm", []string{"sudo", "/opt/solo/weaver/sandbox/bin/kubeadm", "upgrade", "apply", "v1.34.13"}, "'kubeadm upgrade' is still running as pid 4242"},
+		{"cilium", []string{"/opt/solo/weaver/sandbox/bin/cilium", "upgrade", "--version", "1.20.2"}, "'cilium upgrade' is still running as pid 4242"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newFakeNode(t, "1.33.13", "1.33.13", "1.34.13")
+			fakeProc(t, map[int][]string{4242: tc.args})
+
+			report := kubeHopWorkflowRun(t, context.Background(), "1.33.13", "1.34.13", "1.34.15")
+
+			require.Equal(t, automa.StatusFailed, report.Status)
+			assert.Empty(t, f.events, "nothing changed")
+			failed := lastStep(t, report)
+			assert.Equal(t, "check-kubernetes-healthy", failed.Id)
+			assert.ErrorContains(t, failed.Error, tc.want)
+		})
+	}
+}
+
+func TestKubernetesHop_AppliesInItsOwnSession(t *testing.T) {
+	assert.Equal(t, reflect.ValueOf(runInOwnSession).Pointer(), reflect.ValueOf(runHopScript).Pointer())
 }

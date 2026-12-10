@@ -45,6 +45,8 @@ type NodeInfo struct {
 	Name                    string
 	KubeletVersion          string
 	ContainerRuntimeVersion string
+	// UpgradeCordoned is set when the node carries the upgrade's cordon mark.
+	UpgradeCordoned bool
 }
 
 // ClusterReader reads the live cluster facts recorded beside the Helm releases.
@@ -170,6 +172,7 @@ func (c *clusterChecker) readCluster(ctx context.Context, cs *state.ClusterState
 		cs.KubeletVersion = strings.TrimPrefix(node.KubeletVersion, "v")
 		cs.ContainerRuntimeVersion = node.ContainerRuntimeVersion
 		cs.NodeCount = len(nodes)
+		cs.UpgradeCordoned = node.UpgradeCordoned
 	}
 
 	agent, found, err := r.CiliumAgentVersion(ctx)
@@ -316,17 +319,32 @@ func (r kubeClusterReader) Nodes(ctx context.Context) ([]NodeInfo, error) {
 	}
 	nodes := make([]NodeInfo, 0, len(list.Items))
 	for _, item := range list.Items {
-		kubelet, err := nodeInfoField(item.Object, "kubeletVersion")
+		n, err := nodeInfoOf(item)
 		if err != nil {
-			return nil, errorx.IllegalFormat.Wrap(err, "node %s", item.GetName())
+			return nil, err
 		}
-		runtime, err := nodeInfoField(item.Object, "containerRuntimeVersion")
-		if err != nil {
-			return nil, errorx.IllegalFormat.Wrap(err, "node %s", item.GetName())
-		}
-		nodes = append(nodes, NodeInfo{Name: item.GetName(), KubeletVersion: kubelet, ContainerRuntimeVersion: runtime})
+		nodes = append(nodes, n)
 	}
 	return nodes, nil
+}
+
+// nodeInfoOf reads what a Node object reports. Only the upgrade's own mark
+// counts as its cordon; a cordon without it is the operator's.
+func nodeInfoOf(item unstructured.Unstructured) (NodeInfo, error) {
+	kubelet, err := nodeInfoField(item.Object, "kubeletVersion")
+	if err != nil {
+		return NodeInfo{}, errorx.IllegalFormat.Wrap(err, "node %s", item.GetName())
+	}
+	runtime, err := nodeInfoField(item.Object, "containerRuntimeVersion")
+	if err != nil {
+		return NodeInfo{}, errorx.IllegalFormat.Wrap(err, "node %s", item.GetName())
+	}
+	return NodeInfo{
+		Name:                    item.GetName(),
+		KubeletVersion:          kubelet,
+		ContainerRuntimeVersion: runtime,
+		UpgradeCordoned:         item.GetAnnotations()[kube.UpgradeCordonAnnotation] == "true",
+	}, nil
 }
 
 // nodeInfoField reads status.nodeInfo.<field>, failing when it is missing or

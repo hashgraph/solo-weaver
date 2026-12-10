@@ -818,3 +818,56 @@ func Test_Systemd_StopService_TimesOutOnAStopThatNeverFinishes_Integration(t *te
 	require.True(t, ok)
 	require.Equal(t, reasons.ServiceOperationFailed, reason)
 }
+
+func Test_Systemd_StartServiceNoBlock_ReturnsBeforeASlowStartFinishes_Integration(t *testing.T) {
+	if os.Geteuid() != 0 {
+		t.Skip("This test requires root privileges")
+	}
+
+	//
+	// Given
+	//
+	ctx := context.Background()
+	unitName := "test-systemd-slow-start.service"
+	unitFilePath := filepath.Join("/etc/systemd/system", unitName)
+	resetSystemdState(t, unitName, unitFilePath)
+
+	unit := "[Unit]\nDescription=Start takes 10s\n\n" +
+		"[Service]\nExecStartPre=/bin/sleep 10\nExecStart=/bin/sleep infinity\n"
+	require.NoError(t, os.WriteFile(unitFilePath, []byte(unit), models.DefaultFilePerm))
+	require.NoError(t, DaemonReload(ctx))
+
+	//
+	// When
+	//
+	start := time.Now()
+	err := StartServiceNoBlock(ctx, unitName)
+	elapsed := time.Since(start)
+
+	//
+	// Then
+	//
+	require.NoError(t, err)
+	require.Less(t, elapsed, 5*time.Second)
+	// systemd replies once the job is queued, so the unit may still read inactive.
+	require.Eventually(t, func() bool {
+		state, err := ServiceActiveState(ctx, unitName)
+		return err == nil && state == "activating"
+	}, 5*time.Second, 100*time.Millisecond, "the queued start runs")
+
+	require.Eventually(t, func() bool {
+		running, err := IsServiceRunning(ctx, unitName)
+		return err == nil && running
+	}, 30*time.Second, 500*time.Millisecond, "systemd finishes the queued start")
+}
+
+func Test_Systemd_StartServiceNoBlock_NonExistent_Integration(t *testing.T) {
+	if os.Geteuid() != 0 {
+		t.Skip("This test requires root privileges")
+	}
+
+	err := StartServiceNoBlock(context.Background(), "non-existent-service-12345")
+
+	require.Error(t, err)
+	require.True(t, IsRequestRejected(err), "got %v", err)
+}

@@ -53,6 +53,9 @@ type moveAside func() (restore, settle func() error, err error)
 func upgradeHostBinary(name, version string, archived bool, provider func(opts ...software.InstallerOption) (software.Software, error), aside moveAside) automa.Builder {
 	return automa.NewStepBuilder().WithId("upgrade-" + name).
 		WithPrepare(func(ctx context.Context, stp automa.Step) (context.Context, error) {
+			if err := notStopped(ctx); err != nil {
+				return ctx, err
+			}
 			notify.As().StepDetail(ctx, stp, fmt.Sprintf("upgrading %s to %s...", name, version))
 			return ctx, nil
 		}).

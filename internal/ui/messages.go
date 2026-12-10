@@ -63,3 +63,10 @@ type WorkflowDoneMsg struct {
 	Report *automa.Report
 	Err    error
 }
+
+// InterruptMsg shows what happens after the operator asked to stop. Level
+// orders the messages: a lower level than the one shown is ignored.
+type InterruptMsg struct {
+	Level int
+	Text  string
+}

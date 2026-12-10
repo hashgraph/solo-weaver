@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"runtime/pprof"
+	"slices"
 	"strings"
 	"time"
 
@@ -511,6 +512,42 @@ func CheckReportErr(ctx context.Context, report *automa.Report) {
 // error — so a step that reports an error without setting the status still gets
 // its hints rendered.
 func DeepestFailureError(r *automa.Report) error {
+	sr := deepestFailure(r)
+	if sr == nil {
+		return nil
+	}
+	if sr.Error != nil {
+		return sr.Error
+	}
+	return errorx.IllegalState.New("step %q failed", sr.Id)
+}
+
+// AddFailureHints appends hints to the error DeepestFailureError returns,
+// keeping its reason and its own hints, so they show with the failure. A hint
+// the error already has is not added again. It does nothing when no step
+// failed.
+func AddFailureHints(r *automa.Report, hints ...string) {
+	sr := deepestFailure(r)
+	if sr == nil || len(hints) == 0 {
+		return
+	}
+	if sr.Error == nil {
+		sr.Error = errorx.IllegalState.New("step %q failed", sr.Id)
+	}
+	own, _ := errx.Hints(sr.Error)
+	all := slices.Clone(own)
+	for _, h := range hints {
+		if !slices.Contains(all, h) {
+			all = append(all, h)
+		}
+	}
+	if len(all) > len(own) {
+		sr.Error = errx.WithHints(sr.Error, all...)
+	}
+}
+
+// deepestFailure returns the leaf-level failed step report under r, or nil.
+func deepestFailure(r *automa.Report) *automa.Report {
 	if r == nil {
 		return nil
 	}
@@ -518,13 +555,10 @@ func DeepestFailureError(r *automa.Report) error {
 		if sr == nil || !sr.IsFailed() {
 			continue
 		}
-		if deeper := DeepestFailureError(sr); deeper != nil {
+		if deeper := deepestFailure(sr); deeper != nil {
 			return deeper
 		}
-		if sr.Error != nil {
-			return sr.Error
-		}
-		return errorx.IllegalState.New("step %q failed", sr.Id)
+		return sr
 	}
 	return nil
 }

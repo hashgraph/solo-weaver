@@ -4,6 +4,9 @@ package clusterupgrade
 
 import (
 	"context"
+	"fmt"
+	"slices"
+	"strings"
 
 	"github.com/automa-saga/logx"
 	"github.com/joomcode/errorx"
@@ -11,6 +14,7 @@ import (
 	"github.com/hashgraph/solo-weaver/internal/reality"
 	"github.com/hashgraph/solo-weaver/internal/rsl"
 	"github.com/hashgraph/solo-weaver/internal/state"
+	"github.com/hashgraph/solo-weaver/internal/workflows/steps"
 	"github.com/hashgraph/solo-weaver/pkg/software"
 )
 
@@ -23,6 +27,10 @@ type LiveSources struct {
 	Catalog func() (*software.InfrastructureCatalog, error)
 	// Probe must be the probe the cluster checker uses.
 	Probe reality.ClusterProbe
+	// ServiceState returns a systemd unit's ActiveState. It is optional: when
+	// nil, a cluster that cannot be read gets no hint about cri-o and the
+	// kubelet.
+	ServiceState func(ctx context.Context, name string) (string, error)
 }
 
 // PlanLive plans the upgrade of the cluster as it runs now. It reads state and
@@ -39,9 +47,10 @@ func PlanLive(ctx context.Context, src LiveSources, opts Options) (Plan, error) 
 		return Plan{}, err
 	}
 	if !reach.Observed() {
-		return blockedPlan(m, opts, unreachableBlocker(reach))
+		return blockedPlan(m, opts, unreachableBlocker(ctx, src, reach))
 	}
-	return Resolve(shape, m, opts)
+	plan, err := Resolve(shape, m, opts)
+	return explainNotObserved(ctx, src, plan), err
 }
 
 // readLive reads the matrix of the embedded catalog and the live shape. When
@@ -97,8 +106,8 @@ func readLive(ctx context.Context, src LiveSources) (rsl.ClusterShape, Matrix, r
 
 // unreachableBlocker is the blocker for a cluster the probe could not reach. It
 // names the cause and what to do about it.
-func unreachableBlocker(r reality.ClusterReachability) Blocker {
-	cause, remedy := unreachable(r)
+func unreachableBlocker(ctx context.Context, src LiveSources, r reality.ClusterReachability) Blocker {
+	cause, remedy := unreachableOnNode(ctx, src, r)
 	logx.As().Warn().Msg("Cannot reach the cluster; cannot plan the cluster upgrade: " + cause)
 	return Blocker{Code: BlockerNotObserved, Detail: cause + "; " + remedy}
 }
@@ -111,4 +120,71 @@ func unreachable(r reality.ClusterReachability) (cause, remedy string) {
 	}
 	return "the Kubernetes API server did not answer",
 		"check it with 'kubectl get --raw /readyz', then run the command again"
+}
+
+// unreachableOnNode is unreachable, except that when the API server did not
+// answer and cri-o or the kubelet is not running, starting them is what to do.
+func unreachableOnNode(ctx context.Context, src LiveSources, r reality.ClusterReachability) (cause, remedy string) {
+	cause, remedy = unreachable(r)
+	if r.Configured() {
+		if hint := nodeServicesHint(ctx, src); hint != "" {
+			remedy = hint
+		}
+	}
+	return cause, remedy
+}
+
+// explainNotObserved adds the cri-o and kubelet hint to a plan blocked because
+// the cluster could not be fully read.
+func explainNotObserved(ctx context.Context, src LiveSources, plan Plan) Plan {
+	i := slices.IndexFunc(plan.Blockers, func(b Blocker) bool { return b.Code == BlockerNotObserved })
+	if i < 0 {
+		return plan
+	}
+	if hint := nodeServicesHint(ctx, src); hint != "" {
+		plan.Blockers = slices.Clone(plan.Blockers)
+		plan.Blockers[i].Detail += "; " + hint
+	}
+	return plan
+}
+
+// nodeServicesHint says what to do when cri-o or the kubelet is not active: the
+// API server and the node depend on both. It returns "" when both are active,
+// or when systemd cannot tell.
+func nodeServicesHint(ctx context.Context, src LiveSources) string {
+	if src.ServiceState == nil {
+		return ""
+	}
+	var states []string
+	stopped, starting, crioStopped := false, false, false
+	for _, name := range []string{software.CrioServiceName, software.KubeletServiceName} {
+		st, err := src.ServiceState(ctx, name)
+		if err != nil {
+			logx.As().Debug().Err(err).Str("service", name).Msg("Could not read the service's state from systemd")
+			return ""
+		}
+		switch st {
+		case "active":
+			continue
+		case "activating", "reloading":
+			starting = true
+		default:
+			stopped = true
+			crioStopped = crioStopped || name == software.CrioServiceName
+		}
+		states = append(states, name+" is "+st)
+	}
+	start := steps.StartNodeServicesHint
+	switch {
+	case starting && !crioStopped:
+		// A start queued behind cri-o shows the kubelet as inactive until
+		// cri-o is up, so a service still starting means wait. A stopped
+		// cri-o never brings the kubelet up, however long it restarts.
+		return fmt.Sprintf("systemd reports %s; cri-o can take minutes to start, as a new cri-o minor removes every pod first. "+
+			"Wait until 'systemctl is-active crio kubelet' prints active twice, then run the command again. "+
+			"If a service stays inactive, %s", strings.Join(states, " and "), strings.ToLower(start[:1])+start[1:])
+	case stopped || starting:
+		return fmt.Sprintf("systemd reports %s. %s, then run the command again", strings.Join(states, " and "), start)
+	}
+	return ""
 }

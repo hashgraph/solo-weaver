@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"os"
 	"slices"
 	"strings"
 	"time"
@@ -29,29 +30,53 @@ import (
 	"github.com/hashgraph/solo-weaver/pkg/software"
 )
 
-// UpgradeCordonAnnotation marks a node the Kubernetes hop cordoned, so only
-// that cordon is lifted afterwards and an operator's own cordon stays.
-const UpgradeCordonAnnotation = "solo-provisioner/cordoned-for-upgrade"
+// StartNodeServicesHint tells an operator how to start cri-o and the kubelet.
+const StartNodeServicesHint = "Start cri-o and the kubelet: sudo systemctl start crio kubelet"
+
+const checkNodeServicesHint = "Check cri-o and the kubelet: sudo systemctl status crio kubelet"
+
+// uncordonHint tells an operator how to lift the upgrade cordon on node.
+func uncordonHint(node string) string {
+	return "Uncordon the node by hand: sudo kubectl --kubeconfig /etc/kubernetes/admin.conf uncordon " + node
+}
+
+// IDs of the hop's steps that change the node.
+const (
+	stepCordonNode   = "cordon-node"
+	stepStopServices = "stop-node-services"
+	stepUncordonNode = "uncordon-node"
+)
 
 // controlPlaneComponents run at the Kubernetes version; etcd has its own.
 var controlPlaneComponents = []string{"kube-apiserver", "kube-controller-manager", "kube-scheduler"}
 
 // Seams so tests run without a cluster, systemd or kubeadm.
 var (
-	readKubeHealth      = defaultReadKubeHealth
-	setNodeCordon       = defaultSetNodeCordon
-	stopService         = sysos.StopService
-	startService        = sysos.StartService
-	restartService      = sysos.RestartService
-	daemonReload        = sysos.DaemonReload
-	moveCrioAside       = software.MoveCrioReleaseAside
-	installRegistries   = proxy.InstallRegistriesConf
-	kubeHealthTimeout   = 5 * time.Minute
-	kubeStartTimeout    = 2 * time.Minute
-	kubeRecoverTimeout  = 2 * time.Minute
-	kubePollInterval    = 5 * time.Second
-	kubeHopInstallers   = defaultKubeHopInstallers
-	containerRegistryOf = func() string { return config.Get().Proxy.ContainerRegistryProxy }
+	readKubeHealth     = defaultReadKubeHealth
+	setNodeCordon      = defaultSetNodeCordon
+	stopService        = sysos.StopService
+	startService       = sysos.StartService
+	queueStart         = sysos.StartServiceNoBlock
+	serviceActiveState = sysos.ServiceActiveState
+	restartService     = sysos.RestartService
+	daemonReload       = sysos.DaemonReload
+	moveCrioAside      = software.MoveCrioReleaseAside
+	installRegistries  = proxy.InstallRegistriesConf
+	hostname           = os.Hostname
+	kubeHealthTimeout  = 5 * time.Minute
+	kubeStartTimeout   = 2 * time.Minute
+	// A new cri-o minor removes every pod as it starts; 7.5 minutes was seen
+	// on a small test VM.
+	kubeCrioStartTimeout     = 15 * time.Minute
+	kubeRecoverCordonTimeout = 10 * time.Minute
+	// One read of the cluster: readKubeHealth gives the API server 10s.
+	kubeRecoverQuickTimeout = 15 * time.Second
+	// A patch the API server keeps rejecting is not retried for the whole limit.
+	kubeUncordonAttempts = 3
+	kubePollInterval     = 5 * time.Second
+	kubeProgressInterval = 30 * time.Second
+	kubeHopInstallers    = defaultKubeHopInstallers
+	containerRegistryOf  = func() string { return config.Get().Proxy.ContainerRegistryProxy }
 )
 
 // kubeHopArtifact is one host artifact the hop moves. recordKey is its key in
@@ -132,13 +157,19 @@ func KubernetesHopSteps(from, to, crio string, newClient kube.ClientProviderFrom
 }
 
 // RecoverKubernetesHop is run when a hop fails: it puts back a configured
-// pull-through cache's registries.conf, starts cri-o and the kubelet and lifts
-// the hop's cordon, so the node keeps running what it has. Each part is best
-// effort and logged. It runs even when the hop's context was cancelled, with a
-// time limit of its own.
-func RecoverKubernetesHop(ctx context.Context, newClient kube.ClientProviderFromContext) {
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), kubeRecoverTimeout)
-	defer cancel()
+// pull-through cache's registries.conf, has systemd start cri-o and the
+// kubelet, and lifts the hop's cordon, so the node keeps running what it has.
+// The starts are queued, not waited for: a new cri-o minor can take many
+// minutes to start, systemd finishes the starts even if the CLI exits, and
+// crio.service orders itself before the kubelet, so the kubelet starts once
+// cri-o is up. When report shows the hop left the node
+// changed, the cordon is lifted on a time limit of its own; otherwise one read
+// is enough. Each part is best effort and logged, and it runs even when the
+// hop's context was cancelled. It returns hints for what it could not finish,
+// or nil.
+func RecoverKubernetesHop(ctx context.Context, newClient kube.ClientProviderFromContext, report *automa.Report) []string {
+	ctx = context.WithoutCancel(ctx)
+	var hints []string
 	if reg := containerRegistryOf(); reg != "" {
 		if err := installRegistries(reg); err != nil {
 			logx.As().Warn().Err(err).Msg("Could not put back the pull-through cache's registries.conf after the failed hop")
@@ -146,23 +177,152 @@ func RecoverKubernetesHop(ctx context.Context, newClient kube.ClientProviderFrom
 	}
 	if err := daemonReload(ctx); err != nil {
 		logx.As().Warn().Err(err).Msg("Could not reload systemd after the failed hop")
+		hints = append(hints, "Reload systemd: sudo systemctl daemon-reload")
 	}
+	logx.As().Info().Msg("Starting cri-o and the kubelet after the failed hop")
+	queued := true
 	for _, svc := range []string{software.CrioServiceName, software.KubeletServiceName} {
-		if err := startService(ctx, svc); err != nil {
+		if err := queueStart(ctx, svc); err != nil {
 			logx.As().Warn().Err(err).Str("service", svc).Msg("Could not start the service after the failed hop")
+			queued = false
 		}
 	}
-	k, err := newClient(ctx)
-	if err != nil {
-		logx.As().Warn().Err(err).Msg("Could not reach the cluster to lift the upgrade cordon")
-		return
+	if !queued {
+		hints = append(hints, StartNodeServicesHint)
 	}
-	health, err := readKubeHealth(ctx, k)
-	if err != nil || !health.OurCordon {
-		return
+
+	if !hopLeftNodeChanged(report) {
+		if _, _, err := liftUpgradeCordon(ctx, newClient, kubeRecoverQuickTimeout); err != nil {
+			logx.As().Debug().Err(err).Msg("Could not read the cluster after the failed hop; the hop did not change the node")
+		}
+		return hints
 	}
-	if err := setNodeCordon(ctx, k, health.Node, false); err != nil {
-		logx.As().Warn().Err(err).Str("node", health.Node).Msg("Could not lift the upgrade cordon")
+	node, answered, err := liftUpgradeCordon(ctx, newClient, kubeRecoverCordonTimeout)
+	if err == nil {
+		return hints
+	}
+	logx.As().Warn().Err(err).Str("node", node).Msg("Could not lift the upgrade cordon after the failed hop")
+	if node == "" {
+		if node, err = hostname(); err != nil {
+			node = "<node>"
+		}
+	}
+	hints = append(hints, checkNodeServicesHint)
+	if answered {
+		return append(hints, uncordonHint(node))
+	}
+	return append(hints, "Once the API server answers, if the node is still cordoned for the upgrade: "+
+		"sudo kubectl --kubeconfig /etc/kubernetes/admin.conf uncordon "+node)
+}
+
+// hopLeftNodeChanged reports whether the hop got to cordon the node or stop
+// its services and did not lift its cordon again.
+func hopLeftNodeChanged(report *automa.Report) bool {
+	if report == nil {
+		return true
+	}
+	reached, lifted := false, false
+	for _, sr := range report.StepReports {
+		if sr == nil {
+			continue
+		}
+		switch sr.Id {
+		case stepCordonNode, stepStopServices:
+			reached = true
+		case stepUncordonNode:
+			lifted = sr.Status == automa.StatusSuccess || sr.Status == automa.StatusSkipped
+		}
+	}
+	return reached && !lifted
+}
+
+// liftUpgradeCordon waits up to timeout for the API server, then lifts the
+// hop's cordon if the node carries it. It returns the node's name once read,
+// whether the node was ever read, and the last error when it gave up.
+func liftUpgradeCordon(ctx context.Context, newClient kube.ClientProviderFromContext, timeout time.Duration) (string, bool, error) {
+	ctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	start := time.Now()
+	lastProgress := start
+	var node string
+	var answered bool
+	rejected := 0
+	for {
+		err := func() error {
+			k, err := newClient(ctx)
+			if err != nil {
+				return err
+			}
+			health, err := readKubeHealth(ctx, k)
+			if err != nil {
+				return err
+			}
+			node, answered = health.Node, true
+			if !health.OurCordon {
+				return nil
+			}
+			if err := setNodeCordon(ctx, k, node, false); err != nil {
+				rejected++
+				return err
+			}
+			logx.As().Info().Str("node", node).Msg("Lifted the upgrade cordon after the failed hop")
+			return nil
+		}()
+		if err == nil {
+			return node, answered, nil
+		}
+		if rejected >= kubeUncordonAttempts {
+			return node, answered, err
+		}
+		logx.As().Debug().Err(err).Msg("The cluster is not back yet after the failed hop")
+		if time.Since(lastProgress) >= kubeProgressInterval {
+			lastProgress = time.Now()
+			logx.As().Info().Msgf("Waiting for the API server to lift the upgrade cordon (%s of %s)",
+				time.Since(start).Round(time.Second), timeout)
+		}
+		select {
+		case <-ctx.Done():
+			return node, answered, errorx.IllegalState.Wrap(err, "the cordon was not lifted within %s", timeout)
+		case <-time.After(kubePollInterval):
+		}
+	}
+}
+
+// waitServiceActive waits up to timeout for svc to be active. A unit that ends
+// failed or inactive stops the wait; any other state, or a failed read, waits
+// on.
+func waitServiceActive(parent context.Context, svc string, timeout time.Duration) error {
+	ctx, cancel := context.WithTimeout(parent, timeout)
+	defer cancel()
+	start := time.Now()
+	lastProgress := start
+	var state string
+	var err error
+	for {
+		state, err = serviceActiveState(ctx, svc)
+		switch {
+		case err == nil && state == "active":
+			return nil
+		// Until systemd runs the queued job the unit can still show the state
+		// before it, so failed and inactive count after one interval.
+		case err == nil && (state == "failed" || state == "inactive") && time.Since(start) >= kubePollInterval:
+			return errorx.IllegalState.New("%s did not start: it is %s", svc, state)
+		}
+		if time.Since(lastProgress) >= kubeProgressInterval {
+			lastProgress = time.Now()
+			logx.As().Info().Msgf("Waiting for %s to start (%s of %s)", svc, time.Since(start).Round(time.Second), timeout)
+		}
+		select {
+		case <-ctx.Done():
+			if parent.Err() != nil {
+				return errorx.IllegalState.Wrap(parent.Err(), "stopped waiting for %s to start", svc)
+			}
+			if err != nil {
+				return errorx.IllegalState.Wrap(err, "%s is not active after %s", svc, timeout)
+			}
+			return errorx.IllegalState.New("%s is not active after %s: it is %s", svc, timeout, state)
+		case <-time.After(kubePollInterval):
+		}
 	}
 }
 
@@ -286,7 +446,7 @@ func defaultReadKubeHealth(ctx context.Context, k *kube.Client) (kubeHealth, err
 		h.Node = nodes.Items[0].GetName()
 		h.Ready = conditionTrue(n, "Ready")
 		h.Unschedulable, _, _ = unstructured.NestedBool(n, "spec", "unschedulable")
-		h.OurCordon = nodes.Items[0].GetAnnotations()[UpgradeCordonAnnotation] == "true"
+		h.OurCordon = nodes.Items[0].GetAnnotations()[kube.UpgradeCordonAnnotation] == "true"
 		kubelet, _, _ := unstructured.NestedString(n, "status", "nodeInfo", "kubeletVersion")
 		h.Kubelet = strings.TrimPrefix(kubelet, "v")
 		h.Runtime, _, _ = unstructured.NestedString(n, "status", "nodeInfo", "containerRuntimeVersion")
@@ -334,7 +494,7 @@ func defaultSetNodeCordon(ctx context.Context, k *kube.Client, node string, cord
 	}
 	patch, err := json.Marshal(map[string]any{
 		"spec":     map[string]any{"unschedulable": unschedulable},
-		"metadata": map[string]any{"annotations": map[string]any{UpgradeCordonAnnotation: mark}},
+		"metadata": map[string]any{"annotations": map[string]any{kube.UpgradeCordonAnnotation: mark}},
 	})
 	if err != nil {
 		return errorx.InternalError.Wrap(err, "failed to build the cordon patch")
@@ -384,9 +544,22 @@ func (h *kubeHop) skipDone(ctx context.Context, stp automa.Step) *automa.Report 
 
 func detail(msg string) func(context.Context, automa.Step) (context.Context, error) {
 	return func(ctx context.Context, stp automa.Step) (context.Context, error) {
+		if err := notStopped(ctx); err != nil {
+			return ctx, err
+		}
 		notify.As().StepDetail(ctx, stp, msg)
 		return ctx, nil
 	}
+}
+
+// notStopped fails a step's prepare once ctx is cancelled. automa starts the
+// next step even then, and after a stop no step may start another change.
+func notStopped(ctx context.Context) error {
+	if ctx.Err() == nil {
+		return nil
+	}
+	return errx.Decorate(errorx.RejectedOperation.Wrap(ctx.Err(), "not started: the run was stopped"),
+		reasons.PreconditionNotMet, "Run the command again to finish the upgrade.")
 }
 
 // checkHealthyBefore waits a little for the cluster to be ready to start,
@@ -395,6 +568,9 @@ func (h *kubeHop) checkHealthyBefore() automa.Builder {
 	return automa.NewStepBuilder().WithId("check-kubernetes-healthy").
 		WithPrepare(detail("checking the cluster before the upgrade...")).
 		WithExecute(func(ctx context.Context, stp automa.Step) *automa.Report {
+			if err := noHopCommandRunning(); err != nil {
+				return automa.FailureReport(stp, automa.WithError(err))
+			}
 			k, rpt := h.client(ctx, stp)
 			if rpt != nil {
 				return rpt
@@ -507,7 +683,7 @@ func (h *kubeHop) apply() automa.Builder {
 					fmt.Sprintf("Check %s/kubeadm; re-run the upgrade to install kubeadm %s again", models.Paths().SandboxBinDir, h.to))))
 			}
 			cmd := kubeadmUpgradeApplyCommand(h.to)
-			if _, err := runBashScript([]string{cmd}, ""); err != nil {
+			if _, err := runHopScript([]string{cmd}, ""); err != nil {
 				return automa.FailureReport(stp, automa.WithError(errx.Decorate(
 					errorx.ExternalError.Wrap(err, "kubeadm upgrade apply %s failed; kubeadm rolls back its own failed apply", h.to),
 					ReasonHostCommandFailed,
@@ -527,7 +703,7 @@ func kubeadmUpgradeApplyCommand(version string) string {
 // go. Running containers survive the restarts, except on a new cri-o minor:
 // cri-o then removes every pod as it starts, and the kubelet creates them again.
 func (h *kubeHop) cordon() automa.Builder {
-	return automa.NewStepBuilder().WithId("cordon-node").
+	return automa.NewStepBuilder().WithId(stepCordonNode).
 		WithPrepare(detail("cordoning the node...")).
 		WithExecute(func(ctx context.Context, stp automa.Step) *automa.Report {
 			k, rpt := h.client(ctx, stp)
@@ -569,7 +745,7 @@ func (h *kubeHop) nodeAtTarget(ctx context.Context, k *kube.Client) bool {
 }
 
 func (h *kubeHop) stopNodeServices() automa.Builder {
-	return automa.NewStepBuilder().WithId("stop-node-services").
+	return automa.NewStepBuilder().WithId(stepStopServices).
 		WithPrepare(detail("stopping the kubelet and cri-o...")).
 		WithExecute(func(ctx context.Context, stp automa.Step) *automa.Report {
 			k, rpt := h.client(ctx, stp)
@@ -614,7 +790,13 @@ func (h *kubeHop) startNodeServices() automa.Builder {
 				return automa.FailureReport(stp, automa.WithError(errx.Decorate(err, ReasonHostCommandFailed,
 					"Run: sudo systemctl daemon-reload")))
 			}
-			if err := startService(ctx, software.CrioServiceName); err != nil {
+			// Queued, then waited for on a limit of its own: a new cri-o minor
+			// removes every pod as it starts, longer than one systemd call waits.
+			err := queueStart(ctx, software.CrioServiceName)
+			if err == nil {
+				err = waitServiceActive(ctx, software.CrioServiceName, kubeCrioStartTimeout)
+			}
+			if err != nil {
 				return automa.FailureReport(stp, automa.WithError(errx.Decorate(err, ReasonHostCommandFailed,
 					"Check cri-o: sudo systemctl status crio; sudo journalctl -u crio")))
 			}
@@ -671,7 +853,7 @@ func (h *kubeHop) waitHealthy() automa.Builder {
 }
 
 func (h *kubeHop) uncordon() automa.Builder {
-	return automa.NewStepBuilder().WithId("uncordon-node").
+	return automa.NewStepBuilder().WithId(stepUncordonNode).
 		WithPrepare(detail("uncordoning the node...")).
 		WithExecute(func(ctx context.Context, stp automa.Step) *automa.Report {
 			k, rpt := h.client(ctx, stp)
@@ -687,7 +869,7 @@ func (h *kubeHop) uncordon() automa.Builder {
 			}
 			if err != nil {
 				return automa.FailureReport(stp, automa.WithError(errx.Decorate(err, reasons.K8sAPIFailed,
-					"Uncordon the node by hand: sudo kubectl --kubeconfig /etc/kubernetes/admin.conf uncordon "+health.Node)))
+					uncordonHint(health.Node))))
 			}
 			return automa.SuccessReport(stp)
 		})

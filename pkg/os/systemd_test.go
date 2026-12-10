@@ -405,6 +405,10 @@ func Test_Systemd_OtherHelpers_TimeOutWithoutHints(t *testing.T) {
 			call: func(ctx context.Context) error { _, err := IsServiceEnabled(ctx, "sw-test"); return err }},
 		{name: "IsServiceRunning", member: "GetAll", op: "report the state of sw-test.service",
 			call: func(ctx context.Context) error { _, err := IsServiceRunning(ctx, "sw-test"); return err }},
+		{name: "ServiceActiveState", member: "GetAll", op: "report the state of sw-test.service",
+			call: func(ctx context.Context) error { _, err := ServiceActiveState(ctx, "sw-test"); return err }},
+		{name: "StartServiceNoBlock", member: "StartUnit", op: "queue a start of sw-test.service",
+			call: func(ctx context.Context) error { return StartServiceNoBlock(ctx, "sw-test") }},
 		{name: "MaskUnit", member: "MaskUnitFiles", op: "mask sw-test.swap",
 			call: func(ctx context.Context) error { return MaskUnit(ctx, "sw-test.swap") }},
 		{name: "UnmaskUnit", member: "UnmaskUnitFiles", op: "unmask sw-test.swap",
@@ -451,6 +455,8 @@ func Test_Systemd_OtherHelpers_PassOtherErrorsThrough(t *testing.T) {
 			call: func(ctx context.Context) error { _, err := IsServiceEnabled(ctx, "sw-test"); return err }},
 		{name: "IsServiceRunning", wantText: "length mismatch",
 			call: func(ctx context.Context) error { _, err := IsServiceRunning(ctx, "sw-test"); return err }},
+		{name: "ServiceActiveState", wantText: "length mismatch",
+			call: func(ctx context.Context) error { _, err := ServiceActiveState(ctx, "sw-test"); return err }},
 		{name: "MaskUnit", wantText: "failed to mask unit sw-test.swap",
 			call: func(ctx context.Context) error { return MaskUnit(ctx, "sw-test.swap") }},
 		{name: "UnmaskUnit", wantText: "failed to unmask unit sw-test.swap",
@@ -466,6 +472,42 @@ func Test_Systemd_OtherHelpers_PassOtherErrorsThrough(t *testing.T) {
 			require.Error(t, err)
 			assert.Contains(t, err.Error(), h.wantText)
 			assert.NotContains(t, err.Error(), "timed out")
+		})
+	}
+}
+
+func Test_Systemd_StartServiceNoBlock_ReturnsOnceTheJobIsQueued(t *testing.T) {
+	bus := fakeSystemd(t, "") // never reports the job's result
+	setJobTimeout(t, 4*time.Second)
+
+	err := returnsWithin(t, func() error { return StartServiceNoBlock(context.Background(), "sw-test") })
+
+	require.NoError(t, err)
+	assert.Equal(t, [][]any{{"sw-test.service", "replace"}}, bus.recordedJobCalls())
+}
+
+func Test_Systemd_StartServiceNoBlock_RejectedStart(t *testing.T) {
+	fakeSystemdRejecting(t, "org.freedesktop.systemd1.NoSuchUnit")
+
+	err := returnsWithin(t, func() error { return StartServiceNoBlock(context.Background(), "sw-test") })
+
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "failed to queue a start of service sw-test.service")
+	assert.True(t, IsRequestRejected(err), "got %v", err)
+}
+
+func Test_Systemd_ServiceActiveState(t *testing.T) {
+	for _, state := range []string{"active", "activating", "failed"} {
+		t.Run(state, func(t *testing.T) {
+			fakeSystemdLosingResult(t, false, state, "sub")
+
+			got, err := ServiceActiveState(context.Background(), "sw-test")
+			require.NoError(t, err)
+			assert.Equal(t, state, got)
+
+			running, err := IsServiceRunning(context.Background(), "sw-test")
+			require.NoError(t, err)
+			assert.Equal(t, state == "active", running)
 		})
 	}
 }

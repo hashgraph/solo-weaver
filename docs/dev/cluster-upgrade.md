@@ -29,8 +29,8 @@ In this order:
 2. **The probe.** With no kubeconfig, or when the API server does not answer, the plan stops here. It has
    one `not-observed` blocker that names the cause and no hops, and nothing is read from the cluster.
 3. **The live cluster and host:** the API server and kubelet versions, the container runtime, the node
-   count, the Cilium chart and agent, and every catalog chart's Helm release (version, chart name,
-   status). Live values decide the plan. The record only fills in a chart whose release is gone: it keeps
+   count, whether the node carries the Kubernetes hop's cordon mark, the Cilium chart and agent, and every
+   catalog chart's Helm release (version, chart name, status). Live values decide the plan. The record only fills in a chart whose release is gone: it keeps
    the identity it was recorded with.
 
 The probe comes before the cluster read because the cluster checker does not fail when it cannot read
@@ -50,7 +50,7 @@ the same release name, such as the Bitnami `node-exporter`.
 | Cilium | `minor` | Cilium one minor up |
 | Kubernetes | `patch` | Kubernetes to the catalog version of its minor |
 | Kubernetes | `minor` | Kubernetes one minor up, to that minor's catalog version |
-| Kubernetes | `resume` | Bring a kubelet that a stopped hop left behind up to the control plane |
+| Kubernetes | `resume` | Bring a kubelet that a stopped hop left behind up to the control plane. With `from` = `to`, only lift the cordon a stopped hop left |
 | Structural | `replace` | Replace the Bitnami node-exporter with the prometheus-community chart |
 | Structural | `migrate` | Move External Secrets from its 0.x chart to the catalog default |
 | Charts | `coupled` | Raise the charts a Kubernetes minor needs to that minor's minimum |
@@ -61,6 +61,11 @@ The catalog version of a Kubernetes minor is its latest patch in `pkg/software/c
 ### Order
 
 1. **Resume:** a kubelet behind the control plane (same minor, or one minor behind) is caught up first.
+   When the kubelet has caught up but the node still carries the hop's cordon mark
+   (`solo-provisioner/cordoned-for-upgrade`), a resume hop for the current version comes first instead:
+   the hop stopped before it lifted its cordon. This holds whether the node is still cordoned or an
+   operator ran `kubectl uncordon` and left the mark. A cordon without the mark is the operator's: it is
+   not read and never lifted. `--plan` shows the hop as `finish an interrupted Kubernetes step`.
 2. **Structural** hops, node-exporter before External Secrets.
 3. **Coupled** bump for the minor the cluster is on, when its charts are older than that minor needs.
 4. **Cilium patch** to its minor's catalog version.
@@ -97,7 +102,7 @@ A blocked plan has no hops, lists every blocker, and the command exits non-zero 
 
 | Code | When |
 |---|---|
-| `not-observed` | No kubeconfig, the API server did not answer, or part of the cluster could not be read |
+| `not-observed` | No kubeconfig, the API server did not answer, or part of the cluster could not be read. When systemd reports cri-o or the kubelet not active, the detail gives the command to start them, or says to wait while they start. Nothing is started |
 | `multiple-nodes` | More than one node |
 | `kubernetes-unknown` | The API server or kubelet version is missing or not a release version |
 | `kubernetes-not-in-ladder` | The Kubernetes minor has no catalog file |
@@ -198,10 +203,9 @@ see [catalog-updates.md](catalog-updates.md).
    written.
 
 Every step checks the live state first, so a re-run of a hop that stopped part way skips the steps already
-done. The done check looks only at versions, though: a hop killed after its versions moved but before its
-last steps is taken as done. A Kubernetes hop killed before its uncordon leaves the node cordoned (lift it
-with `kubectl uncordon`), and a Cilium hop killed after `cilium upgrade` does not check its settings
-again. No hop rolls back: Kubernetes cannot be downgraded, and going back on Cilium or a chart is a
+done. The done check looks at versions, and for a Kubernetes hop at the cordon mark too: a Kubernetes hop
+killed before its uncordon is planned again as a resume hop, which lifts the cordon. A Cilium hop killed
+after `cilium upgrade` is taken as done and does not check its settings again. No hop rolls back: Kubernetes cannot be downgraded, and going back on Cilium or a chart is a
 decision for a person. The failed step's hints say how.
 
 | Executor | Locks it needs | Records | Entry inputs |
@@ -261,11 +265,13 @@ gives the command to go back to the start version.
 ### Kubernetes
 
 **Checks:** the cluster was read; one node; Kubernetes is where the hop starts (a hop that already moved
-the control plane may run again); the target is a catalog version; one step at a time; the running Cilium
-supports the target; the charts the target needs are installed.
+the control plane may run again); the target is a catalog version; one step at a time (a resume hop with
+`from` = `to` passes only when the node carries the cordon mark); the running Cilium supports the target;
+the charts the target needs are installed.
 
-**Done** when the control plane and kubelet run the target and the runtime is the target's cri-o: the
-latest catalog cri-o of the target minor.
+**Done** when the control plane and kubelet run the target, the runtime is the target's cri-o (the latest
+catalog cri-o of the target minor), and the node does not carry the cordon mark. On a resume hop with
+`from` = `to`, every step but the last three skips; cri-o and the kubelet are started, not restarted.
 
 **Steps:**
 
@@ -279,7 +285,9 @@ latest catalog cri-o of the target minor.
    evicted pods have nowhere to go.
 5. Stop the kubelet, then cri-o. Swap cri-o, the kubelet and kubectl. Start cri-o, restart the kubelet. A
    configured pull-through cache gets its `registries.conf` back. On a new minor, cri-o removes every pod
-   as it starts, and the kubelet creates them again (see [Downtime](#downtime)).
+   as it starts, and the kubelet creates them again (see [Downtime](#downtime)). That start can take many
+   minutes, longer than one systemd call waits, so the step queues it and waits up to 15 minutes for cri-o
+   to be active.
 6. Wait until the node, kubelet, runtime and control-plane pods run the target, and no kube-proxy
    DaemonSet exists.
 7. Lift the hop's cordon. An operator's cordon stays.
@@ -291,9 +299,18 @@ runtime. When it works, the old binaries are dropped and the old config files st
 warning: the new release's config files are installed and `Configure` applies only our settings again.
 
 **On failure:** the workflow's failure handler puts back a configured pull-through cache's
-`registries.conf`, reloads systemd, starts cri-o and the kubelet, and lifts the hop's cordon. It runs on a
-context of its own with a time limit, so it also runs after a Ctrl-C. kubeadm rolls back its own failed
-apply. The host binaries are hashed and recorded in the hop's entry. A re-run continues: the next plan may
+`registries.conf`, reloads systemd, has systemd start cri-o and the kubelet, and lifts the hop's cordon.
+It runs on a context of its own, so it also runs after a Ctrl-C.
+
+- The starts are queued, not waited for. systemd finishes them even if the CLI exits. cri-o's unit
+  orders it before the kubelet, so the kubelet starts once cri-o is up.
+- When the hop cordoned the node or stopped its services and did not uncordon it, the handler waits up
+  to 10 minutes for the API server and lifts the cordon if the node carries the hop's mark. Otherwise it
+  reads the cluster once. An operator's cordon stays.
+- What it could not finish is added to the failure's hints: `systemctl status crio kubelet` and the
+  `kubectl uncordon` command for the node. The mark stays on the node.
+
+kubeadm rolls back its own failed apply. The host binaries are hashed and recorded in the hop's entry. A re-run continues: the next plan may
 start with a resume hop.
 
 ### Structural
@@ -403,9 +420,36 @@ only with `--experimental` or `SOLO_PROVISIONER_ENABLE_KUBE_CLUSTER_UPGRADE=1`.
   next run, and a run with nothing to fix adds nothing. A walk that reaches the target does the same.
 - **Error modes:** only `--stop-on-error`. `--rollback-on-error` and `--continue-on-error` are refused.
 - **Output:** each hop's workflow, then the result: the hops applied, the outcome (`applied`, `walked`,
-  `at-target`, `blocked`, `declined`, `stopped`, `failed`), why the run stopped, and the next hop. With
+  `at-target`, `blocked`, `declined`, `stopped`, `interrupted`, `failed`), why the run stopped, and the
+  next hop. With
   `--output json` the last object has `"type": "upgrade"`. On a terminal, `--output json` needs `--force`,
   since the question would mix into the JSON; a run without a terminal applies without asking.
+
+### Stopping a run
+
+A run that applies hops handles Ctrl-C and signals itself. `--plan` and `--dry-run` do not.
+
+| Press or signal | What happens |
+|---|---|
+| First Ctrl-C, or SIGHUP | The running hop finishes and is recorded. No other hop starts. A SIGHUP never goes further than this, so a dropped session does not cut a hop short |
+| Second Ctrl-C, or SIGTERM | The run's context is cancelled. A wait in the running step ends; a binary swap, `kubeadm upgrade apply`, `cilium upgrade` or a chart's Helm install or upgrade finishes. The next step refuses to start, and the hop fails. The Kubernetes hop's failure handler then starts cri-o and the kubelet and lifts the cordon, which can take minutes |
+| Any Ctrl-C or SIGTERM after that | The terminal is restored and the CLI exits 130 at once. Any start the handler queued goes on in systemd. The next run finishes the hop |
+
+- **The TUI.** On a terminal, Ctrl-C reaches the TUI as a key press, not as SIGINT. The TUI passes it on and
+  shows what the run does next. The workflow is the same either way.
+- **`nohup`.** SIGHUP is not watched when it was ignored at start, so a run under `nohup` or `systemd-run`
+  goes on after the terminal closes.
+- **Outcome.** A walk stopped after a hop ends `interrupted` and exits non-zero; the result lists the hops
+  left. A one-hop run whose hop finished ends `applied`, and a walk whose last hop finished ends `walked`.
+  A stop that fails the hop ends `failed`, with the cause `on request during <hop>`.
+- **The locks** are flocks, so the kernel frees them when the CLI exits, however it exits.
+- **Child processes.** `kubeadm upgrade apply` and `cilium upgrade` are the only commands a hop runs, and
+  they run in a session of their own. A Ctrl-C on the terminal signals only the CLI, with or without the
+  TUI. Nothing stops them when the CLI exits, so the Kubernetes and Cilium hops first refuse while a
+  `kubeadm upgrade` or `cilium upgrade` still runs, and name its pid.
+- **A kill the CLI cannot catch** (`kill -9`, power loss) leaves what the hop had done. The next run plans
+  from the live cluster: a resume hop finishes a Kubernetes hop, including its cordon. When cri-o or the
+  kubelet is stopped, the plan is blocked with the command to start them.
 
 ## Tests
 

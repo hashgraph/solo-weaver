@@ -86,6 +86,10 @@ func (m Model) View() string {
 		b.WriteString(fmt.Sprintf("    %s\n", subDetailStyle.Render(m.backgroundDetail)))
 	}
 
+	if m.interrupt != "" && !m.done {
+		b.WriteString(fmt.Sprintf("\n%s\n", summaryWarningStyle.Render(m.interrupt)))
+	}
+
 	if !m.done {
 		b.WriteString("\n")
 	}

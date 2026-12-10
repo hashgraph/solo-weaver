@@ -78,10 +78,12 @@ func newCiliumHopHarness(t *testing.T, health ...ciliumHealth) *ciliumHopHarness
 	t.Helper()
 	h := &ciliumHopHarness{health: health, cliAt: []string{hopCLI}, helm: helm.NewMockManager(gomock.NewController(t))}
 	origHealth, origFetch, origRender, origHelm, origRun, origIdentify, origPoll :=
-		readCiliumHealth, fetchCiliumChart, rerenderCiliumConfig, newCiliumHopHelm, runCiliumScript, identifyInstalledVersions, ciliumPollInterval
+		readCiliumHealth, fetchCiliumChart, rerenderCiliumConfig, newCiliumHopHelm, runHopScript, identifyInstalledVersions, ciliumPollInterval
+	origProc := procDir
 	t.Cleanup(func() {
-		readCiliumHealth, fetchCiliumChart, rerenderCiliumConfig, newCiliumHopHelm, runCiliumScript, identifyInstalledVersions, ciliumPollInterval =
+		readCiliumHealth, fetchCiliumChart, rerenderCiliumConfig, newCiliumHopHelm, runHopScript, identifyInstalledVersions, ciliumPollInterval =
 			origHealth, origFetch, origRender, origHelm, origRun, origIdentify, origPoll
+		procDir = origProc
 	})
 
 	readCiliumHealth = func(context.Context, *kube.Client) (ciliumHealth, error) {
@@ -98,7 +100,8 @@ func newCiliumHopHarness(t *testing.T, health ...ciliumHealth) *ciliumHopHarness
 	h.config = writeCiliumConfig(t, "k8sServiceHost: 10.0.0.5\nk8sServicePort: 6443\nhubble:\n  relay:\n    enabled: true\n")
 	rerenderCiliumConfig = func() (string, error) { return h.config, nil }
 	newCiliumHopHelm = func() (helm.Manager, error) { return h.helm, nil }
-	runCiliumScript = func(scripts []string, _ string) (string, error) {
+	procDir = t.TempDir()
+	runHopScript = func(scripts []string, _ string) (string, error) {
 		h.scripts = append(h.scripts, scripts...)
 		return "", nil
 	}
@@ -112,11 +115,16 @@ func newCiliumHopHarness(t *testing.T, health ...ciliumHealth) *ciliumHopHarness
 
 func runSteps(t *testing.T, builders []automa.Builder) []*automa.Report {
 	t.Helper()
+	return runStepsCtx(t, context.Background(), builders)
+}
+
+func runStepsCtx(t *testing.T, ctx context.Context, builders []automa.Builder) []*automa.Report {
+	t.Helper()
 	var reports []*automa.Report
 	for _, b := range builders {
 		stp, err := b.Build()
 		require.NoError(t, err)
-		rpt := stp.Execute(context.Background())
+		rpt := stp.Execute(ctx)
 		reports = append(reports, rpt)
 		if rpt.Status == automa.StatusFailed {
 			break
@@ -369,4 +377,19 @@ func TestUpgradeHostBinary(t *testing.T) {
 		})
 		assert.Equal(t, automa.StatusFailed, rpt.Status)
 	})
+}
+
+// A command left by a stopped run keeps running in its own session; the hop
+// waits for it instead of starting a second change on top of it.
+func TestCiliumHop_RefusesWhileAnUpgradeCommandRuns(t *testing.T) {
+	h := newCiliumHopHarness(t, healthyCilium("1.18.16"))
+	fakeProc(t, map[int][]string{4242: {"/opt/solo/weaver/sandbox/bin/cilium", "upgrade", "--version", "1.19.10"}})
+
+	reports := runSteps(t, hopSteps("1.18.16", "1.19.10"))
+
+	require.Len(t, reports, 1)
+	assert.Equal(t, automa.StatusFailed, reports[0].Status)
+	assert.ErrorContains(t, reports[0].Error, "'cilium upgrade' is still running as pid 4242")
+	assert.Empty(t, h.charts)
+	assert.Empty(t, h.scripts)
 }

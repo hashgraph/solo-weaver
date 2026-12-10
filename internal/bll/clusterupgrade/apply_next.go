@@ -41,6 +41,10 @@ const (
 	OutcomeStopped Outcome = "stopped"
 	// OutcomeFailed: a hop failed.
 	OutcomeFailed Outcome = "failed"
+	// OutcomeInterrupted: the operator asked to stop, so the walk stopped
+	// after the hop that was running. A re-run continues from where the
+	// cluster is.
+	OutcomeInterrupted Outcome = "interrupted"
 )
 
 // ApplyResult is what an apply run did.
@@ -62,7 +66,12 @@ type ApplyOptions struct {
 	// Confirm is asked, under the locks, with the hops the run will apply. A
 	// nil Confirm proceeds.
 	Confirm func(hops []Hop) (bool, error)
+	// Stopping reports whether the operator asked to stop. The hop that runs
+	// finishes; no other starts. A nil Stopping never stops.
+	Stopping func() bool
 }
+
+func (o ApplyOptions) stopping() bool { return o.Stopping != nil && o.Stopping() }
 
 // Seams so tests need no kubeconfig and can script the plans and the hops.
 var (
@@ -118,9 +127,10 @@ func DryRun(ctx context.Context, src LiveSources, opts Options) (DryRunResult, e
 	}
 	var plan Plan
 	if !reach.Observed() {
-		plan, err = blockedPlan(m, opts, unreachableBlocker(reach))
+		plan, err = blockedPlan(m, opts, unreachableBlocker(ctx, src, reach))
 	} else {
 		plan, err = Resolve(shape, m, opts)
+		plan = explainNotObserved(ctx, src, plan)
 	}
 	if err != nil || len(plan.Blockers) > 0 || len(plan.Hops) == 0 {
 		return DryRunResult{Plan: plan}, err
@@ -199,6 +209,11 @@ func Apply(ctx context.Context, src LiveSources, locks *state.HeldLocks, run Wor
 				reasons.PreconditionNotMet, "Run the command again and confirm, or pass --force to skip the question.")
 		}
 	}
+	if opts.stopping() {
+		res.Outcome = OutcomeInterrupted
+		return res, errx.Decorate(errorx.RejectedOperation.New("stopped on request before the first hop; nothing was changed"),
+			reasons.PreconditionNotMet, "Run the command again to upgrade.")
+	}
 
 	limit := len(plan.Hops) + 2
 	for {
@@ -219,12 +234,19 @@ func Apply(ctx context.Context, src LiveSources, locks *state.HeldLocks, run Wor
 		if err := applyOneHop(ctx, src, locks, run, hop); err != nil {
 			res.Remaining = plan.Hops
 			logx.As().Warn().Err(err).Str("kind", string(hop.Kind)).Msg("The cluster upgrade hop failed")
+			if ctx.Err() != nil {
+				res.Cause = "on request during " + hop.Describe() + ": " + doctor.OperatorMessage(err)
+			}
 			return res, err
 		}
 		res.Applied = append(res.Applied, hop)
 		logx.As().Info().Str("kind", string(hop.Kind)).Str("to", hop.To).Msg("Applied a cluster upgrade hop")
-
 		next, err := livePlan(ctx, src, opts.Options)
+		// Stopped now, but the hop finished: a cancelled context cannot plan
+		// again, so the rest of this plan is what is left.
+		if ctx.Err() != nil {
+			return stoppedAfter(ctx, src, run, opts, res, hop, plan.Hops[1:])
+		}
 		if err != nil || len(next.Blockers) > 0 {
 			cause := "the next plan could not be made"
 			if err != nil {
@@ -260,7 +282,13 @@ func Apply(ctx context.Context, src LiveSources, locks *state.HeldLocks, run Wor
 		}
 		if !opts.All {
 			res.Outcome = OutcomeApplied
+			if opts.stopping() {
+				res.Cause = causeFinishedFirst
+			}
 			return res, nil
+		}
+		if opts.stopping() {
+			return interrupted(res, hop)
 		}
 		if confirmed != nil && !reflect.DeepEqual(next.Hops, confirmed[len(res.Applied):]) {
 			res.Outcome = OutcomeStopped
@@ -269,6 +297,41 @@ func Apply(ctx context.Context, src LiveSources, locks *state.HeldLocks, run Wor
 		}
 		plan = next
 	}
+}
+
+// causeFinishedFirst is the cause of a run stopped on request whose last hop
+// finished and had nothing after it to skip.
+const causeFinishedFirst = "on request; the hop finished first"
+
+// stoppedAfter ends a run whose ctx was cancelled after hop finished, with
+// rest the hops the plan had after it. A run with nothing left to skip ends as
+// if it had not been stopped.
+func stoppedAfter(ctx context.Context, src LiveSources, run WorkflowRunner, opts ApplyOptions, res ApplyResult, hop Hop, rest []Hop) (ApplyResult, error) {
+	res.Remaining = rest
+	switch {
+	case len(rest) == 0:
+		res.Outcome, res.Cause = OutcomeWalked, causeFinishedFirst
+		if !opts.All {
+			res.Outcome = OutcomeApplied
+		}
+		if err := recordAtTarget(context.WithoutCancel(ctx), src, run); err != nil {
+			res.Cause = "the cluster is at the target, but recording it failed: " + doctor.OperatorMessage(err)
+			logx.As().Warn().Err(err).Msg("The cluster is at the target, but recording it failed")
+		}
+		return res, nil
+	case !opts.All:
+		res.Outcome, res.Cause = OutcomeApplied, causeFinishedFirst
+		return res, nil
+	}
+	return interrupted(res, hop)
+}
+
+// interrupted ends a run the operator stopped after hop.
+func interrupted(res ApplyResult, hop Hop) (ApplyResult, error) {
+	res.Outcome = OutcomeInterrupted
+	res.Cause = "on request after " + hop.Describe() + "; run the command again to continue"
+	return res, errx.Decorate(errorx.RejectedOperation.New("the upgrade stopped on request after %s", hop.Describe()),
+		reasons.PreconditionNotMet, "Run the command again to apply the remaining steps.")
 }
 
 // withKubeClient puts a kube client in ctx for the hop steps that read the
