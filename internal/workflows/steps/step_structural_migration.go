@@ -62,11 +62,20 @@ func structuralClient(ctx context.Context, stp automa.Step, newClient kube.Clien
 	return k, nil
 }
 
+func stoppedWaiting(ctx context.Context, stp automa.Step, what string, hints []string) *automa.Report {
+	return automa.FailureReport(stp, automa.WithError(errx.Decorate(
+		errorx.IllegalState.Wrap(ctx.Err(), "stopped waiting for %s to be healthy", what), reasons.PreconditionNotMet,
+		append(hints, "Run the upgrade again; it continues from where the cluster is")...)))
+}
+
 // waitHealthy polls problems until it returns none or the timeout passes.
 func waitHealthy(ctx context.Context, stp automa.Step, what string, problems func() []string, hints ...string) *automa.Report {
 	deadline := time.Now().Add(structuralHealthTimeout)
 	var last []string
 	for {
+		if ctx.Err() != nil {
+			return stoppedWaiting(ctx, stp, what, hints)
+		}
 		if last = problems(); len(last) == 0 {
 			return automa.SuccessReport(stp, automa.WithDetail(what+" is healthy"))
 		}
@@ -75,9 +84,7 @@ func waitHealthy(ctx context.Context, stp automa.Step, what string, problems fun
 		}
 		select {
 		case <-ctx.Done():
-			return automa.FailureReport(stp, automa.WithError(errx.Decorate(
-				errorx.IllegalState.Wrap(ctx.Err(), "stopped waiting for %s to be healthy", what), reasons.PreconditionNotMet,
-				append(hints, "Run the upgrade again; it continues from where the cluster is")...)))
+			return stoppedWaiting(ctx, stp, what, hints)
 		case <-time.After(structuralPollInterval):
 		}
 	}
@@ -174,6 +181,11 @@ func (s *nodeExporterSwap) uninstallLegacy() automa.Builder {
 		WithExecute(func(ctx context.Context, stp automa.Step) *automa.Report {
 			if s.done || !s.legacy {
 				return automa.SkippedReport(stp, automa.WithDetail("no Bitnami node-exporter to remove"))
+			}
+			if err := ctx.Err(); err != nil {
+				return automa.FailureReport(stp, automa.WithError(errx.Decorate(
+					errorx.IllegalState.Wrap(err, "stopped before the Bitnami node-exporter was removed"), reasons.PreconditionNotMet,
+					"Nothing was changed; run the upgrade again")))
 			}
 			hm, rpt := structuralHelm(stp)
 			if rpt != nil {
