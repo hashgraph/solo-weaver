@@ -5,14 +5,20 @@ package steps
 import (
 	"context"
 	"fmt"
+	"slices"
 
 	"github.com/automa-saga/automa"
+	"github.com/automa-saga/errx"
 	"github.com/automa-saga/logx"
+	operatorv1alpha1 "github.com/hashgraph/solo-operator/api/v1alpha1"
 	"github.com/hashgraph/solo-weaver/internal/blocknode"
+	"github.com/hashgraph/solo-weaver/internal/kube"
 	"github.com/hashgraph/solo-weaver/pkg/models"
-	"github.com/joomcode/errorx"
+	"github.com/hashgraph/solo-weaver/pkg/reasons"
 
 	"github.com/hashgraph/solo-weaver/internal/workflows/notify"
+	"helm.sh/helm/v3/pkg/release"
+	"sigs.k8s.io/yaml"
 )
 
 const (
@@ -22,34 +28,33 @@ const (
 	CreateBlockNodePVsStepId         = "create-block-node-pvs"
 	DeleteBlockNodePVsStepId         = "delete-block-node-pvs"
 	RecreateBlockNodeStorageStepId   = "recreate-block-node-storage"
-	InstallBlockNodeStepId           = "install-block-node"
 	UninstallBlockNodeStepId         = "uninstall-block-node"
 	UpgradeBlockNodeStepId           = "upgrade-block-node"
+	EnsureStorageMigrationsStepId    = "ensure-block-node-storage-migrations"
 	WaitForBlockNodeStepId           = "wait-for-block-node"
 	ResetBlockNodeStepId             = "reset-block-node"
 	PurgeBlockNodeStorageStepId      = "purge-block-node-storage"
 	ScaleDownBlockNodeStepId         = "scale-down-block-node"
-	ScaleDownAfterUpgradeStepId      = "scale-down-block-node-after-upgrade"
 	ClearBlockNodeStorageStepId      = "clear-block-node-storage"
 	ScaleUpBlockNodeStepId           = "scale-up-block-node"
 	WaitForBlockNodeTerminatedStepId = "wait-for-block-node-terminated"
-	RolloutRestartBlockNodeStepId    = "rollout-restart-block-node"
 	VerifyBlockNodeReachableStepId   = "verify-block-node-reachable"
 )
 
-// SetupBlockNode sets up the block node on the cluster
+// SetupBlockNode prepares the host (owner, storage, namespace, PVs) and deploys the block node, through solo-operator or direct Helm.
 func SetupBlockNode(inputs models.BlockNodeInputs) *automa.WorkflowBuilder {
 	blockNodeManagerProvider := newBlockNodeManagerProvider(inputs)
 
-	return automa.NewWorkflowBuilder().WithId(SetupBlockNodeStepId).Steps(
-		EnsureHederaOwnerStep(),
-		setupBlockNodeStorage(blockNodeManagerProvider),
-		createBlockNodeNamespace(blockNodeManagerProvider),
-		createBlockNodePVs(blockNodeManagerProvider),
-		installBlockNode(inputs.Profile, inputs.ValuesFile, blockNodeManagerProvider),
-		waitForBlockNode(blockNodeManagerProvider),
-		verifyBlockNodeReachable(blockNodeManagerProvider),
-	).
+	return automa.NewWorkflowBuilder().WithId(SetupBlockNodeStepId).Steps(slices.Concat(
+		[]automa.Builder{
+			EnsureHederaOwnerStep(),
+			setupBlockNodeStorage(blockNodeManagerProvider),
+			createBlockNodeNamespace(blockNodeManagerProvider),
+			createBlockNodePVs(blockNodeManagerProvider),
+		},
+		deployBlockNode(inputs, blockNodeManagerProvider),
+		[]automa.Builder{verifyBlockNodeReachable(blockNodeManagerProvider)},
+	)...).
 		WithPrepare(func(ctx context.Context, stp automa.Step) (context.Context, error) {
 			notify.As().PhaseStart(ctx, stp, "Block Node Deployment")
 			return ctx, nil
@@ -194,27 +199,83 @@ func createBlockNodePVs(getManager func() (*blocknode.Manager, error)) automa.Bu
 func UninstallBlockNode(inputs models.BlockNodeInputs) *automa.WorkflowBuilder {
 	blockNodeManagerProvider := newBlockNodeManagerProvider(inputs)
 	return automa.NewWorkflowBuilder().WithId(UninstallBlockNodeStepId).Steps(
-		uninstallBlockNode(inputs.Profile, inputs.ValuesFile, blockNodeManagerProvider),
+		uninstallBlockNode(inputs, blockNodeManagerProvider, DefaultCapsuleKubeProvider),
 	)
 }
 
-// uninstallBlockNode uninstalls the block node helm chart
-func uninstallBlockNode(profile string, valuesFile string, getManager func() (*blocknode.Manager, error)) *automa.StepBuilder {
-	return automa.NewStepBuilder().WithId(InstallBlockNodeStepId).
-		WithExecute(func(ctx context.Context, stp automa.Step) *automa.Report {
-			meta := map[string]string{}
+// deleteBlockNodeCapsule deletes the HelmCapsule, if any, and waits for the operator to uninstall the release; it reports whether a capsule existed.
+func deleteBlockNodeCapsule(ctx context.Context, inputs models.BlockNodeInputs, capsuleProvider CapsuleKubeProvider) (bool, error) {
+	kc, err := capsuleProvider(ctx)
+	if err != nil {
+		return false, err
+	}
 
+	apiVersion := kube.SoloOperatorGroup + "/" + kube.SoloOperatorVersion
+	name := blockNodeCapsuleName(inputs)
+
+	exists, err := kc.ResourceExists(ctx, apiVersion, string(kube.KindHelmCapsule), inputs.Namespace, name)
+	if err != nil || !exists {
+		return false, err
+	}
+
+	if _, err := kc.DeleteResource(ctx, apiVersion, string(kube.KindHelmCapsule), inputs.Namespace, name); err != nil {
+		return false, err
+	}
+	// The operator's finalizer drops the CR only after its helm uninstall succeeds.
+	if err := waitForResourceGone(ctx, kc, apiVersion, string(kube.KindHelmCapsule), inputs.Namespace, name, nil); err != nil {
+		return false, errx.Decorate(err, reasons.PreconditionNotMet,
+			fmt.Sprintf("Inspect the capsule and its finalizer: kubectl -n %s describe helmcapsule %s", inputs.Namespace, name),
+			"Check the solo-operator logs: kubectl -n solo-operator logs deploy/solo-operator-controller-manager")
+	}
+	logx.As().Info().Str("name", name).Msg("HelmCapsule deleted and its Helm release uninstalled by the operator")
+	return true, nil
+}
+
+// uninstallBlockNode deletes the HelmCapsule when operator-managed, otherwise helm-uninstalls the release. PVs and PVCs stay.
+func uninstallBlockNode(
+	inputs models.BlockNodeInputs,
+	getManager func() (*blocknode.Manager, error),
+	capsuleProvider CapsuleKubeProvider,
+) *automa.StepBuilder {
+	stepId := UninstallBlockNodeStepId
+	if !inputs.OperatorManaged {
+		stepId = InstallBlockNodeStepId // main's id for this step
+	}
+	return automa.NewStepBuilder().WithId(stepId).
+		WithExecute(func(ctx context.Context, stp automa.Step) *automa.Report {
+			if inputs.OperatorManaged {
+				deleted, err := deleteBlockNodeCapsule(ctx, inputs, capsuleProvider)
+				if err != nil {
+					return automa.StepFailureReport(stp.Id(), automa.WithError(err))
+				}
+				if deleted {
+					return automa.StepSuccessReport(stp.Id())
+				}
+			}
+
+			// No capsule: uninstall the weaver-helm-managed release.
 			manager, err := getManager()
 			if err != nil {
 				return automa.StepFailureReport(stp.Id(), automa.WithError(err))
 			}
 
-			err = manager.UninstallChart(ctx)
-			if err != nil {
-				return automa.StepFailureReport(stp.Id(), automa.WithError(err))
+			// Direct Helm keeps main's behavior: UninstallChart runs unconditionally and reports a missing release itself.
+			if inputs.OperatorManaged {
+				installed, err := manager.IsInstalled()
+				if err != nil {
+					return automa.StepFailureReport(stp.Id(), automa.WithError(err))
+				}
+				if !installed {
+					logx.As().Info().Str("release", inputs.Release).Msg("No HelmCapsule and no Helm release found; nothing to uninstall")
+					return automa.StepSuccessReport(stp.Id())
+				}
 			}
 
-			return automa.StepSuccessReport(stp.Id(), automa.WithMetadata(meta))
+			if err := manager.UninstallChart(ctx); err != nil {
+				return automa.StepFailureReport(stp.Id(), automa.WithError(err))
+			}
+			logx.As().Info().Str("release", inputs.Release).Msg("Uninstalled legacy Helm-managed block node release")
+			return automa.StepSuccessReport(stp.Id())
 		}).
 		WithPrepare(func(ctx context.Context, stp automa.Step) (context.Context, error) {
 			notify.As().StepStart(ctx, stp, "Uninstalling Block Node")
@@ -225,96 +286,6 @@ func uninstallBlockNode(profile string, valuesFile string, getManager func() (*b
 		}).
 		WithOnCompletion(func(ctx context.Context, stp automa.Step, rpt *automa.Report) {
 			notify.As().StepCompletion(ctx, stp, rpt, "Block Node uninstalled successfully")
-		})
-}
-
-// blockNodeChartError enriches a failed Helm install/upgrade with an
-// operator-actionable resolution. When the failure is a --timeout budget
-// overrun (Helm rolled the release back under --atomic before the resources
-// became ready), it fetches live pod state and recent Warning events from the
-// cluster and includes them in the error so the operator sees the actual failure
-// reason (e.g. ImagePullBackOff) without having to run kubectl manually.
-// action is "install" or "upgrade".
-func blockNodeChartError(ctx context.Context, err error, manager *blocknode.Manager, action string) error {
-	namespace := manager.Namespace()
-	if blocknode.IsHelmTimeoutError(err) {
-		hints := []string{
-			fmt.Sprintf("The block node did not become ready within the --timeout budget (%s) and was rolled back (--atomic).", manager.ResolveHelmTimeout()),
-			"Re-run with a longer --timeout, e.g.:",
-			fmt.Sprintf("  solo-provisioner block node %s --timeout 15m ...", action),
-			"A cold first boot can be slow when the chart's resolve-plugins init container resolves plugins from Maven.",
-		}
-		if diag := manager.PodDiagnostics(ctx); len(diag) > 0 {
-			hints = append(hints, "Pod state at timeout:")
-			hints = append(hints, diag...)
-		}
-		return errorx.Decorate(err, "block node %s exceeded the --timeout budget", action).
-			WithProperty(models.ErrPropertyResolution, hints)
-	}
-	return errorx.Decorate(err, "block node %s failed", action).
-		WithProperty(models.ErrPropertyResolution, []string{
-			"Inspect the block node pod for the underlying cause:",
-			fmt.Sprintf("  kubectl -n %s get pods", namespace),
-			fmt.Sprintf("  kubectl -n %s describe pod -l app.kubernetes.io/name=block-node-server", namespace),
-			fmt.Sprintf("  kubectl -n %s logs -l app.kubernetes.io/name=block-node-server --all-containers", namespace),
-		})
-}
-
-// installBlockNode installs the block node helm chart
-func installBlockNode(profile string, valuesFile string, getManager func() (*blocknode.Manager, error)) *automa.StepBuilder {
-	return automa.NewStepBuilder().WithId(InstallBlockNodeStepId).
-		WithExecute(func(ctx context.Context, stp automa.Step) *automa.Report {
-			meta := map[string]string{}
-
-			manager, err := getManager()
-			if err != nil {
-				return automa.StepFailureReport(stp.Id(), automa.WithError(err))
-			}
-
-			valuesFilePath, err := manager.ComputeValuesFile(ctx, profile, valuesFile)
-			if err != nil {
-				return automa.StepFailureReport(stp.Id(), automa.WithError(err))
-			}
-
-			installed, err := manager.InstallChart(ctx, valuesFilePath)
-			if err != nil {
-				return automa.StepFailureReport(stp.Id(), automa.WithError(blockNodeChartError(ctx, err, manager, "install")))
-			}
-
-			if !installed {
-				meta[AlreadyInstalled] = "true"
-			} else {
-				meta[InstalledByThisStep] = "true"
-				stp.State().Local().Set(InstalledByThisStep, true)
-			}
-
-			return automa.StepSuccessReport(stp.Id(), automa.WithMetadata(meta))
-		}).
-		WithRollback(func(ctx context.Context, stp automa.Step) *automa.Report {
-			if v, _ := stp.State().Local().Bool(InstalledByThisStep); v == false {
-				return automa.StepSkippedReport(stp.Id())
-			}
-
-			manager, err := getManager()
-			if err != nil {
-				return automa.StepFailureReport(stp.Id(), automa.WithError(err))
-			}
-
-			if err := manager.UninstallChart(ctx); err != nil {
-				return automa.StepFailureReport(stp.Id(), automa.WithError(err))
-			}
-
-			return automa.StepSuccessReport(stp.Id())
-		}).
-		WithPrepare(func(ctx context.Context, stp automa.Step) (context.Context, error) {
-			notify.As().StepStart(ctx, stp, "Installing Block Node")
-			return ctx, nil
-		}).
-		WithOnFailure(func(ctx context.Context, stp automa.Step, rpt *automa.Report) {
-			notify.As().StepFailure(ctx, stp, rpt, "Failed to install Block Node")
-		}).
-		WithOnCompletion(func(ctx context.Context, stp automa.Step, rpt *automa.Report) {
-			notify.As().StepCompletion(ctx, stp, rpt, "Block Node installed successfully")
 		})
 }
 
@@ -348,27 +319,29 @@ func waitForBlockNode(getManager func() (*blocknode.Manager, error)) automa.Buil
 		})
 }
 
-// UpgradeBlockNode upgrades the block node on the cluster.
-//
-// The upgradeBlockNode step deletes the helm-owned Services immediately
-// before calling helm so that helm recreates them as fresh CREATE events.
-// Cilium's eBPF service reconciler drops the `spec.type` transition UPDATE
-// event (the root cause of #619) but handles CREATE cleanly, so the
-// topology flip heals itself without any kube-system-wide Cilium DaemonSet
-// restart. The delete is placed AFTER preflight (migration discovery,
-// values-file rendering) so a preflight failure leaves the Services intact
-// — the failure window between delete and helm shrinks to a function call.
-// The post-upgrade reachability probe converts any remaining failure mode
-// (Cilium, MetalLB, chart, firewall) into a loud workflow error. See #644.
+// UpgradeBlockNode applies the capsule for both upgrade and reconfigure, adopting a legacy Helm release in place.
 func UpgradeBlockNode(inputs models.BlockNodeInputs) *automa.WorkflowBuilder {
+	if !inputs.OperatorManaged {
+		return upgradeBlockNodeHelm(inputs)
+	}
 	blockNodeManagerProvider := newBlockNodeManagerProvider(inputs)
 
-	return automa.NewWorkflowBuilder().WithId(UpgradeBlockNodeStepId).Steps(
-		EnsureHederaOwnerStep(),
-		upgradeBlockNode(inputs, blockNodeManagerProvider),
-		waitForBlockNode(blockNodeManagerProvider),
-		verifyBlockNodeReachable(blockNodeManagerProvider),
-	).
+	// Restart Cilium if the Service shape changed.
+	recordShape, healCilium := BlockNodeServiceShapeGuard(inputs, DefaultCapsuleKubeProvider)
+
+	return automa.NewWorkflowBuilder().WithId(UpgradeBlockNodeStepId).Steps(slices.Concat(
+		[]automa.Builder{
+			EnsureHederaOwnerStep(),
+			// Create PV/PVCs for storage a newer chart requires; no-op without such a boundary.
+			EnsureBlockNodeStorageMigrations(inputs),
+			recordShape,
+		},
+		deployBlockNodeCapsule(inputs, blockNodeManagerProvider, inputs.ReuseValues),
+		[]automa.Builder{
+			healCilium,
+			verifyBlockNodeReachable(blockNodeManagerProvider),
+		},
+	)...).
 		WithPrepare(func(ctx context.Context, stp automa.Step) (context.Context, error) {
 			notify.As().StepStart(ctx, stp, "Upgrading Block Node")
 			return ctx, nil
@@ -381,91 +354,79 @@ func UpgradeBlockNode(inputs models.BlockNodeInputs) *automa.WorkflowBuilder {
 		})
 }
 
-// upgradeBlockNode upgrades the block node helm chart.
-//
-// Order matters: preflight (CheckUpgradable, BuildMigrationWorkflow, ComputeValuesFile,
-// migrationWorkflow.Build) runs before DeleteHelmOwnedServices so that any
-// preflight failure leaves the Services intact and the cluster reachable.
-// The Services are deleted only at the commit point — immediately before the
-// helm operation that would have recreated them anyway — so the failure
-// window between delete and helm is a function call. Helm's atomic mode
-// covers anything that fails from UpgradeChart onward.
-func upgradeBlockNode(inputs models.BlockNodeInputs, getManager func() (*blocknode.Manager, error)) automa.Builder {
-	return automa.NewStepBuilder().WithId(UpgradeBlockNodeStepId).
+// EnsureBlockNodeStorageMigrations creates the PV/PVCs a newer chart needs before the capsule is applied; no-op otherwise.
+func EnsureBlockNodeStorageMigrations(inputs models.BlockNodeInputs) automa.Builder {
+	managerProvider := newBlockNodeManagerProvider(inputs)
+	return automa.NewStepBuilder().WithId(EnsureStorageMigrationsStepId).
 		WithExecute(func(ctx context.Context, stp automa.Step) *automa.Report {
-			meta := map[string]string{}
-
-			manager, err := getManager()
+			manager, err := managerProvider()
 			if err != nil {
 				return automa.StepFailureReport(stp.Id(), automa.WithError(err))
 			}
 
-			// Preflight: any failure here is safe — Services intact, no outage.
-			if err := manager.CheckUpgradable(); err != nil {
-				return automa.StepFailureReport(stp.Id(), automa.WithError(errorx.Decorate(err, "block node cannot be upgraded").
-					WithProperty(models.ErrPropertyResolution, []string{
-						fmt.Sprintf("Inspect the release: helm history %s -n %s", inputs.Release, inputs.Namespace),
-					})))
-			}
-
-			migrationWorkflow, err := blocknode.BuildMigrationWorkflow(manager, inputs.Profile, inputs.ValuesFile)
+			wf, err := blocknode.BuildStorageMigrationWorkflow(manager, inputs.Profile, inputs.ValuesFile)
 			if err != nil {
 				return automa.StepFailureReport(stp.Id(), automa.WithError(err))
 			}
-
-			if migrationWorkflow != nil {
-				logx.As().Info().Msg("Breaking chart change detected, performing automatic migration")
-
-				workflow, err := migrationWorkflow.Build()
-				if err != nil {
-					return automa.StepFailureReport(stp.Id(), automa.WithError(err))
-				}
-
-				// Commit point: delete Services immediately before the helm
-				// operation that the migration workflow will perform.
-				if err := manager.DeleteHelmOwnedServices(ctx); err != nil {
-					return automa.StepFailureReport(stp.Id(), automa.WithError(err))
-				}
-
-				report := workflow.Execute(ctx)
-				if report.Error != nil {
-					return automa.StepFailureReport(stp.Id(), automa.WithError(report.Error))
-				}
-
-				meta["migrated"] = "true"
-				meta["upgraded"] = "true"
-				return automa.StepSuccessReport(stp.Id(), automa.WithMetadata(meta))
+			if wf == nil {
+				// No breaking-boundary storage migration applies.
+				return automa.StepSuccessReport(stp.Id())
 			}
 
-			// Normal upgrade path: preflight values computation first.
-			valuesFilePath, err := manager.ComputeValuesFile(ctx, inputs.Profile, inputs.ValuesFile)
+			workflow, err := wf.Build()
 			if err != nil {
 				return automa.StepFailureReport(stp.Id(), automa.WithError(err))
 			}
-
-			// Commit point: delete Services immediately before helm upgrade.
-			if err := manager.DeleteHelmOwnedServices(ctx); err != nil {
-				return automa.StepFailureReport(stp.Id(), automa.WithError(err))
+			if report := workflow.Execute(ctx); report.Error != nil {
+				return automa.StepFailureReport(stp.Id(), automa.WithError(report.Error))
 			}
-
-			err = manager.UpgradeChart(ctx, valuesFilePath, inputs.ReuseValues)
-			if err != nil {
-				return automa.StepFailureReport(stp.Id(), automa.WithError(blockNodeChartError(ctx, err, manager, "upgrade")))
-			}
-
-			meta["upgraded"] = "true"
-			return automa.StepSuccessReport(stp.Id(), automa.WithMetadata(meta))
+			return automa.StepSuccessReport(stp.Id())
 		}).
 		WithPrepare(func(ctx context.Context, stp automa.Step) (context.Context, error) {
-			notify.As().StepStart(ctx, stp, "Upgrading Block Node chart")
+			notify.As().StepStart(ctx, stp, "Preparing storage for chart changes")
 			return ctx, nil
 		}).
 		WithOnFailure(func(ctx context.Context, stp automa.Step, rpt *automa.Report) {
-			notify.As().StepFailure(ctx, stp, rpt, "Failed to upgrade Block Node chart")
+			notify.As().StepFailure(ctx, stp, rpt, "Failed to prepare storage for chart changes")
 		}).
 		WithOnCompletion(func(ctx context.Context, stp automa.Step, rpt *automa.Report) {
-			notify.As().StepCompletion(ctx, stp, rpt, "Block Node chart upgraded successfully")
+			notify.As().StepCompletion(ctx, stp, rpt, "Storage prepared for chart changes")
 		})
+}
+
+// deployBlockNode installs the block node: the capsule path never reuses values (a --force re-apply is a clean render), the Helm path installs and waits for the pod.
+func deployBlockNode(inputs models.BlockNodeInputs, getManager func() (*blocknode.Manager, error)) []automa.Builder {
+	if inputs.OperatorManaged {
+		return deployBlockNodeCapsule(inputs, getManager, false)
+	}
+	return []automa.Builder{
+		installBlockNode(inputs.Profile, inputs.ValuesFile, getManager),
+		waitForBlockNode(getManager),
+	}
+}
+
+// deployBlockNodeCapsule ensures the Orbit, applies the HelmCapsule, and waits for it to be ready.
+func deployBlockNodeCapsule(inputs models.BlockNodeInputs, getManager func() (*blocknode.Manager, error), reuseValues bool) []automa.Builder {
+	valuesFn := func(ctx context.Context) ([]byte, error) {
+		manager, err := getManager()
+		if err != nil {
+			return nil, err
+		}
+		return manager.ComputeValues(ctx, inputs.Profile, inputs.ValuesFile)
+	}
+	legacy := func() (*release.Release, error) {
+		manager, err := getManager()
+		if err != nil {
+			return nil, err
+		}
+		return manager.GetRelease()
+	}
+	restore := &blockNodeCapsuleRestore{}
+	return []automa.Builder{
+		EnsureBlockNodeOrbit(inputs, DefaultCapsuleKubeProvider),
+		CreateBlockNodeCapsule(inputs, valuesFn, reuseValues, legacy, restore, DefaultCapsuleKubeProvider),
+		WaitForBlockNodeCapsuleReady(inputs, restore, DefaultCapsuleKubeProvider),
+	}
 }
 
 // newBlockNodeManagerProvider creates a lazy-initialized block node manager provider
@@ -485,9 +446,9 @@ func newBlockNodeManagerProvider(inputs models.BlockNodeInputs) func() (*blockno
 }
 
 // purgeBlockNodeStorageSteps returns the steps to scale down, wait for termination, and clear storage
-func purgeBlockNodeStorageSteps(managerProvider func() (*blocknode.Manager, error)) []automa.Builder {
+func purgeBlockNodeStorageSteps(inputs models.BlockNodeInputs, managerProvider func() (*blocknode.Manager, error), capsuleProvider CapsuleKubeProvider) []automa.Builder {
 	return []automa.Builder{
-		scaleDownBlockNode(managerProvider, ScaleDownBlockNodeStepId),
+		scaleDownBlockNode(inputs, managerProvider, capsuleProvider, ScaleDownBlockNodeStepId),
 		waitForBlockNodeTerminated(managerProvider),
 		clearBlockNodeStorage(managerProvider),
 	}
@@ -508,13 +469,13 @@ func ResetBlockNode(deployedStorage models.BlockNodeStorage, inputs models.Block
 
 	managerProvider := newBlockNodeManagerProvider(inputs)
 
-	stepList := purgeBlockNodeStorageSteps(newBlockNodeManagerProvider(deployedIns))
+	stepList := purgeBlockNodeStorageSteps(deployedIns, newBlockNodeManagerProvider(deployedIns), DefaultCapsuleKubeProvider)
 	if inputs.PurgeStorage {
 		stepList = append(stepList, RecreateBlockNodeStorage(inputs))
 	}
 	if !inputs.LeaveScaledDown {
 		stepList = append(stepList,
-			scaleUpBlockNode(managerProvider),
+			scaleUpBlockNode(inputs, managerProvider, DefaultCapsuleKubeProvider),
 			waitForBlockNode(managerProvider),
 		)
 	}
@@ -552,7 +513,7 @@ func PurgeBlockNodeStorage(inputs models.BlockNodeInputs) *automa.WorkflowBuilde
 	managerProvider := newBlockNodeManagerProvider(inputs)
 
 	return automa.NewWorkflowBuilder().WithId(PurgeBlockNodeStorageStepId).Steps(
-		purgeBlockNodeStorageSteps(managerProvider)...,
+		purgeBlockNodeStorageSteps(inputs, managerProvider, DefaultCapsuleKubeProvider)...,
 	).
 		WithPrepare(func(ctx context.Context, stp automa.Step) (context.Context, error) {
 			notify.As().StepStart(ctx, stp, "Purging Block Node storage")
@@ -566,57 +527,82 @@ func PurgeBlockNodeStorage(inputs models.BlockNodeInputs) *automa.WorkflowBuilde
 		})
 }
 
-// ScaleDownBlockNodeAfterUpgrade returns the step that leaves the block node
-// StatefulSet at 0 replicas once a reconfigure/upgrade has finished, honouring
-// --no-scale-up. It must run after UpgradeBlockNode: `helm upgrade` re-asserts
-// the chart's replica default, so a scale-down placed any earlier is undone.
-//
-// Like DeleteBlockNodePersistentVolumes this is a thin public facade over the
-// package-private helper, which already carries its own notify hooks. It takes a
-// distinct step id because the purge prefix contributes a scale-down to the same
-// workflow and two steps sharing an id collide.
-func ScaleDownBlockNodeAfterUpgrade(inputs models.BlockNodeInputs) automa.Builder {
-	return scaleDownBlockNode(newBlockNodeManagerProvider(inputs), ScaleDownAfterUpgradeStepId)
+// setBlockNodeReplicas re-applies the capsule with the new replicaCount when operator-managed, otherwise scales the StatefulSet.
+func setBlockNodeReplicas(ctx context.Context, inputs models.BlockNodeInputs, manager *blocknode.Manager, capsuleProvider CapsuleKubeProvider, scaledDown bool) error {
+	replicas := int32(1)
+	if scaledDown {
+		replicas = 0
+	}
+	if !inputs.OperatorManaged {
+		return manager.ScaleStatefulSet(ctx, replicas)
+	}
+
+	kc, err := capsuleProvider(ctx)
+	if err != nil {
+		return err
+	}
+	apiVersion := kube.SoloOperatorGroup + "/" + kube.SoloOperatorVersion
+	name := blockNodeCapsuleName(inputs)
+
+	exists, err := kc.ResourceExists(ctx, apiVersion, string(kube.KindHelmCapsule), inputs.Namespace, name)
+	if err != nil {
+		return err
+	}
+
+	if !exists {
+		// Legacy release: no operator to fight, scale the StatefulSet directly.
+		return manager.ScaleStatefulSet(ctx, replicas)
+	}
+
+	// Read-modify-write of the live spec.values: keeps other values and does not re-render config.
+	deployed, _, err := kc.GetResourceNestedMap(ctx, apiVersion, string(kube.KindHelmCapsule), inputs.Namespace, name, "spec", "values")
+	if err != nil {
+		return err
+	}
+	if deployed == nil {
+		deployed = map[string]interface{}{}
+	}
+	deployed["replicaCount"] = replicas
+	valuesYAML, err := yaml.Marshal(deployed)
+	if err != nil {
+		return err
+	}
+	capsule, err := buildBlockNodeHelmCapsule(inputs, valuesYAML, operatorv1alpha1.HelmValuesModeReset)
+	if err != nil {
+		return err
+	}
+	return kc.ApplyTyped(ctx, capsule)
 }
 
-// scaleDownBlockNode scales down the block node StatefulSet to 0 replicas.
-// stepId is a parameter because a reconfigure/upgrade that ends at 0 replicas
-// contributes two scale-downs to one workflow — one in the purge prefix, one
-// after the Helm upgrade.
-func scaleDownBlockNode(getManager func() (*blocknode.Manager, error), stepId string) automa.Builder {
+// scaleDownBlockNode scales to 0; stepId avoids id collisions when used twice in a workflow.
+func scaleDownBlockNode(inputs models.BlockNodeInputs, getManager func() (*blocknode.Manager, error), capsuleProvider CapsuleKubeProvider, stepId string) automa.Builder {
 	return automa.NewStepBuilder().WithId(stepId).
 		WithExecute(func(ctx context.Context, stp automa.Step) *automa.Report {
-			meta := map[string]string{}
-
 			manager, err := getManager()
 			if err != nil {
 				return automa.StepFailureReport(stp.Id(), automa.WithError(err))
 			}
 
-			if err := manager.ScaleStatefulSet(ctx, 0); err != nil {
+			if err := setBlockNodeReplicas(ctx, inputs, manager, capsuleProvider, true); err != nil {
 				return automa.StepFailureReport(stp.Id(), automa.WithError(err))
 			}
 
-			meta[ConfiguredByThisStep] = "true"
+			meta := map[string]string{ConfiguredByThisStep: "true"}
 			stp.State().Local().Set(ConfiguredByThisStep, true)
-
 			return automa.StepSuccessReport(stp.Id(), automa.WithMetadata(meta))
 		}).
 		WithRollback(func(ctx context.Context, stp automa.Step) *automa.Report {
-			// On rollback, scale back up
+			// On rollback, scale back up.
 			if v, _ := stp.State().Local().Bool(ConfiguredByThisStep); v == false {
 				return automa.StepSkippedReport(stp.Id())
 			}
-
 			manager, err := getManager()
 			if err != nil {
 				return automa.StepFailureReport(stp.Id(), automa.WithError(err))
 			}
-
-			if err := manager.ScaleStatefulSet(ctx, 1); err != nil {
+			if err := setBlockNodeReplicas(ctx, inputs, manager, capsuleProvider, false); err != nil {
 				return automa.StepFailureReport(stp.Id(), automa.WithError(err))
 			}
-
 			return automa.StepSuccessReport(stp.Id())
 		}).
 		WithPrepare(func(ctx context.Context, stp automa.Step) (context.Context, error) {
@@ -692,40 +678,34 @@ func clearBlockNodeStorage(getManager func() (*blocknode.Manager, error)) automa
 }
 
 // scaleUpBlockNode scales up the block node StatefulSet to 1 replica
-func scaleUpBlockNode(getManager func() (*blocknode.Manager, error)) automa.Builder {
+func scaleUpBlockNode(inputs models.BlockNodeInputs, getManager func() (*blocknode.Manager, error), capsuleProvider CapsuleKubeProvider) automa.Builder {
 	return automa.NewStepBuilder().WithId(ScaleUpBlockNodeStepId).
 		WithExecute(func(ctx context.Context, stp automa.Step) *automa.Report {
-			meta := map[string]string{}
-
 			manager, err := getManager()
 			if err != nil {
 				return automa.StepFailureReport(stp.Id(), automa.WithError(err))
 			}
 
-			if err := manager.ScaleStatefulSet(ctx, 1); err != nil {
+			if err := setBlockNodeReplicas(ctx, inputs, manager, capsuleProvider, false); err != nil {
 				return automa.StepFailureReport(stp.Id(), automa.WithError(err))
 			}
 
-			meta[ConfiguredByThisStep] = "true"
+			meta := map[string]string{ConfiguredByThisStep: "true"}
 			stp.State().Local().Set(ConfiguredByThisStep, true)
-
 			return automa.StepSuccessReport(stp.Id(), automa.WithMetadata(meta))
 		}).
 		WithRollback(func(ctx context.Context, stp automa.Step) *automa.Report {
-			// On rollback, scale back down (though this is an unusual case)
+			// On rollback, scale back down (though this is an unusual case).
 			if v, _ := stp.State().Local().Bool(ConfiguredByThisStep); v == false {
 				return automa.StepSkippedReport(stp.Id())
 			}
-
 			manager, err := getManager()
 			if err != nil {
 				return automa.StepFailureReport(stp.Id(), automa.WithError(err))
 			}
-
-			if err := manager.ScaleStatefulSet(ctx, 0); err != nil {
+			if err := setBlockNodeReplicas(ctx, inputs, manager, capsuleProvider, true); err != nil {
 				return automa.StepFailureReport(stp.Id(), automa.WithError(err))
 			}
-
 			return automa.StepSuccessReport(stp.Id())
 		}).
 		WithPrepare(func(ctx context.Context, stp automa.Step) (context.Context, error) {
@@ -737,42 +717,6 @@ func scaleUpBlockNode(getManager func() (*blocknode.Manager, error)) automa.Buil
 		}).
 		WithOnCompletion(func(ctx context.Context, stp automa.Step, rpt *automa.Report) {
 			notify.As().StepCompletion(ctx, stp, rpt, "Block Node StatefulSet scaled up successfully")
-		})
-}
-
-// restartBlockNodeSteps returns the four-step sequence that scales the block node
-// StatefulSet down, waits for termination, scales it back up, and waits for readiness.
-// It is the building block for RolloutRestartBlockNode and conceptually mirrors
-// purgeBlockNodeStorageSteps for the data-clearing path.
-func restartBlockNodeSteps(managerProvider func() (*blocknode.Manager, error)) []automa.Builder {
-	return []automa.Builder{
-		scaleDownBlockNode(managerProvider, ScaleDownBlockNodeStepId),
-		waitForBlockNodeTerminated(managerProvider),
-		scaleUpBlockNode(managerProvider),
-		waitForBlockNode(managerProvider),
-	}
-}
-
-// RolloutRestartBlockNode restarts the block node pod by scaling the StatefulSet
-// down to 0, waiting for termination, scaling back up to 1, and waiting for readiness.
-// This reuses the existing ScaleStatefulSet infrastructure and guarantees the pod
-// picks up any configuration changes (including ConfigMap-only updates) that Helm
-// did not propagate via a pod-spec diff.
-func RolloutRestartBlockNode(inputs models.BlockNodeInputs) *automa.WorkflowBuilder {
-	managerProvider := newBlockNodeManagerProvider(inputs)
-
-	return automa.NewWorkflowBuilder().WithId(RolloutRestartBlockNodeStepId).Steps(
-		restartBlockNodeSteps(managerProvider)...,
-	).
-		WithPrepare(func(ctx context.Context, stp automa.Step) (context.Context, error) {
-			notify.As().StepStart(ctx, stp, "Restarting Block Node pod")
-			return ctx, nil
-		}).
-		WithOnFailure(func(ctx context.Context, stp automa.Step, rpt *automa.Report) {
-			notify.As().StepFailure(ctx, stp, rpt, "Failed to restart Block Node pod")
-		}).
-		WithOnCompletion(func(ctx context.Context, stp automa.Step, rpt *automa.Report) {
-			notify.As().StepCompletion(ctx, stp, rpt, "Block Node pod restarted successfully")
 		})
 }
 

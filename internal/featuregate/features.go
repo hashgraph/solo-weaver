@@ -25,11 +25,13 @@ const (
 	// (`kube cluster upgrade`), still experimental.
 	KubeClusterUpgrade gatekit.Feature = "KubeClusterUpgrade"
 
+	// BlockNodeOperatorManaged gates block-node lifecycle via solo-operator (HelmCapsule)
+	// against the direct-Helm path, which stays the default.
+	BlockNodeOperatorManaged gatekit.Feature = "BlockNodeOperatorManaged"
+
 	// Not yet in main — uncommented by their implementing PR (see registry.go):
-	//   BlockNodeOperatorManaged (operator HelmCapsule path) -> PR #1364.
 	//   ConsensusNodeMigrationSoak (`consensus migration soak` watcher).
 	//   SelfUpgrade (paired CLI/daemon self-upgrade, #500).
-	// BlockNodeOperatorManaged   gatekit.Feature = "BlockNodeOperatorManaged"
 	// ConsensusNodeMigrationSoak gatekit.Feature = "ConsensusNodeMigrationSoak"
 	// SelfUpgrade                gatekit.Feature = "SelfUpgrade"
 )

@@ -2,8 +2,9 @@
 
 How to verify the feature-gate system (epic #1275) end to end. Design and background:
 [feature-gates.md](feature-gates.md). Alphas under test today: `ConsensusNodeOperatorManaged`
-(the `consensus` group) and `KubeClusterUpgrade` (`kube cluster upgrade`); both are ready
-(`Default: true`).
+(the `consensus` group), `BlockNodeOperatorManaged` (the operator path of `block node`, which is
+always available and switches on `--experimental`) and `KubeClusterUpgrade` (`kube cluster upgrade`);
+all are ready (`Default: true`).
 
 ## 1. Automated tests
 
@@ -110,6 +111,27 @@ Expected: `ConsensusNodeOperatorManaged` listed with `ENABLED yes`.
 sudo solo-provisioner consensus node install               # refused without opt-in (group gate runs)
 sudo solo-provisioner consensus node install --experimental   # passes the gate; then fails 'profile flag is required'
 ```
+
+### U10. `block node` follows `BlockNodeOperatorManaged`
+
+`block node` is always available. The gate picks the deployment model, and `--experimental` is hidden on the
+`block node` commands.
+
+```bash
+sudo solo-provisioner block node install -p local ...                 # gate off: direct Helm, no HelmCapsule
+sudo solo-provisioner block node install --experimental -p local ...  # gate on: needs solo-operator, creates a HelmCapsule
+sudo solo-provisioner block node reconfigure ...                      # gate off over an operator-managed node: refused
+```
+
+Expected:
+
+- Gate off: a Helm release and no `HelmCapsule`.
+- Gate on without solo-operator: fails with `Install solo-operator first: 'sudo solo-provisioner kube operator install'`.
+- Gate on over a legacy Helm release (`upgrade` or `reconfigure`): the release is adopted in place. The capsule reaches
+  `Succeeded`, the Helm revision goes up, and PVC UIDs and the Service are unchanged.
+- Gate off over an operator-managed node: install, upgrade, reconfigure, reset and uninstall are refused with a hint to
+  pass `--experimental`, and nothing on the host changes.
+- `SOLO_PROVISIONER_ENABLE_BLOCK_NODE_OPERATOR_MANAGED=0` wins over `--experimental`; unset it to opt in.
 
 ## 3. Regression checks
 

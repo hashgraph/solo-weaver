@@ -4,6 +4,7 @@ package blocknode
 
 import (
 	"fmt"
+	"github.com/hashgraph/solo-weaver/internal/workflows/steps"
 
 	"github.com/automa-saga/automa"
 	"github.com/automa-saga/logx"
@@ -403,6 +404,7 @@ func resolveBlocknodeEffectiveInputs(
 	effectiveInputs := models.UserInputs[models.BlockNodeInputs]{
 		Common: inputs.Common,
 		Custom: models.BlockNodeInputs{
+			OperatorManaged: inputs.Custom.OperatorManaged,
 			// Resolved via resolver
 			Profile:           inputs.Custom.Profile,
 			Release:           effReleaseName.Get().Val(),
@@ -676,4 +678,21 @@ func storageSizesChanged(deployed, requested models.BlockNodeStorage) (string, e
 		}
 	}
 	return "", nil
+}
+
+// blockNodePrechecks are the guards ahead of install, upgrade and reconfigure: solo-operator must be
+// ready when the operator path is on, and the direct-Helm path must not touch an operator-managed block node.
+func blockNodePrechecks(ins models.BlockNodeInputs) []automa.Builder {
+	if ins.OperatorManaged {
+		return steps.OperatorPrechecks(steps.BlockNodeCRDs...)
+	}
+	return directHelmGuard(ins)
+}
+
+// directHelmGuard refuses the direct-Helm path on an operator-managed block node; nothing when operator-managed.
+func directHelmGuard(ins models.BlockNodeInputs) []automa.Builder {
+	if ins.OperatorManaged {
+		return nil
+	}
+	return []automa.Builder{steps.PrecheckBlockNodeNotOperatorManaged(ins, steps.DefaultCapsuleKubeProvider)}
 }

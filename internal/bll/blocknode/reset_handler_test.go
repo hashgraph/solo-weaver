@@ -28,12 +28,13 @@ func newMinimalResetHandler() *ResetHandler {
 func resetInputs(basePath string, purgeStorage bool) models.UserInputs[models.BlockNodeInputs] {
 	return models.UserInputs[models.BlockNodeInputs]{
 		Custom: models.BlockNodeInputs{
-			Namespace:    "block-node-ns",
-			Release:      "block-node",
-			ChartVersion: "0.30.0",
-			Storage:      models.BlockNodeStorage{BasePath: basePath},
-			ResetStorage: true,
-			PurgeStorage: purgeStorage,
+			OperatorManaged: true,
+			Namespace:       "block-node-ns",
+			Release:         "block-node",
+			ChartVersion:    "0.30.0",
+			Storage:         models.BlockNodeStorage{BasePath: basePath},
+			ResetStorage:    true,
+			PurgeStorage:    purgeStorage,
 		},
 	}
 }

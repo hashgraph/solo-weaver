@@ -8,6 +8,7 @@ import (
 	"github.com/hashgraph/solo-weaver/internal/bll/blocknode"
 	bnpkg "github.com/hashgraph/solo-weaver/internal/blocknode"
 	"github.com/hashgraph/solo-weaver/internal/daemon"
+	"github.com/hashgraph/solo-weaver/internal/featuregate"
 	"github.com/hashgraph/solo-weaver/internal/state"
 	"github.com/hashgraph/solo-weaver/internal/ui/prompt"
 	"github.com/hashgraph/solo-weaver/internal/workflows"
@@ -318,6 +319,11 @@ func prepareBlocknodeInputs(cmd *cobra.Command, args []string) (*models.UserInpu
 		return nil, nil, errorx.IllegalArgument.New("--plugins is required when --plugin-preset=%s", bnpkg.PresetCustom)
 	}
 
+	gate, err := featuregate.Gate(cmd.Context())
+	if err != nil {
+		return nil, nil, err
+	}
+
 	inputs := &models.UserInputs[models.BlockNodeInputs]{
 		Common: models.CommonInputs{
 			Force:            parentFlags.Force,
@@ -325,6 +331,7 @@ func prepareBlocknodeInputs(cmd *cobra.Command, args []string) (*models.UserInpu
 			ExecutionOptions: *execOpts,
 		},
 		Custom: models.BlockNodeInputs{
+			OperatorManaged:     gate.Enabled(featuregate.BlockNodeOperatorManaged),
 			Namespace:           flagNamespace,
 			Release:             flagReleaseName,
 			Chart:               flagChartRepo,

@@ -128,7 +128,7 @@ task -d docs/dev/daemon rebuild         # build CLI + daemon on the VM + self-in
 task -d docs/dev/daemon cluster         # ghcr login + kube cluster install + orbit ns + hedera user + upgrade dir
 task -d docs/dev/daemon secrets         # pull secrets in operator + orbit ns (uat:secrets)
 task -d docs/dev/daemon keys            # consensus keys init + verify --from-cluster (gossip/gRPC/admin secrets)
-task -d docs/dev/daemon operator        # kube operator install (v0.10.0 operator + CRDs)
+task -d docs/dev/daemon operator        # kube operator install (v0.12.0 operator + CRDs)
 
 # a REAL v0.74.0 consensus network, in DAEMON-DELEGATED mode
 task -d docs/dev/daemon consensus       # consensus node install --provisioner-daemon + genesis

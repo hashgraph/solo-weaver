@@ -17,21 +17,6 @@ import (
 	"helm.sh/helm/v3/pkg/release"
 )
 
-// managerWithHelmMock builds a Manager wired to a mocked helm.Manager. Only the
-// helm manager, logger and inputs are needed for InstallChart/UpgradeChart.
-func managerWithHelmMock(t *testing.T, inputs models.BlockNodeInputs) (*Manager, *helm.MockManager) {
-	t.Helper()
-	ctrl := gomock.NewController(t)
-	t.Cleanup(ctrl.Finish)
-	hm := helm.NewMockManager(ctrl)
-	m := &Manager{
-		helmManager:     hm,
-		logger:          testLogger(),
-		blockNodeInputs: inputs,
-	}
-	return m, hm
-}
-
 func TestInstallChart_TimeoutPropagation(t *testing.T) {
 	tests := []struct {
 		name     string

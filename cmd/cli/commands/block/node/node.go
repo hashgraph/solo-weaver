@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/hashgraph/solo-weaver/cmd/cli/commands/common"
+	"github.com/hashgraph/solo-weaver/internal/featuregate"
 	"github.com/hashgraph/solo-weaver/pkg/models"
 	"github.com/spf13/cobra"
 )
@@ -106,6 +107,8 @@ func init() {
 
 	// LoadBalancer / MetalLB annotation flag
 	common.FlagLoadBalancerEnabled().SetVarP(nodeCmd, &flagLoadBalancerEnabled, false)
+
+	common.GateBehavior(nodeCmd, featuregate.BlockNodeOperatorManaged)
 
 	nodeCmd.AddCommand(checkCmd, installCmd, upgradeCmd, reconfigureCmd, resetCmd, uninstallCmd, reconcileShaperCmd, tcAttachCmd)
 }

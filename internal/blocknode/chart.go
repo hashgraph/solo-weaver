@@ -233,6 +233,23 @@ func (m *Manager) DeleteStatefulSetForUpgrade(ctx context.Context) error {
 	return nil
 }
 
+// IsInstalled reports whether a Helm release exists, so uninstall of a missing legacy release is a no-op.
+func (m *Manager) IsInstalled() (bool, error) {
+	return m.helmManager.IsInstalled(m.blockNodeInputs.Release, m.blockNodeInputs.Namespace)
+}
+
+// GetRelease returns the installed Helm release, or nil when there is none.
+func (m *Manager) GetRelease() (*release.Release, error) {
+	rel, err := m.helmManager.GetRelease(m.blockNodeInputs.Release, m.blockNodeInputs.Namespace)
+	if err != nil {
+		if errorx.IsOfType(err, helm.ErrNotFound) {
+			return nil, nil
+		}
+		return nil, errorx.IllegalState.Wrap(err, "failed to get current release")
+	}
+	return rel, nil
+}
+
 // ScaleStatefulSet scales the block node statefulset to the specified number of replicas
 func (m *Manager) ScaleStatefulSet(ctx context.Context, replicas int32) error {
 	resourceName := m.blockNodeInputs.Release + ResourceNameSuffix

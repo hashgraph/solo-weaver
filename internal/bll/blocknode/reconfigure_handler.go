@@ -107,16 +107,15 @@ func (h *ReconfigureHandler) BuildWorkflow(
 		return nil, err
 	}
 
-	var (
-		stepList   []automa.Builder
-		workflowId string
-	)
+	stepList := append(blockNodePrechecks(ins), networkSteps...)
+
+	var workflowId string
 	switch {
 	case plan.recreate:
 		// Wipe the deployed directories, then recreate PVs/PVCs and the directories
 		// at the requested paths before applying the chart.
 		workflowId = "block-node-reconfigure-purge-storage"
-		stepList = append(networkSteps,
+		stepList = append(stepList,
 			steps.PurgeBlockNodeStorage(plan.purgeIns),
 			steps.RecreateBlockNodeStorage(ins),
 			steps.UpgradeBlockNode(ins),
@@ -124,12 +123,16 @@ func (h *ReconfigureHandler) BuildWorkflow(
 	case ins.ResetStorage:
 		// --with-reset wipes data only; PVs/PVCs are preserved.
 		workflowId = "block-node-reconfigure-with-reset"
-		stepList = append(networkSteps,
+		stepList = append(stepList,
 			steps.PurgeBlockNodeStorage(plan.purgeIns),
 			steps.UpgradeBlockNode(ins),
 		)
+	case ins.OperatorManaged:
+		// The operator rolls the pod on a values change, so there is no restart step; --no-restart has no effect.
+		workflowId = "block-node-reconfigure"
+		stepList = append(stepList, steps.UpgradeBlockNode(ins))
 	default:
-		stepList = append(networkSteps, steps.UpgradeBlockNode(ins))
+		stepList = append(stepList, steps.UpgradeBlockNode(ins))
 		switch {
 		case ins.NoRestart:
 			// Opt-out: apply new values via helm but skip the rollout-restart.
@@ -146,9 +149,9 @@ func (h *ReconfigureHandler) BuildWorkflow(
 		}
 	}
 
-	// --no-scale-up must be the last word: the branches it can reach all end in
-	// a helm upgrade, which re-asserts the chart's replica default.
-	if ins.LeaveScaledDown {
+	// Helm path: --no-scale-up must be the last word, as the branches it can reach all end in
+	// a helm upgrade, which re-asserts the chart's replica default. The operator path pins replicaCount in the values.
+	if !ins.OperatorManaged && ins.LeaveScaledDown {
 		stepList = append(stepList, steps.ScaleDownBlockNodeAfterUpgrade(ins))
 	}
 

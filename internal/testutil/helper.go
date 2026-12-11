@@ -27,7 +27,9 @@ var bindMountTargets = []string{
 // so that subcommands can read them during tests.
 // Use this from tests in other packages to avoid duplicating the helper.
 func PrepareSubCmdForTest(sub *cobra.Command) *cobra.Command {
-	root := &cobra.Command{Use: "root"}
+	// A no-op pre-run: a subcommand that chains onto its parent's pre-run (feature
+	// gates do) would otherwise run the real root checks, which fail in a test binary.
+	root := &cobra.Command{Use: "root", PersistentPreRunE: func(*cobra.Command, []string) error { return nil }}
 	root.PersistentFlags().Bool("skip-hardware-checks", false, "Skip hardware validation checks")
 	root.AddCommand(sub)
 	return root
