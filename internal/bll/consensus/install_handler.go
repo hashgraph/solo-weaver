@@ -314,10 +314,12 @@ func (h *InstallHandler) BuildWorkflow(
 	}
 	deploySteps = append(deploySteps,
 		steps.CreateConsensusCapsule(ins, steps.DefaultCapsuleKubeProvider, deletedPVCs),
+		// Fail when the operator does not read the new spec, instead of exit 0 with no pod.
+		steps.WaitConsensusCapsuleReconciled(ins, steps.DefaultCapsuleKubeProvider, ins.ReconcileTimeout),
 		// Report the node's current status (non-blocking) so the operator sees the
 		// phase and next step. Install does not wait for Running: a fresh network is
-		// unblocked out-of-band by `consensus network genesis`, and Manual nodes stay
-		// Stopped until `consensus node start`. Live readiness is `node status`' job.
+		// unblocked out-of-band by `consensus network genesis`, which waits for the
+		// nodes to become Active, and Manual nodes stay Stopped until `consensus node start`.
 		steps.ReportConsensusCapsuleStatus(ins, steps.DefaultCapsuleKubeProvider),
 	)
 	deploy := phaseWorkflow("consensus-node-setup", "Consensus Node Setup", deploySteps...)

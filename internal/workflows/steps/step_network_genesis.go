@@ -225,7 +225,8 @@ func EnsureNetworkGenesis(namespace, orbit, genesisNetworkJSON string, provider 
 // phases are surfaced via StepDetail so the operator can watch the network converge
 // (and see a stuck node, e.g. an ImagePullBackOff, as a timeout rather than a silent
 // hang). Install does not wait for readiness, so this is the only readiness wait; it
-// needs no node IDs — it discovers the capsules from the cluster.
+// needs no node IDs — it discovers the capsules from the cluster. A capsule whose
+// current spec the operator has not read shows as "not reconciled yet" and is not ready.
 func WaitConsensusNetworkReady(namespace string, provider CapsuleKubeProvider, timeout time.Duration) automa.Builder {
 	return automa.NewStepBuilder().WithId(WaitConsensusNetworkReadyStepId).
 		WithExecute(func(ctx context.Context, stp automa.Step) *automa.Report {
@@ -240,6 +241,8 @@ func WaitConsensusNetworkReady(namespace string, provider CapsuleKubeProvider, t
 			deadline := time.Now().Add(timeout)
 			ticker := time.NewTicker(networkGenesisPollInterval)
 			defer ticker.Stop()
+			// Capsules not reconciled at the last check; they add the operator-log hint on timeout.
+			var unreconciled []string
 
 			checkOnce := func() (done bool, rpt *automa.Report) {
 				list, err := kc.List(ctx, kube.KindConsensusCapsule, namespace, kube.WaitOptions{})
@@ -267,9 +270,16 @@ func WaitConsensusNetworkReady(namespace string, provider CapsuleKubeProvider, t
 				held := 0
 				var failed []string
 				details := make([]string, 0, len(list.Items))
+				unreconciled = unreconciled[:0]
 				for i := range list.Items {
 					item := &list.Items[i]
 					name := item.GetName()
+					if !capsuleReconciled(item) {
+						expected++
+						unreconciled = append(unreconciled, name)
+						details = append(details, fmt.Sprintf("%s=%s", name, capsuleNotReconciledLabel))
+						continue
+					}
 					phase, _, _ := unstructured.NestedString(item.Object, "status", "phase")
 					if phase == "" {
 						phase = string(operatorv1alpha1.PhasePending)
@@ -337,10 +347,7 @@ func WaitConsensusNetworkReady(namespace string, provider CapsuleKubeProvider, t
 						return automa.StepFailureReport(stp.Id(), automa.WithError(errx.Decorate(
 							errorx.IllegalState.New("timed out after %s waiting for all consensus nodes to become Active", timeout),
 							reasons.PreconditionNotMet,
-							fmt.Sprintf("Check node status: kubectl -n %s get consensuscapsules", namespace),
-							fmt.Sprintf("Inspect a stuck node's pod: kubectl -n %s get pods; kubectl -n %s describe pod <pod>", namespace, namespace),
-							"A node stuck pulling images needs a registry pull secret; increase --ready-timeout if it just needs more time (image pull, event replay)",
-							"Nodes held stopped (Manual start policy, or 'consensus node stop') are not awaited; start one with 'consensus node start'")))
+							networkReadyTimeoutHints(namespace, unreconciled)...)))
 					}
 				}
 			}
@@ -355,6 +362,23 @@ func WaitConsensusNetworkReady(namespace string, provider CapsuleKubeProvider, t
 		WithOnCompletion(func(ctx context.Context, stp automa.Step, rpt *automa.Report) {
 			notify.As().StepCompletion(ctx, stp, rpt, networkReadyMessage(rpt))
 		})
+}
+
+// networkReadyTimeoutHints puts the operator-log hint first when a capsule is not
+// reconciled: then the operator, not the pod, is the cause.
+func networkReadyTimeoutHints(namespace string, unreconciled []string) []string {
+	hints := make([]string, 0, 5)
+	if len(unreconciled) > 0 {
+		names := append([]string(nil), unreconciled...)
+		sort.Strings(names)
+		hints = append(hints, fmt.Sprintf("The solo-operator has not reconciled %s; read the operator log: kubectl -n %s logs deploy/%s",
+			strings.Join(names, ", "), operatorNamespace, operatorDeploymentName))
+	}
+	return append(hints,
+		fmt.Sprintf("Check node status: kubectl -n %s get consensuscapsules", namespace),
+		fmt.Sprintf("Inspect a stuck node's pod: kubectl -n %s get pods; kubectl -n %s describe pod <pod>", namespace, namespace),
+		"A node stuck pulling images needs a registry pull secret; increase --ready-timeout if it just needs more time (image pull, event replay)",
+		"Nodes held stopped (Manual start policy, or 'consensus node stop') are not awaited; start one with 'consensus node start'")
 }
 
 // networkReadyMessage names the held-stopped nodes, so an all-stopped network

@@ -45,6 +45,10 @@ type fakeCapsuleClient struct {
 	storageClasses []unstructured.Unstructured
 	scListErr      error
 	scListCalls    int
+	// objects answers GetResource; getFn, when set, overrides it per call.
+	objects  map[string]*unstructured.Unstructured
+	getFn    func(name string) (*unstructured.Unstructured, bool, error)
+	getCalls int
 }
 
 func (f *fakeCapsuleClient) ResourceExists(_ context.Context, _, _, _, name string) (bool, error) {
@@ -89,6 +93,15 @@ func (f *fakeCapsuleClient) ApplyTyped(_ context.Context, obj runtime.Object, op
 	f.applied = append(f.applied, name)
 	f.appliedObjs = append(f.appliedObjs, obj)
 	return nil
+}
+
+func (f *fakeCapsuleClient) GetResource(_ context.Context, _, _, _, name string) (*unstructured.Unstructured, bool, error) {
+	f.getCalls++
+	if f.getFn != nil {
+		return f.getFn(name)
+	}
+	obj, ok := f.objects[name]
+	return obj, ok, nil
 }
 
 func (f *fakeCapsuleClient) List(_ context.Context, kind kube.ResourceKind, _ string, _ kube.WaitOptions) (*unstructured.UnstructuredList, error) {
