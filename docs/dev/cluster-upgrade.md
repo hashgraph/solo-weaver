@@ -339,8 +339,10 @@ the record still names the legacy chart at the hop's start.
 This is a chart upgrade, not a resource conversion: the 0.20.2 and 2.13.0 charts declare the same API
 versions on every ESO CRD (`v1` stored, `v1beta1` listed but not served), and we use only `v1`.
 
-**On failure:** the hints name `alloy cluster install` (node-exporter) and `helm rollback` (ESO). A swap
-that stopped after its uninstall is planned again.
+**On failure:** the hints name `alloy cluster install` (node-exporter) and `helm rollback` (ESO). The hop
+records the cluster as it left it, except that a swap that stopped after its uninstall keeps its record of
+the old chart, so it is planned again. When the cluster cannot be read then, the hop keeps the record and the
+summary says so.
 
 ### Charts
 
@@ -371,8 +373,10 @@ the rest in plan order. For each chart: refuse a release under another chart; do
 `helm upgrade --wait`; wait until the release is deployed at the target and its extra check passes. A chart
 already at its target is skipped.
 
-**On failure:** the first failure stops the hop, with a `helm rollback` hint; charts already moved stay. A
-release left failed blocks the next plan (`release-not-deployed`) until it is rolled back or finished.
+**On failure:** the first failure stops the hop, with a `helm rollback` hint; charts already moved stay, and
+the hop records the cluster as it left it, or keeps the record and says so when the cluster cannot be read. A
+release left failed blocks the next plan
+(`release-not-deployed`) until it is rolled back or finished.
 
 ## Downtime
 

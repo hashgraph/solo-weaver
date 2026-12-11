@@ -191,7 +191,8 @@ type OwnedDriftRecord struct {
 	// could not read the part afterwards, so Destroyed is unknown.
 	Unconfirmed bool `yaml:"unconfirmed,omitempty" json:"unconfirmed,omitempty"`
 	// Unobserved is set when the run could not read the live value, so Live is
-	// empty. No destructive run goes ahead over such a change.
+	// empty. The drift guard stops a run that would destroy such a change, so
+	// DestroyAllowed is never set with it.
 	Unobserved bool `yaml:"unobserved,omitempty" json:"unobserved,omitempty"`
 }
 
