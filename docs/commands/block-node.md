@@ -393,8 +393,10 @@ What install sets up for you:
 - **Both tc shapes** — the egress NIC hierarchy and the per-pod ingress hierarchy — using the
   default per-class budgets, so the daemon can attach ingress shaping on the next pod create
   with no manual step. Ingress bandwidth defaults to the egress `--link-rate`.
-- **The daemon**, installed and provisioned for this namespace. If it is already running,
-  this is a no-op.
+- **The daemon**, installed and provisioned for this namespace. If it is already running, it
+  is restarted with the new `daemon.yaml`. Either way the command fails if the daemon then runs
+  without its block-node component, for example because that component's kubeconfig file is
+  missing or unreadable, or if it does not return a readable `/status`.
 
 Two details that surprise people:
 

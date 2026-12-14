@@ -6,14 +6,21 @@ package node
 
 import (
 	"context"
+	"encoding/json"
+	"net"
+	"net/http"
 	"os"
 	"path/filepath"
 	"testing"
 
+	"github.com/automa-saga/daemonkit"
 	"github.com/hashgraph/solo-weaver/cmd/cli/commands/common"
+	"github.com/hashgraph/solo-weaver/internal/daemon"
+	workflowsteps "github.com/hashgraph/solo-weaver/internal/workflows/steps"
 	"github.com/hashgraph/solo-weaver/pkg/models"
 	"github.com/hashgraph/solo-weaver/pkg/software"
 	"github.com/spf13/cobra"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
@@ -161,4 +168,98 @@ func TestResolveDaemonBinarySource(t *testing.T) {
 		require.Empty(t, source.BinPath, "an empty BinPath selects the auto-download path")
 		require.Equal(t, "1.4.2", source.Version)
 	})
+}
+
+// fakeRunningDaemon makes ensureBlockNodeDaemon see a running daemon whose
+// GET /status reports the given components, until the test ends.
+func fakeRunningDaemon(t *testing.T, components ...string) {
+	t.Helper()
+	status := daemon.StatusResponse{Components: map[string]daemon.ComponentStatus{}}
+	for _, name := range components {
+		status.Components[name] = daemon.ComponentStatus{}
+	}
+	fakeRunningDaemonStatus(t, status)
+}
+
+// fakeRunningDaemonStatus is fakeRunningDaemon with the whole /status body.
+func fakeRunningDaemonStatus(t *testing.T, status daemon.StatusResponse) {
+	t.Helper()
+	// t.TempDir() paths on macOS are too long for a unix socket.
+	dir, err := os.MkdirTemp("/tmp", "bnd")
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	sockPath := filepath.Join(dir, "d.sock")
+	l, err := net.Listen("unix", sockPath)
+	require.NoError(t, err)
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/status", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(status)
+	})
+	srv := &http.Server{Handler: mux}
+	go func() { _ = srv.Serve(l) }()
+	t.Cleanup(func() { _ = srv.Close() })
+
+	prevRunning, prevSock := isDaemonRunning, daemonSockPath
+	isDaemonRunning = func(context.Context, string) (bool, error) { return true, nil }
+	daemonSockPath = func() string { return sockPath }
+	t.Cleanup(func() { isDaemonRunning, daemonSockPath = prevRunning, prevSock })
+}
+
+func newOfferCmd() *cobra.Command {
+	cmd := &cobra.Command{Use: "reconfigure"}
+	cmd.SetContext(context.Background())
+	return cmd
+}
+
+func TestEnsureBlockNodeDaemon_RunningDaemonWithoutBlockNodeFails(t *testing.T) {
+	// A re-run after a failed offer: the daemon is up, so nothing provisions
+	// it again, but it still runs without block-node.
+	fakeRunningDaemon(t, daemon.ComponentNameNetwork)
+
+	err := ensureBlockNodeDaemon(newOfferCmd(), "block-node", workflowsteps.DaemonBinarySource{})
+
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "daemon is running without expected component(s): "+daemon.ComponentNameBlockNode)
+}
+
+func TestEnsureBlockNodeDaemon_RunningDaemonWithBlockNodeSucceeds(t *testing.T) {
+	fakeRunningDaemon(t, daemon.ComponentNameNetwork, daemon.ComponentNameBlockNode)
+
+	err := ensureBlockNodeDaemon(newOfferCmd(), "block-node", workflowsteps.DaemonBinarySource{})
+
+	require.NoError(t, err)
+}
+
+func TestEnsureBlockNodeDaemon_RunningDaemonWithoutStatusFails(t *testing.T) {
+	// The unit is active but nothing answers /status (a daemon that crashed
+	// after READY, say), so block-node cannot be confirmed.
+	fakeRunningDaemon(t)
+	daemonSockPath = func() string { return filepath.Join(os.TempDir(), "no-daemon-here.sock") }
+
+	err := ensureBlockNodeDaemon(newOfferCmd(), "block-node", workflowsteps.DaemonBinarySource{})
+
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "did not return a readable /status")
+	assert.NotContains(t, err.Error(), "is running", "the unit may be restarting by the time /status is read")
+}
+
+func TestEnsureBlockNodeDaemon_OtherComponentProblemsDoNotFailBlockNode(t *testing.T) {
+	// A consensus-node whose upgrade directory is not ready yet is a state the
+	// daemon runs in by design; it is not block-node's to report.
+	fakeRunningDaemonStatus(t, daemon.StatusResponse{
+		Components: map[string]daemon.ComponentStatus{
+			daemon.ComponentNameNetwork:       {},
+			daemon.ComponentNameBlockNode:     {},
+			daemon.ComponentNameConsensusNode: {},
+		},
+		ProbeErrors: map[string]daemonkit.StatusError{
+			daemon.ComponentNameConsensusNode: {Reason: "UpgradeDirNotWritable", Message: "upgrade dir not group-writable"},
+		},
+	})
+
+	err := ensureBlockNodeDaemon(newOfferCmd(), "block-node", workflowsteps.DaemonBinarySource{})
+
+	require.NoError(t, err)
 }
