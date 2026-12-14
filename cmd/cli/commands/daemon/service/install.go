@@ -54,6 +54,10 @@ var installCmd = &cobra.Command{
 		"overridden with --cn-node-id, --cn-orbit, --cn-upgrade-dir, and --bn-orbit. If a named component is " +
 		"missing from daemon.yaml, disabled, or has no monitor turned on, install stops before changing anything " +
 		"and prints how to fix it.\n\n" +
+		"After starting the service, install checks that the daemon runs every component daemon.yaml enables. " +
+		"The daemon skips a component whose kubeconfig it cannot use and keeps running without it; " +
+		"install then fails and prints how to fix it, leaving the daemon running. A consensus-node kubeconfig " +
+		"file that is missing or unreadable stops the daemon from starting instead.\n\n" +
 		"Use --from-config to copy a pre-built daemon.yaml into place instead of prompting. The file is checked " +
 		"before it is copied: it must exist and load, and when --components is also given it must enable those " +
 		"components. A source that is not a regular file, such as a pipe, can be read only once, so it is copied " +
@@ -365,8 +369,10 @@ func installFailureHints(ctx context.Context, paths models.WeaverPaths, cfg daem
 		logx.As().Warn().Err(runErr).Msg("Could not tell whether the daemon is running")
 	}
 	if running {
+		// Install refuses while the daemon runs, so a re-run needs a stop first.
 		return []string{"the daemon is running with " + cfgPath +
-			"; once the cause is fixed, run sudo solo-provisioner daemon service check"}
+			"; once the cause is fixed, run sudo solo-provisioner daemon service check. " +
+			"To re-run install, stop the daemon first: sudo solo-provisioner daemon service stop"}
 	}
 
 	var hints []string

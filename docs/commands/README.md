@@ -566,6 +566,13 @@ sudo solo-provisioner daemon service install --from-config=/path/to/daemon.yaml
 new `--components` list. At least one component must be selected — RBAC and kubeconfigs are only
 provisioned for the components you choose.
 
+**After the service starts:** install checks that the daemon runs every component `daemon.yaml`
+enables. The daemon skips a component whose kubeconfig it cannot use (missing, unreadable by the
+`weaver` user, or malformed) and keeps running without it, so install fails, leaves the daemon
+running, and prints how to find the cause and re-provision the component. A consensus-node
+kubeconfig file that is missing or unreadable stops the daemon from starting instead. The `block node`
+commands run the same check for block-node when traffic shaping is on.
+
 ### Check, start, stop, uninstall
 
 ```bash
@@ -578,6 +585,11 @@ sudo solo-provisioner daemon service start
 sudo solo-provisioner daemon service stop
 sudo solo-provisioner daemon service uninstall
 ```
+
+`check` exits non-zero when a component prerequisite probe fails, a monitor is degraded, or the
+daemon is not running every component `daemon.yaml` enables, for example a block-node it skipped
+because its kubeconfig file could not be loaded. It also fails when `daemon.yaml` is missing or does
+not load, or when the daemon answers `/health` but does not return a readable `/status`.
 
 ---
 

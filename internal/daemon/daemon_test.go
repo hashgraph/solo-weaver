@@ -7,6 +7,7 @@ package daemon
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"sync"
@@ -401,6 +402,56 @@ func TestNewFromConfig_BlockNodeEnabledNoMonitorsProducesNoComponent(t *testing.
 	require.NoError(t, err)
 	assert.Nil(t, findComponent(d, ComponentNameBlockNode),
 		"a component with no enabled monitors must be dropped")
+}
+
+// TestExpectedComponents_MatchesWhatNewFromConfigBuilds runs every combination
+// of the consensus-node and block-node settings that decide whether a component
+// is built, with a kubeconfig that loads, and checks that ExpectedComponents
+// names exactly the components the daemon builds (network aside).
+func TestExpectedComponents_MatchesWhatNewFromConfigBuilds(t *testing.T) {
+	dir := t.TempDir()
+	kubeconfig := filepath.Join(dir, "scoped.kubeconfig")
+	require.NoError(t, os.WriteFile(kubeconfig, []byte(minimalKubeconfig), 0o600))
+	paths := models.WeaverPaths{
+		HomeDir:                         dir,
+		DaemonSockPath:                  filepath.Join(dir, "d.sock"),
+		DaemonConsensusUpgradeEventsDir: filepath.Join(dir, "events", "upgrade"),
+		DaemonConsensusMigrateEventsDir: filepath.Join(dir, "events", "migrate"),
+	}
+
+	cnCases := map[string]*ConsensusNodeComponentConfig{"cn absent": nil}
+	for _, enabled := range []bool{false, true} {
+		for _, m := range []ConsensusNodeMonitors{{}, {Upgrade: true}, {Migration: true}, {Upgrade: true, Migration: true}} {
+			cnCases[fmt.Sprintf("cn enabled=%t upgrade=%t migration=%t", enabled, m.Upgrade, m.Migration)] =
+				&ConsensusNodeComponentConfig{Enabled: enabled, Kubeconfig: kubeconfig, NodeID: "0", Orbit: "cn", Monitors: m}
+		}
+	}
+	bnCases := map[string]*BlockNodeComponentConfig{"bn absent": nil}
+	for _, enabled := range []bool{false, true} {
+		for _, shaper := range []bool{false, true} {
+			bnCases[fmt.Sprintf("bn enabled=%t traffic_shaper=%t", enabled, shaper)] =
+				&BlockNodeComponentConfig{Enabled: enabled, Kubeconfig: kubeconfig, Orbit: "bn",
+					Monitors: BlockNodeMonitors{TrafficShaper: shaper}}
+		}
+	}
+
+	for cnName, cn := range cnCases {
+		for bnName, bn := range bnCases {
+			t.Run(cnName+"/"+bnName, func(t *testing.T) {
+				cfg := DaemonConfig{Components: DaemonComponents{ConsensusNode: cn, BlockNode: bn}}
+				d, err := NewFromConfig(paths, cfg)
+				require.NoError(t, err)
+
+				var built []string
+				for _, c := range d.components {
+					if c.name != ComponentNameNetwork {
+						built = append(built, c.name)
+					}
+				}
+				assert.ElementsMatch(t, built, cfg.ExpectedComponents())
+			})
+		}
+	}
 }
 
 func TestNewFromConfig_ConsensusNodeWiring(t *testing.T) {

@@ -332,7 +332,8 @@ func TestInstall_WorkflowFailureAfterStartPointsAtCheck(t *testing.T) {
 	assert.Equal(t, []string{
 		"re-run: solo-provisioner daemon service check",
 		"the daemon is running with " + models.Paths().DaemonConfigPath +
-			"; once the cause is fixed, run sudo solo-provisioner daemon service check",
+			"; once the cause is fixed, run sudo solo-provisioner daemon service check. " +
+			"To re-run install, stop the daemon first: sudo solo-provisioner daemon service stop",
 	}, hints)
 }
 

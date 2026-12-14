@@ -109,8 +109,8 @@ func NetworkPlaneSteps(opts NetworkPlaneOptions) []automa.Builder {
 		// tc egress/ingress shaping, then — for the reload callers — enable the
 		// daemon's traffic-shaper monitor and restart the daemon so the change takes
 		// effect. The daemon reads daemon.yaml only at startup (no hot-reload) and the
-		// post-workflow ensureBlockNodeDaemon is a no-op when the daemon is already
-		// running, so re-enabling on a host where the daemon is up would otherwise
+		// post-workflow ensureBlockNodeDaemon does not restart a daemon that is
+		// already running, so re-enabling on a host where the daemon is up would otherwise
 		// never start the monitor and the ingress $VETH HTB would never be
 		// (re)installed. RestartDaemonServiceStep self-skips when the daemon is not
 		// running (fresh enable), where post-workflow ensureBlockNodeDaemon installs it.
@@ -214,7 +214,7 @@ func NetworkSetupWorkflow(egressInterface, linkRate string, shapeOverrides map[s
 // never start. On a fresh host both extra steps skip (no daemon yet) and
 // ensureBlockNodeDaemon installs it post-workflow, as before. The final probe
 // fails the phase if the restarted daemon could not build the block-node
-// component (e.g. its kubeconfig no longer reaches the cluster).
+// component (e.g. its kubeconfig file is missing or unreadable).
 //
 // statusz carries the operator-supplied overrides (--statusz-base-url /
 // --statusz-poll-interval), merged per-field into daemon.yaml by the step; an

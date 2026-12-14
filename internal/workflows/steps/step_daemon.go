@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"net"
 	"net/http"
 	"os"
@@ -17,6 +18,7 @@ import (
 	"time"
 
 	"github.com/automa-saga/automa"
+	"github.com/automa-saga/daemonkit"
 	"github.com/automa-saga/errx"
 	"github.com/automa-saga/logx"
 	"github.com/hashgraph/solo-weaver/internal/daemon"
@@ -902,49 +904,146 @@ const CheckDaemonComponentPrerequisitesStepId = "check-daemon-component-prerequi
 //
 // expectComponents optionally names components that must appear in /status.
 // The daemon silently drops any component it cannot build at startup (e.g. a
-// stale kubeconfig), which neither the probe-error nor degraded-monitor checks
+// missing kubeconfig file), which neither the probe-error nor degraded-monitor checks
 // would notice — naming the component here turns that into a visible failure.
 func CheckDaemonComponentPrerequisitesStep(sockPath string, expectComponents ...string) *automa.StepBuilder {
+	return daemonComponentsStep(sockPath, false, expectComponents)
+}
+
+// RequireDaemonComponentsStep is CheckDaemonComponentPrerequisitesStep for a
+// daemon that has just answered /health: an unreadable /status fails the step
+// instead of skipping it, since what the daemon runs cannot be confirmed.
+func RequireDaemonComponentsStep(sockPath string, expectComponents ...string) *automa.StepBuilder {
+	return daemonComponentsStep(sockPath, true, expectComponents)
+}
+
+func daemonComponentsStep(sockPath string, requireStatus bool, expectComponents []string) *automa.StepBuilder {
 	return automa.NewStepBuilder().WithId(CheckDaemonComponentPrerequisitesStepId).
 		WithExecute(func(ctx context.Context, stp automa.Step) *automa.Report {
-			status := fetchDaemonStatusAfterRestart(ctx, sockPath, len(expectComponents) > 0)
+			status := FetchDaemonStatusAfterRestart(ctx, sockPath, requireStatus || len(expectComponents) > 0)
 			if status == nil {
+				if requireStatus {
+					return automa.StepFailureReport(stp.Id(), automa.WithError(DaemonStatusUnreadableError()))
+				}
 				return automa.SkippedReport(stp,
 					automa.WithDetail("daemon status endpoint unavailable; nothing to check"))
 			}
-			if warning := componentPrerequisiteWarnings(status); warning != "" {
-				return automa.StepFailureReport(stp.Id(),
-					automa.WithError(errorx.IllegalState.New(
-						"daemon installed but component prerequisites are not satisfied — "+
-							"fix the issues listed above and re-run: solo-provisioner daemon service check").
-						WithProperty(models.ErrPropertyResolution, []string{warning})))
-			}
-			var missing []string
-			for _, name := range expectComponents {
-				if _, ok := status.Components[name]; !ok {
-					missing = append(missing, name)
+			problems := componentProblemHints(status)
+			if err := MissingDaemonComponentsError(status, expectComponents); err != nil {
+				// A logged warning does not outlive a failed step in the TUI, so the
+				// other components' problems go in as hints, ahead of the last two
+				// (re-provision, confirm): re-provisioning first would fail on them.
+				if len(problems) > 0 {
+					hints, _ := errx.Hints(err)
+					tail := max(len(hints)-2, 0)
+					spliced := append([]string{}, hints[:tail]...)
+					for _, p := range problems {
+						spliced = append(spliced, "Before re-provisioning, fix: "+p)
+					}
+					err = errx.WithHints(err, append(spliced, hints[tail:]...)...)
 				}
+				return automa.StepFailureReport(stp.Id(), automa.WithError(err))
 			}
-			if len(missing) > 0 {
+			if len(problems) > 0 {
 				return automa.StepFailureReport(stp.Id(),
-					automa.WithError(errx.Decorate(
-						errorx.IllegalState.New(
-							"daemon is running without expected component(s): %s — it could not build them at startup",
-							strings.Join(missing, ", ")),
-						reasons.PreconditionNotMet,
-						fmt.Sprintf("Check why the daemon skipped the component: sudo journalctl -u %s -n 50 --no-pager", daemonServiceName),
-						"Verify the component's scoped kubeconfig in /opt/solo/weaver/config/daemon.yaml still reaches the cluster",
-						fmt.Sprintf("Then restart and re-check: sudo systemctl restart %s && solo-provisioner daemon service check", daemonServiceName))))
+					automa.WithError(errx.Decorate(errorx.IllegalState.New(
+						"daemon installed but component prerequisites are not satisfied — "+
+							"fix the issues listed below and re-run: sudo solo-provisioner daemon service check"),
+						reasons.PreconditionNotMet, problems...)))
 			}
 			return automa.SuccessReport(stp, automa.WithMetadata(map[string]string{"status": "all prerequisites satisfied"}))
 		})
 }
 
-// fetchDaemonStatusAfterRestart fetches /status, retrying for a few seconds
+// MissingDaemonComponentsError returns an error naming every component in
+// expect that status does not list, with hints on how to find and fix why the
+// daemon skipped it, or nil when none is missing.
+func MissingDaemonComponentsError(status *daemon.StatusResponse, expect []string) error {
+	var missing []string
+	for _, name := range expect {
+		if _, ok := status.Components[name]; !ok {
+			missing = append(missing, name)
+		}
+	}
+	if len(missing) == 0 {
+		return nil
+	}
+	return errx.Decorate(
+		errorx.IllegalState.New("daemon is running without expected component(s): %s", strings.Join(missing, ", ")),
+		reasons.PreconditionNotMet,
+		missingComponentHints(models.Paths(), missing)...)
+}
+
+// missingComponentHints tells the operator how to find and fix why the daemon
+// skipped the named components. The daemon skips a component only when it
+// cannot load its kubeconfig file; it does not contact the cluster to build it.
+func missingComponentHints(paths models.WeaverPaths, missing []string) []string {
+	var keys, files []string
+	for _, name := range missing {
+		// A consensus-node kubeconfig that does not load at all stops the daemon
+		// from starting (Daemon.Run's preflight), but one whose client cannot be
+		// built, such as certificate data that does not decode, is skipped.
+		switch name {
+		case daemon.ComponentNameConsensusNode:
+			keys, files = append(keys, "consensus_node"), append(files, paths.DaemonCNKubeconfigPath)
+		case daemon.ComponentNameBlockNode:
+			keys, files = append(keys, "block_node"), append(files, paths.DaemonBNKubeconfigPath)
+		}
+	}
+	writes := "install writes that file to "
+	if len(files) > 1 {
+		writes = "install writes those files to "
+	}
+	them := "it"
+	if len(missing) > 1 {
+		them = "them"
+	}
+	hints := []string{
+		fmt.Sprintf("See why the daemon skipped %s in its current run: sudo journalctl _SYSTEMD_INVOCATION_ID=$(systemctl "+
+			"show -p InvocationID --value %s) --no-pager | grep 'skipping daemon component'", them, daemonServiceName),
+	}
+	if len(files) > 0 {
+		fileList := strings.Join(files, " ")
+		hints = append(hints,
+			"The daemon skips a component whose kubeconfig file is missing, unreadable by the weaver user, or malformed. "+
+				"Check kubeconfig: under "+joinAnd(keys)+" in "+paths.DaemonConfigPath+" (and in the file you passed to "+
+				"--from-config, if any); "+writes+joinAnd(files)+", so point kubeconfig: there if it names another path",
+			"sudo ls -l "+fileList+" must show root:weaver and -rw-r-----; fix it with sudo chown root:weaver "+fileList+
+				" && sudo chmod 0640 "+fileList)
+	}
+	return append(hints,
+		"If the journal has no such line, the daemon did not try to build "+them+": it is older than this CLI or still "+
+			"runs an older daemon.yaml. Compare "+filepath.Join(paths.BinDir, "solo-provisioner-daemon")+
+			" --version with solo-provisioner version",
+		"Then re-provision "+them+": sudo solo-provisioner daemon service stop && sudo solo-provisioner daemon service install",
+		"Then confirm: sudo solo-provisioner daemon service check",
+	)
+}
+
+// joinAnd joins items as "a", "a and b" or "a, b and c".
+func joinAnd(items []string) string {
+	if len(items) < 2 {
+		return strings.Join(items, "")
+	}
+	return strings.Join(items[:len(items)-1], ", ") + " and " + items[len(items)-1]
+}
+
+// DaemonStatusUnreadableError reports a daemon whose /status could not be read,
+// so which components it runs cannot be confirmed.
+func DaemonStatusUnreadableError() error {
+	return errx.Decorate(
+		errorx.IllegalState.New("%s did not return a readable /status, so its components could not be confirmed",
+			daemonServiceName),
+		reasons.ServiceOperationFailed,
+		"See its recent log: sudo journalctl -u "+daemonServiceName+" -n 50 --no-pager",
+		"Restart it: sudo systemctl restart "+daemonServiceName+", then re-run: sudo solo-provisioner daemon service check")
+}
+
+// FetchDaemonStatusAfterRestart fetches /status, retrying for a few seconds
 // when the service is running but its socket is not serving yet — the brief
-// window right after RestartDaemonServiceStep. With retry false a single fetch
-// decides.
-func fetchDaemonStatusAfterRestart(ctx context.Context, sockPath string, retry bool) *daemon.StatusResponse {
+// window right after a restart. With retry false a single fetch decides. It
+// returns nil when /status could not be read.
+func FetchDaemonStatusAfterRestart(ctx context.Context, sockPath string, retry bool) *daemon.StatusResponse {
 	status := FetchDaemonStatus(sockPath)
 	if status != nil || !retry {
 		return status
@@ -983,6 +1082,36 @@ func CheckDaemonComponentPrerequisites(sockPath string) string {
 		return ""
 	}
 	return componentPrerequisiteWarnings(status)
+}
+
+// componentProblemHints gives one line per probe error and degraded monitor in
+// status, the same problems componentPrerequisiteWarnings renders, each with
+// when it started and its resolution.
+func componentProblemHints(status *daemon.StatusResponse) []string {
+	line := func(what string, se daemonkit.StatusError) string {
+		s := fmt.Sprintf("%s (%s): %s", what, se.Reason, se.Message)
+		if se.Since != "" {
+			s += " (since " + se.Since + ")"
+		}
+		if se.Resolution != "" {
+			s += ". Resolution: " + se.Resolution
+		}
+		return s
+	}
+
+	var hints []string
+	for _, c := range slices.Sorted(maps.Keys(status.ProbeErrors)) {
+		hints = append(hints, line(c+" is not ready", status.ProbeErrors[c]))
+	}
+	for _, c := range slices.Sorted(maps.Keys(status.Components)) {
+		monitors := status.Components[c].Monitors
+		for _, m := range slices.Sorted(maps.Keys(monitors)) {
+			if ms := monitors[m]; ms.State == "degraded" && ms.Error != nil {
+				hints = append(hints, line(c+"/"+m+" is degraded", *ms.Error))
+			}
+		}
+	}
+	return hints
 }
 
 // componentPrerequisiteWarnings renders the warning text for a fetched /status
@@ -1032,6 +1161,6 @@ func componentPrerequisiteWarnings(status *daemon.StatusResponse) string {
 	if !hasIssues {
 		return ""
 	}
-	sb.WriteString("\nFix the issues above then re-run: solo-provisioner daemon service check")
+	sb.WriteString("\nFix the issues above then re-run: sudo solo-provisioner daemon service check")
 	return sb.String()
 }
