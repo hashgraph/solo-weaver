@@ -162,9 +162,9 @@ ExecStartPre=/bin/sh -c "pkill -x kube-apiserver; sleep 1200"
 ```
 
 **Measure downtime.** Once a second, open a TCP connection to the block node service (its ClusterIP and
-port, read once before the step) and run `kubectl get --raw /readyz` with a 2-second timeout. Run a copy of
-kubectl, not the sandbox one: a Kubernetes step cannot replace a kubectl that is running, and fails. To see
-whether the block node restarted, compare its container's `startedAt` before and after the step.
+port, read once before the step) and run `kubectl get --raw /readyz` with a 2-second timeout. Use the
+sandbox kubectl: a step replaces it by rename while it runs, so the walk also checks that. To see whether
+the block node restarted, compare its container's `startedAt` before and after the step.
 
 ## A. The main path
 
@@ -181,6 +181,7 @@ On a `full` cluster, one VM, about an hour. Measure downtime through the whole w
 | A6 | `--all` | Walks the rest; `The cluster is at the target (Kubernetes 1.36.5, Cilium 1.20.2)` |
 | A7 | A run at the target, then `--output json` | `Nothing to do`, no new entry; the last JSON object is `{"type": "upgrade", "outcome": "at-target", ...}` |
 | A8 | The final state | Kubernetes 1.36.5 on cri-o 1.36.7; the eight charts at their targets; `system.yaml` records kubeadm, kubelet and kubectl 1.36.5 and cri-o 1.36.7, and kubeadm on disk says the same; `cluster.yaml` records every release `deployed` at its target; the ExternalSecret syncs a new value; the block node serves |
+| A9 | A patch and a minor Kubernetes step, each with the sandbox kubectl in a tight loop: `while :; do sudo /opt/solo/weaver/sandbox/bin/kubectl --kubeconfig /etc/kubernetes/admin.conf get --raw /readyz; done` | Both steps pass, with no `text file busy`; the sandbox kubectl ends at the target version |
 
 ## B. Starting points
 
@@ -250,6 +251,7 @@ E1X and E1L need a terminal.
 | E5 | -> 1.36.5 | SIGKILL 5 s into `wait-kubernetes-healthy` | The kubelet is at 1.36.5 and the node keeps the upgrade mark. `--plan` starts with `finish an interrupted Kubernetes step` (1.36.5 -> 1.36.5); it lifts the cordon, then the charts refresh runs |
 | E6 | 1.33.4 -> 1.33.13 | SIGHUP 20 s into `kubeadm-upgrade-apply`, as when an SSH session drops | Counts as one Ctrl-C: the step finishes and is recorded. A re-run goes on with the next step |
 | E7 | -> 1.35.10 | SIGTERM after `stop-node-services` | The step is stopped; the failure handler starts cri-o and the kubelet and lifts the cordon; the failure is recorded. A re-run does the step |
+| E8 | 1.33.4 -> 1.33.13 | Before the step, a temp file such as a killed install leaves: create `/opt/solo/weaver/sandbox/bin/.kubectl.tmp.999` | The step removes it; no `.<name>.tmp.<digits>` file is left in the bin, `libexec/crio` or CNI dirs |
 
 ## F. Other commands after the upgrade
 
@@ -262,3 +264,4 @@ F4.
 | F2 | `alloy cluster install` and `eso operator install` again | Alloy 1.13.1 and ESO 2.13.0, deployed; the ExternalSecret syncs; the plan still has nothing to do |
 | F4 | A reboot | The node comes back Ready at 1.36.5 on cri-o 1.36.7; the block node serves; the plan has nothing to do |
 | F5 | `kube cluster uninstall`, then `kube cluster install` with the build under test | A fresh cluster at 1.36.5 on cri-o 1.36.7, with nothing to plan |
+| F6 | `solo-provisioner install` of a new build while the installed copy runs in a loop (for example `solo-provisioner version`) | The install succeeds while the old copy keeps running; the installed binary is the new build, and no temp file is left |

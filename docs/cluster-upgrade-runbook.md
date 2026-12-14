@@ -21,9 +21,10 @@ tests behind this page are in [docs/dev/cluster-upgrade-uat.md](dev/cluster-upgr
 
 - **Run in `tmux` or `screen`.** If your SSH session drops, the run finishes the step it is on and stops;
   run the command again to go on.
-- **Do not run kubectl, or another solo-provisioner command, while it runs.** The run holds the state
-  locks, so other solo-provisioner commands are refused. A Kubernetes step cannot replace a kubectl that is
-  running, and fails.
+- **Do not run another solo-provisioner command while it runs.** The run holds the state locks, so other
+  solo-provisioner commands are refused. kubectl is fine, for example `watch kubectl get pods`: a step
+  replaces each binary by renaming a new file over it, and a running kubectl keeps the old file until it
+  exits.
 - **Your own changes to cri-o's config files are not carried over.** The step installs the new release's
   files with solo-provisioner's settings. The previous files stay in
   `/opt/solo/weaver/sandbox/backup/cri-o-before-<version>`.
