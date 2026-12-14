@@ -19,7 +19,8 @@ tests behind this page are in [docs/dev/cluster-upgrade-uat.md](dev/cluster-upgr
   sudo solo-provisioner kube cluster upgrade --plan --experimental
   ```
 
-- **Run in `tmux` or `screen`.** If your SSH session drops, the run is killed part way.
+- **Run in `tmux` or `screen`.** If your SSH session drops, the run finishes the step it is on and stops;
+  run the command again to go on.
 - **Do not run kubectl, or another solo-provisioner command, while it runs.** The run holds the state
   locks, so other solo-provisioner commands are refused. A Kubernetes step cannot replace a kubectl that is
   running, and fails.
@@ -47,8 +48,7 @@ A run lists the steps it will apply and asks before it starts. In a script, pass
 Running the same command again continues from where the cluster is.
 
 A confirmed `--all` walk also stops when the plan changes under it, for example after a `helm upgrade` by
-hand. On a terminal the screen can end on the last step's `Completed successfully` while the command exits
-non-zero. The reason and what to do next are in `/opt/solo/weaver/logs/solo-provisioner.log`.
+hand, and says so. Run the command again to see and confirm the remaining steps.
 
 ## What each step does to the node
 
@@ -79,14 +79,19 @@ error and its **Resolution** lines, fix the cause, and run the same command agai
   sudo kubectl --kubeconfig /etc/kubernetes/admin.conf -n kube-system rollout status deploy/cilium-operator
   ```
 
-- **A Kubernetes step failed.** The step starts cri-o and the kubelet again and lifts its own cordon. On a
-  step to a new minor, cri-o can take several minutes to start, because it removes every pod as it starts.
-  If `--plan` then says the cluster cannot be read, start both and wait for the node:
+- **A Kubernetes step failed.** The failure handler starts cri-o and the kubelet again (systemd finishes the
+  starts even after the command exits), waits up to 10 minutes for the API server, and lifts the step's
+  cordon. On a step to a new minor, cri-o can take several minutes to start, because it removes every pod
+  as it starts; the step itself waits up to 15 minutes for it. Whatever the handler could not finish is
+  listed under **Resolution**, for example:
 
-  ```bash
-  sudo systemctl start crio kubelet
-  sudo kubectl --kubeconfig /etc/kubernetes/admin.conf get nodes
+  ```text
+  Resolution:
+    1. Check cri-o and the kubelet: sudo systemctl status crio kubelet
+    2. Once the API server answers, if the node is still cordoned for the upgrade: sudo kubectl --kubeconfig /etc/kubernetes/admin.conf uncordon <node>
   ```
+
+  Do what it lists, then run again.
 
 - **A Cilium step failed.** The plan shows `cilium-mismatch` (the chart moved, the agent did not) until
   Cilium is rolled back. Roll it back, wait for it as above, and run again:
@@ -101,47 +106,30 @@ error and its **Resolution** lines, fix the cause, and run the same command agai
   sudo /opt/solo/weaver/sandbox/bin/helm --kubeconfig /etc/kubernetes/admin.conf -n <namespace> rollback <release> --wait
   ```
 
-## If the run was killed
+## If you stop the run, or it is killed
 
-**Do not press Ctrl-C during a step.** On a terminal, one Ctrl-C stops the screen, but the step goes on in
-the background, and the command may not end by itself. If you pressed it, wait from another shell until
-kubeadm has exited, cri-o and the kubelet are active, and the node is `Ready`:
+To stop a run, press Ctrl-C:
 
-```bash
-pgrep -af 'kubeadm upgrade' || echo "kubeadm has exited"
-sudo systemctl is-active crio kubelet
-sudo kubectl --kubeconfig /etc/kubernetes/admin.conf get nodes
-```
+- **Once** (or a dropped SSH session): the step that runs finishes and is recorded, and no other step
+  starts. An `--all` walk with steps left ends `interrupted` and exits non-zero.
+- **Twice** (or `kill`, which sends SIGTERM): the step is stopped. A stopped Kubernetes step starts cri-o
+  and the kubelet again and lifts its cordon, which can take minutes.
+- **Three times**: the command exits at once.
 
-Then close the command's terminal (in tmux, `tmux kill-session`) and check the node as below.
+After any stop or kill, including `kill -9`, run the same command again. Every step checks the live
+cluster first and skips what is done, and the next run cleans up after the stopped one:
 
-A dropped SSH session, `kill`, or a second Ctrl-C ends the run without its clean-up. Before you run again,
-check the node:
+- **A Kubernetes step that did not finish** is finished first: `--plan` shows `finish an interrupted
+  Kubernetes step`. It lifts the cordon that step left. A cordon you set yourself is left alone.
+- **The cluster cannot be read** (cri-o and the kubelet were stopped or starting). The plan says what
+  systemd reports for them: wait while cri-o is starting, or start them with the command it gives:
 
-1. **The cluster cannot be read** (`--plan` says the API server did not answer). The run was killed while
-   cri-o and the kubelet were stopped or starting. Start them and wait until the node answers:
+  ```bash
+  sudo systemctl start crio kubelet
+  ```
 
-   ```bash
-   sudo systemctl start crio kubelet
-   sudo kubectl --kubeconfig /etc/kubernetes/admin.conf get nodes
-   ```
-
-2. **The node is cordoned** (`SchedulingDisabled` in `kubectl get nodes`). The run was killed after it
-   cordoned the node. Lift the cordon **before** you run again. Otherwise the next step can go on while no
-   new pod can start, and a chart step then fails and leaves its Helm release `failed`:
-
-   ```bash
-   sudo kubectl --kubeconfig /etc/kubernetes/admin.conf uncordon <node>
-   ```
-
-3. Run the same command again. Every step checks the live cluster first and skips what is done.
-
-If a chart step already failed this way, the plan names it with `release-not-deployed`. Uncordon the node,
-roll the release back, and run again:
-
-```bash
-sudo /opt/solo/weaver/sandbox/bin/helm --kubeconfig /etc/kubernetes/admin.conf -n <namespace> rollback <release> --wait
-```
+- **A `kubeadm upgrade` or `cilium upgrade` from the stopped run still runs.** The step refuses to start
+  and names its pid. Wait until it ends (`ps -p <pid>` shows nothing), then run again.
 
 ## After the upgrade
 

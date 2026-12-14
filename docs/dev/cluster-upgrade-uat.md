@@ -150,6 +150,17 @@ tmux send-keys -t t C-c                                     # one Ctrl-C
 tmux capture-pane -p -J -S -3000 -t t                       # what the screen shows
 ```
 
+**Make cri-o slow to start.** A drop-in for `crio.service` delays its start; remove it and run
+`systemctl daemon-reload` afterwards. To have the API server down while cri-o starts, as on a real new
+minor, stop kube-apiserver first:
+
+```ini
+# /etc/systemd/system/crio.service.d/uat-slow.conf
+[Service]
+TimeoutStartSec=0
+ExecStartPre=/bin/sh -c "pkill -x kube-apiserver; sleep 1200"
+```
+
 **Measure downtime.** Once a second, open a TCP connection to the block node service (its ClusterIP and
 port, read once before the step) and run `kubectl get --raw /readyz` with a 2-second timeout. Run a copy of
 kubectl, not the sandbox one: a Kubernetes step cannot replace a kubectl that is running, and fails. To see
@@ -197,7 +208,7 @@ terminal and run on their own `full` cluster, before E1 (see the tmux recipe).
 | C6 | The API server stopped: move `/etc/kubernetes/manifests/kube-apiserver.yaml` away, and back afterwards | `--plan` is blocked with `not-observed` and reads nothing else; an apply is refused |
 | C4 | `--output json` on a terminal (`script -qfec "<command>" /dev/null`) without `--force`; a run with `--non-interactive` and no `--force` | The first is refused and asks for `--force`; the second applies one step without asking |
 | C3 | On a terminal, answer `n` at the confirmation | `Not confirmed; nothing was changed.`, exit 1; the cluster and the action history are unchanged |
-| C7 | On a terminal, an `--all` walk answered `y`. Once the first step's entry is written, move metrics-server by hand: `$HELM -n kube-system upgrade metrics-server metrics-server --repo https://kubernetes-sigs.github.io/metrics-server/ --version 3.14.0 --reuse-values` | The walk stops after the step in progress, exits non-zero and says the plan changed after it was confirmed; two entries; the new plan leaves metrics-server out. Known gap: the reason is only in the log, not on the screen |
+| C7 | On a terminal, an `--all` walk answered `y`. Once the first step's entry is written, move metrics-server by hand: `$HELM -n kube-system upgrade metrics-server metrics-server --repo https://kubernetes-sigs.github.io/metrics-server/ --version 3.14.0 --reuse-values` | The walk stops after the step in progress, exits non-zero and says on screen that the plan changed after it was confirmed, with the hint to run again; two entries; the new plan leaves metrics-server out |
 
 Only a walk the operator confirmed is checked against the steps confirmed. With `--force` nothing was
 confirmed, and the walk follows the new plan.
@@ -217,21 +228,28 @@ re-run recovers. After a failed Kubernetes step the node must be correct as list
 | D6 | Structural | A webhook rejects `CREATE` of `daemonsets` in `node-exporter`; the step removes the old release first | The step fails. A failed new release blocks the plan until it is uninstalled; then the plan finishes the swap and a re-run installs the community chart |
 | D7 | Charts | After `--all --to 1.35`, a webhook rejects `UPDATE` of `deployments,daemonsets` in `metallb-system` | The MetalLB step fails; a failed release blocks the plan until `helm rollback`; the plan offers the step again and a re-run installs 0.16.1 |
 | D8 | Any | `sudo chattr +i /opt/solo/weaver/state/cluster.yaml` | The step works and warns that the record failed; the entry has `notPersisted: true`. After `chattr -i`, the next run records the step |
+| D9 | Kubernetes, minor | cri-o is slow to start: the drop-in recipe, with 7, 20 or 30 minutes; for 20 and 30, the drop-in also stops kube-apiserver first | 7 min: the step waits for cri-o (up to 15 minutes) and succeeds. 20 min: the step gives up at 15 minutes; the failure handler waits for the API server and lifts the cordon, and the failure has no hints. 30 min: the handler's 10 minutes run out; the failure's Resolution lists `systemctl status crio kubelet` and the uncordon command, and the upgrade mark stays until a re-run finishes the step |
 
 ## E. The process is killed part way
 
-E2, E3 and E4 kill successive Kubernetes steps on one `full` cluster; E5 and E6 have their own. After each
-kill, look at the node, run again, and check the run converges. When the cluster cannot be read after a
-kill, start cri-o and the kubelet by hand, as the hint says, and run again. E1 needs a terminal.
+E2, E3 and E4 kill successive Kubernetes steps on one `full` cluster; the others have their own. After
+each stop or kill, look at the node, run again, and check the run converges. When the cluster cannot be
+read, do what the blocker says (wait for cri-o, or start cri-o and the kubelet) and run again. E1, E1C,
+E1X and E1L need a terminal.
 
 | ID | Step | Kill | Expected |
 |---|---|---|---|
-| E1 | 1.33.4 -> 1.33.13 | On a terminal, one Ctrl-C 10 s into `kubeadm upgrade apply` | The CLI ends, at the latest 3 minutes after the step is done, and leaves one entry for the step. A `--force` re-run converges: the kubelet matches the record. Known gap: the step finishes in the background, but the screen stops, the CLI does not end and no entry is written |
-| E2 | 1.33.4 -> 1.33.13 | SIGTERM 2 s into `download-kubernetes-binaries` | Nothing changed; a re-run does the step |
-| E3 | -> 1.34.13 | SIGKILL 30 s into `kubeadm-upgrade-apply` | The API server may be down for a moment; a re-run resumes and reaches 1.34.13, schedulable |
-| E4 | -> 1.35.10 | SIGKILL 3 s after `stop-node-services` (cri-o is then starting and removing every pod) | The re-run is blocked with `not-observed` until cri-o and the kubelet are started by hand. Known gap: the node stays cordoned, the next step is a chart step, its pods cannot be scheduled, and it leaves a failed release |
-| E5 | -> 1.36.5 | SIGKILL 5 s into `wait-kubernetes-healthy` | The kubelet is at 1.36.5. Known gap: the node stays cordoned with the upgrade mark; the re-run plans the charts refresh, which times out on the cordoned node |
-| E6 | 1.33.4 -> 1.33.13 | SIGHUP 20 s into `kubeadm-upgrade-apply`, as when an SSH session drops | Like E3. A kubeadm the killed run started can still be running: wait until it exits before the re-run |
+| E1 | 1.33.4 -> 1.33.13 | On a terminal, one Ctrl-C 10 s into `kubeadm upgrade apply` | kubeadm is not killed. The step finishes and is recorded, and the run ends `applied` with its result line on screen: the one step asked for is done |
+| E1C | Cilium | On a terminal, one Ctrl-C during `cilium upgrade` | `cilium upgrade` is not killed; the step finishes and is recorded, and the run ends `applied` with its result line on screen |
+| E1X | 1.33.4 -> 1.33.13 | On a terminal, Ctrl-C three times during `kubeadm upgrade apply` | The CLI exits 130 at once. kubeadm keeps running; a re-run while it runs refuses and names its pid; once it ends, a re-run finishes the step |
+| E1N | 1.33.4 -> 1.33.13 | One Ctrl-C on a terminal during `kubeadm upgrade apply`, with `--non-interactive` | As E1: kubeadm is not killed, and the step finishes and is recorded |
+| E1L | Cilium, then Kubernetes | An `--all` walk on a terminal; one Ctrl-C during the second step's `kubeadm upgrade apply` | The second step draws on screen and gets the key as Ctrl-C; it finishes and is recorded; the walk stops with two entries, ends `interrupted` and exits non-zero |
+| E2 | 1.33.4 -> 1.33.13 | SIGTERM 2 s into `download-kubernetes-binaries` | The step stops before it changes anything and is recorded as failed. The failure handler only reads the cluster and leaves no upgrade mark. A re-run does the step |
+| E3 | -> 1.34.13 | SIGKILL 30 s into `kubeadm-upgrade-apply` | kubeadm can keep running; a re-run while it runs refuses and names its pid. Once it ends, a re-run resumes and reaches 1.34.13, schedulable |
+| E4 | -> 1.35.10 | SIGKILL 3 s after `stop-node-services` (cri-o is then starting and removing every pod) | The re-run is blocked with `not-observed`, and the blocker says what systemd reports for cri-o and the kubelet: wait while cri-o is starting, or the command to start them. Once the cluster answers, the next run first finishes the interrupted Kubernetes step, which lifts the cordon, and the walk goes on |
+| E5 | -> 1.36.5 | SIGKILL 5 s into `wait-kubernetes-healthy` | The kubelet is at 1.36.5 and the node keeps the upgrade mark. `--plan` starts with `finish an interrupted Kubernetes step` (1.36.5 -> 1.36.5); it lifts the cordon, then the charts refresh runs |
+| E6 | 1.33.4 -> 1.33.13 | SIGHUP 20 s into `kubeadm-upgrade-apply`, as when an SSH session drops | Counts as one Ctrl-C: the step finishes and is recorded. A re-run goes on with the next step |
+| E7 | -> 1.35.10 | SIGTERM after `stop-node-services` | The step is stopped; the failure handler starts cri-o and the kubelet and lifts the cordon; the failure is recorded. A re-run does the step |
 
 ## F. Other commands after the upgrade
 
