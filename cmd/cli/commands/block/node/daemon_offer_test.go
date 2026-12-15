@@ -5,14 +5,18 @@
 package node
 
 import (
+	"bytes"
 	"context"
 	"os"
 	"path/filepath"
 	"testing"
 
+	"github.com/automa-saga/automa"
 	"github.com/hashgraph/solo-weaver/cmd/cli/commands/common"
+	workflowsteps "github.com/hashgraph/solo-weaver/internal/workflows/steps"
 	"github.com/hashgraph/solo-weaver/pkg/models"
 	"github.com/hashgraph/solo-weaver/pkg/software"
+	"github.com/joomcode/errorx"
 	"github.com/spf13/cobra"
 	"github.com/stretchr/testify/require"
 )
@@ -108,8 +112,10 @@ func TestResolveDaemonBinarySource(t *testing.T) {
 	origBin, origVersion := flagDaemonBin, flagDaemonVersion
 	defer func() { flagDaemonBin, flagDaemonVersion = origBin, origVersion }()
 	flagDaemonVersion = "0.0.0"
+	t.Setenv(envDaemonBin, "")
 
 	t.Run("nothing available is an error, not a prompt", func(t *testing.T) {
+		fakeDaemonQuery(t, func(context.Context, string) (bool, error) { return false, nil })
 		flagDaemonBin = ""
 		cmd := newDaemonVersionCmd(t, "")
 
@@ -118,7 +124,21 @@ func TestResolveDaemonBinarySource(t *testing.T) {
 		require.Empty(t, source.BinPath)
 	})
 
+	t.Run("nothing available is not an error when the daemon state is unknown", func(t *testing.T) {
+		// ensureBlockNodeDaemon installs nothing then, so no source is needed.
+		fakeDaemonQuery(t, func(context.Context, string) (bool, error) {
+			return false, errorx.ExternalError.New("failed to connect to systemd")
+		})
+		flagDaemonBin = ""
+		cmd := newDaemonVersionCmd(t, "")
+
+		source, err := resolveDaemonBinarySource(cmd)
+		require.NoError(t, err)
+		require.Empty(t, source.BinPath)
+	})
+
 	t.Run("an installed binary resolves it", func(t *testing.T) {
+		fakeDaemonQuery(t, func(context.Context, string) (bool, error) { return false, nil })
 		flagDaemonBin = ""
 		require.NoError(t, os.WriteFile(installed, []byte("#!/bin/sh\n"), 0o755))
 		defer func() { require.NoError(t, os.Remove(installed)) }()
@@ -129,6 +149,7 @@ func TestResolveDaemonBinarySource(t *testing.T) {
 	})
 
 	t.Run("the environment beats an installed binary", func(t *testing.T) {
+		fakeDaemonQuery(t, func(context.Context, string) (bool, error) { return false, nil })
 		flagDaemonBin = ""
 		require.NoError(t, os.WriteFile(installed, []byte("#!/bin/sh\n"), 0o755))
 		defer func() { require.NoError(t, os.Remove(installed)) }()
@@ -152,6 +173,7 @@ func TestResolveDaemonBinarySource(t *testing.T) {
 
 	// A released build needs no local binary — the catalog download can supply it.
 	t.Run("a downloadable version resolves without a local binary", func(t *testing.T) {
+		fakeDaemonQuery(t, func(context.Context, string) (bool, error) { return false, nil })
 		flagDaemonBin = ""
 		flagDaemonVersion = "1.4.2"
 		defer func() { flagDaemonVersion = "0.0.0" }()
@@ -161,4 +183,112 @@ func TestResolveDaemonBinarySource(t *testing.T) {
 		require.Empty(t, source.BinPath, "an empty BinPath selects the auto-download path")
 		require.Equal(t, "1.4.2", source.Version)
 	})
+}
+
+// fakeDaemonQuery makes the daemon offer see query's answer for the daemon
+// service state, and fails the test if it goes on to run the install workflow.
+func fakeDaemonQuery(t *testing.T, query func(context.Context, string) (bool, error)) {
+	t.Helper()
+	prevRunning, prevRun := isServiceRunning, runDaemonInstallWorkflow
+	isServiceRunning = query
+	runDaemonInstallWorkflow = func(context.Context, automa.Builder) error {
+		t.Fatal("the daemon offer must not install the daemon in this test")
+		return nil
+	}
+	t.Cleanup(func() { isServiceRunning, runDaemonInstallWorkflow = prevRunning, prevRun })
+}
+
+func TestEnsureBlockNodeDaemon_WarnsAndSkipsWhenTheDaemonStateIsUnknown(t *testing.T) {
+	fakeDaemonQuery(t, func(context.Context, string) (bool, error) {
+		return false, errorx.ExternalError.New("failed to connect to systemd")
+	})
+	cmd := &cobra.Command{Use: "install"}
+	cmd.SetContext(context.Background())
+	var stderr bytes.Buffer
+	cmd.SetErr(&stderr)
+
+	err := ensureBlockNodeDaemon(cmd, "block-node", workflowsteps.DaemonBinarySource{})
+
+	require.NoError(t, err, "the block node is installed; the daemon is a warning")
+	require.Contains(t, stderr.String(), "solo-provisioner-daemon was not checked or installed")
+	require.Contains(t, stderr.String(), "if sudo systemctl is-active solo-provisioner-daemon reports anything but active")
+	require.Contains(t, stderr.String(), "failed to connect to systemd")
+	require.Contains(t, stderr.String(),
+		"sudo solo-provisioner daemon service install --components=block-node --bn-orbit=block-node")
+	require.NotContains(t, stderr.String(), "{reason:")
+}
+
+// The resolver lets an unresolved source through when systemd did not answer;
+// if systemd says "not running" by the time the block node is installed, the
+// command fails with the resolver's cause instead of trying a download.
+func TestEnsureBlockNodeDaemon_FailsWithTheResolverCauseWhenNothingCanBeInstalled(t *testing.T) {
+	restore := models.SetPaths(t.TempDir())
+	defer restore()
+	t.Setenv(envDaemonBin, "")
+	fakeDaemonQuery(t, func(context.Context, string) (bool, error) { return false, nil })
+	cmd := newDaemonVersionCmd(t, "")
+
+	err := ensureBlockNodeDaemon(cmd, "block-node", workflowsteps.DaemonBinarySource{Version: "0.0.0"})
+
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "no solo-provisioner-daemon binary could be resolved")
+}
+
+// The resolver skips the local sources when the daemon is running; if it has
+// stopped by the time the block node is installed, the installed binary is used.
+func TestEnsureBlockNodeDaemon_UsesTheInstalledBinaryWhenTheResolverSkippedIt(t *testing.T) {
+	restore := models.SetPaths(t.TempDir())
+	defer restore()
+	t.Setenv(envDaemonBin, "")
+	binDir := models.Paths().BinDir
+	require.NoError(t, os.MkdirAll(binDir, 0o755))
+	installed := filepath.Join(binDir, software.DaemonBinaryName)
+	require.NoError(t, os.WriteFile(installed, []byte("#!/bin/sh\n"), 0o755))
+
+	var got workflowsteps.DaemonBinarySource
+	prevRunning, prevProvision := isServiceRunning, provisionDaemon
+	isServiceRunning = func(context.Context, string) (bool, error) { return false, nil }
+	provisionDaemon = func(_ *cobra.Command, _ string, source workflowsteps.DaemonBinarySource) error {
+		got = source
+		return nil
+	}
+	t.Cleanup(func() { isServiceRunning, provisionDaemon = prevRunning, prevProvision })
+
+	err := ensureBlockNodeDaemon(newDaemonVersionCmd(t, ""), "block-node", workflowsteps.DaemonBinarySource{Version: "0.0.0"})
+
+	require.NoError(t, err)
+	require.Equal(t, installed, got.BinPath)
+}
+
+func TestEnsureBlockNodeDaemon_TheUnknownStateWarningNamesTheResolvedBinary(t *testing.T) {
+	fakeDaemonQuery(t, func(context.Context, string) (bool, error) {
+		return false, errorx.ExternalError.New("failed to connect to systemd")
+	})
+	cmd := &cobra.Command{Use: "install"}
+	cmd.SetContext(context.Background())
+	var stderr bytes.Buffer
+	cmd.SetErr(&stderr)
+
+	err := ensureBlockNodeDaemon(cmd, "block-node", workflowsteps.DaemonBinarySource{BinPath: "/opt/bin/solo-provisioner-daemon"})
+
+	require.NoError(t, err)
+	require.Contains(t, stderr.String(),
+		"--components=block-node --bn-orbit=block-node --daemon-bin=/opt/bin/solo-provisioner-daemon")
+}
+
+// upgrade takes the namespace from state, which can be empty.
+func TestEnsureBlockNodeDaemon_TheUnknownStateWarningOmitsAnEmptyOrbit(t *testing.T) {
+	fakeDaemonQuery(t, func(context.Context, string) (bool, error) {
+		return false, errorx.ExternalError.New("failed to connect to systemd")
+	})
+	cmd := &cobra.Command{Use: "upgrade"}
+	cmd.SetContext(context.Background())
+	var stderr bytes.Buffer
+	cmd.SetErr(&stderr)
+
+	err := ensureBlockNodeDaemon(cmd, "", workflowsteps.DaemonBinarySource{})
+
+	require.NoError(t, err)
+	require.Contains(t, stderr.String(), "run: sudo solo-provisioner daemon service install --components=block-node\n")
+	require.NotContains(t, stderr.String(), "--bn-orbit")
 }
