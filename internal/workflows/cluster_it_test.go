@@ -32,11 +32,15 @@ package workflows
 
 import (
 	"context"
+	"os"
+	"path/filepath"
 	"testing"
 
 	"github.com/automa-saga/automa"
 	"github.com/hashgraph/solo-weaver/internal/testutil"
 	"github.com/hashgraph/solo-weaver/internal/workflows/steps"
+	"github.com/hashgraph/solo-weaver/pkg/models"
+	osx "github.com/hashgraph/solo-weaver/pkg/os"
 	"github.com/stretchr/testify/require"
 )
 
@@ -61,6 +65,9 @@ func Test_ClusterSetup(t *testing.T) {
 // Test_ClusterTeardown removes the cluster after all cluster-dependent tests have run.
 // This test is run last via -tags='cluster_setup' -run 'Test_ClusterTeardown'.
 func Test_ClusterTeardown(t *testing.T) {
+	// A subtest, so a failed seed still lets the teardown run.
+	t.Run("seed_dangling_daemon_unit", seedDanglingDaemonUnit)
+
 	uninstallWf, err := UninstallClusterWorkflow().
 		WithExecutionMode(automa.ContinueOnError).
 		Build()
@@ -77,6 +84,16 @@ func Test_ClusterTeardown(t *testing.T) {
 	t.Run("verify_cleanup", func(t *testing.T) {
 		// Verify crio service is stopped
 		testutil.AssertBashCommand(t, "systemctl is-active crio || true", "inactive\n")
+
+		// Verify the daemon service is stopped and none of its unit links survive, dangling or not
+		testutil.AssertBashCommand(t, "systemctl is-active solo-provisioner-daemon || true", "inactive\n")
+		for _, unitPath := range []string{
+			"/usr/lib/systemd/system/solo-provisioner-daemon.service",
+			"/etc/systemd/system/solo-provisioner-daemon.service",
+			"/etc/systemd/system/multi-user.target.wants/solo-provisioner-daemon.service",
+		} {
+			testutil.AssertBashCommand(t, "[ ! -L "+unitPath+" ] && [ ! -e "+unitPath+" ] && echo 'removed' || echo 'exists'", "removed\n")
+		}
 
 		// Verify kubernetes directories are not mounted
 		testutil.AssertBashCommandFails(t, "mountpoint -q /etc/kubernetes")
@@ -106,4 +123,28 @@ func Test_ClusterTeardown(t *testing.T) {
 		testutil.AssertBashCommand(t, "ls -1 /opt/solo/weaver | grep -vx state | sort", "bin\ndownloads\nlogs\n")
 		testutil.AssertBashCommand(t, "ls -A /opt/solo/weaver/state 2>/dev/null | grep -vx action_history.yaml | grep -v '\\.lock$' | wc -l | tr -d ' '", "0\n")
 	})
+}
+
+// seedDanglingDaemonUnit leaves the daemon unit enabled with its file gone, as an
+// earlier uninstall did, so the teardown has three dangling links to remove.
+func seedDanglingDaemonUnit(t *testing.T) {
+	t.Helper()
+	ctx := context.Background()
+	p := models.Paths()
+	require.NoError(t, os.MkdirAll(filepath.Dir(p.DaemonServiceSandboxPath), 0o755))
+	require.NoError(t, os.WriteFile(p.DaemonServiceSandboxPath,
+		[]byte("[Service]\nExecStart=/bin/true\n\n[Install]\nWantedBy=multi-user.target\n"), 0o644))
+	_ = os.Remove(p.DaemonServiceSymlinkPath)
+	require.NoError(t, os.Symlink(p.DaemonServiceSandboxPath, p.DaemonServiceSymlinkPath))
+	require.NoError(t, osx.DaemonReload(ctx))
+	require.NoError(t, osx.EnableService(ctx, "solo-provisioner-daemon"))
+	for _, link := range []string{
+		"/etc/systemd/system/solo-provisioner-daemon.service",
+		"/etc/systemd/system/multi-user.target.wants/solo-provisioner-daemon.service",
+	} {
+		_, err := os.Lstat(link)
+		require.NoError(t, err, "enable should create %s", link)
+	}
+	require.NoError(t, os.Remove(p.DaemonServiceSandboxPath))
+	require.NoError(t, osx.DaemonReload(ctx))
 }
