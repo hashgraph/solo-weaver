@@ -26,7 +26,7 @@ var startCmd = &cobra.Command{
 			logx.As().Warn().Msg(warning)
 			return errorx.IllegalState.New(
 				"daemon started but component prerequisites are not satisfied — " +
-					"fix the issues listed above and re-run: solo-provisioner daemon service check")
+					"fix the issues listed above and re-run: sudo solo-provisioner daemon service check")
 		}
 
 		logx.As().Info().Msg("solo-provisioner-daemon service started and healthy")
