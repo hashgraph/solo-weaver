@@ -82,7 +82,7 @@ func expectedComponentsError(paths models.WeaverPaths, status *daemon.StatusResp
 			"Fix what the error names in "+cfgPath+", then restart the daemon: sudo systemctl restart "+daemonServiceName)
 	}
 	if status == nil {
-		return steps.DaemonStatusUnreadableError()
+		return steps.DaemonStatusUnreadableError(nil)
 	}
 	return steps.MissingDaemonComponentsError(status, cfg.ExpectedComponents(), nil)
 }

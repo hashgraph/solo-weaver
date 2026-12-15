@@ -72,9 +72,9 @@ func ensureBlockNodeDaemon(cmd *cobra.Command, namespace string, source workflow
 // report over the calling command's, which is named to the same second. It
 // fails when /status cannot be read, since a running daemon should answer.
 func checkRunningBlockNodeDaemon(ctx context.Context) error {
-	status := workflowsteps.FetchDaemonStatusAfterRestart(ctx, daemonSockPath(), true)
+	status, queryErr := workflowsteps.FetchDaemonStatusAfterRestart(ctx, daemonSockPath(), true)
 	if status == nil {
-		return workflowsteps.DaemonStatusUnreadableError()
+		return workflowsteps.DaemonStatusUnreadableError(queryErr)
 	}
 	return workflowsteps.MissingDaemonComponentsError(status, []string{daemon.ComponentNameBlockNode}, nil)
 }

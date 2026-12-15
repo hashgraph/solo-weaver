@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/automa-saga/automa"
+	"github.com/automa-saga/errx"
 	"github.com/hashgraph/solo-weaver/internal/doctor"
 	"github.com/hashgraph/solo-weaver/internal/state"
 	"github.com/hashgraph/solo-weaver/pkg/models"
@@ -70,6 +71,17 @@ func RecordEntry(rec EntryRecorder, entry state.ActionHistory, report *automa.Re
 		AddReportWarnings(report, []string{"The command's action history entry was not appended: " +
 			doctor.OperatorMessage(err) + "."})
 	}
+}
+
+// warningLine is a one-line summary warning: what happened, the cause, and the
+// error's first hint, or fallback when it has none. One line, because the
+// summary drops a line it has already shown.
+func warningLine(what string, err error, fallback string) string {
+	next := fallback
+	if hints, ok := errx.Hints(err); ok && len(hints) > 0 {
+		next = hints[0]
+	}
+	return what + ": " + strings.TrimRight(doctor.OperatorMessage(err), ".") + ". " + next
 }
 
 // AddReportWarnings appends warnings to the report's own warning, which the

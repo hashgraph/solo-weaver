@@ -23,3 +23,6 @@ func EnsureNetworkNftUnit(_ context.Context) error { return nil }
 
 // SyncDNSRefreshTimer is a no-op on non-Linux platforms.
 func SyncDNSRefreshTimer(_ context.Context, _ bool) error { return nil }
+
+// RemoveDNSRefreshTimer is a no-op on non-Linux platforms.
+func RemoveDNSRefreshTimer(_ context.Context) (stopErr, err error) { return nil, nil }

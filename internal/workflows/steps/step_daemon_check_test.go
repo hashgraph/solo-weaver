@@ -13,6 +13,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/automa-saga/automa"
 	"github.com/automa-saga/daemonkit"
@@ -20,6 +21,7 @@ import (
 	"github.com/hashgraph/solo-weaver/internal/daemon"
 	"github.com/hashgraph/solo-weaver/pkg/models"
 	"github.com/hashgraph/solo-weaver/pkg/reasons"
+	"github.com/joomcode/errorx"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -29,6 +31,13 @@ import (
 func serveDaemonStatus(t *testing.T, status daemon.StatusResponse) string {
 	t.Helper()
 	sockPath := filepath.Join(t.TempDir(), "d.sock")
+	serveDaemonStatusAt(t, sockPath, status)
+	return sockPath
+}
+
+// serveDaemonStatusAt is serveDaemonStatus on a socket at sockPath.
+func serveDaemonStatusAt(t *testing.T, sockPath string, status daemon.StatusResponse) {
+	t.Helper()
 	l, err := net.Listen("unix", sockPath)
 	require.NoError(t, err)
 
@@ -40,7 +49,16 @@ func serveDaemonStatus(t *testing.T, status daemon.StatusResponse) string {
 	srv := &http.Server{Handler: mux}
 	go func() { _ = srv.Serve(l) }()
 	t.Cleanup(func() { _ = srv.Close() })
-	return sockPath
+}
+
+// daemonQueryReturns makes the step's systemd query after a failed first fetch
+// call query instead, and shortens the retry interval.
+func daemonQueryReturns(t *testing.T, query func(context.Context, string) (bool, error)) {
+	t.Helper()
+	origQuery, origInterval := daemonRunningAfterRestart, daemonStatusRetryInterval
+	t.Cleanup(func() { daemonRunningAfterRestart, daemonStatusRetryInterval = origQuery, origInterval })
+	daemonRunningAfterRestart = query
+	daemonStatusRetryInterval = 10 * time.Millisecond
 }
 
 func runCheckStep(t *testing.T, sockPath string, expect ...string) *automa.Report {
@@ -53,16 +71,55 @@ func runCheckStep(t *testing.T, sockPath string, expect ...string) *automa.Repor
 func TestRequireDaemonComponentsStep_SocketUnreachableFails(t *testing.T) {
 	// Right after install, /health has answered, so a daemon that then does
 	// not return /status cannot be confirmed: fail, don't skip.
-	step, err := RequireDaemonComponentsStep(filepath.Join(t.TempDir(), "absent.sock"), daemon.ComponentNameBlockNode).Build()
-	require.NoError(t, err)
+	daemonQueryReturns(t, func(context.Context, string) (bool, error) { return false, nil })
 
-	report := step.Execute(context.Background())
+	report := runCheckStep(t, filepath.Join(t.TempDir(), "absent.sock"), daemon.ComponentNameBlockNode)
 
 	require.Error(t, report.Error)
 	assert.Equal(t, automa.StatusFailed, report.Status)
 	assert.Contains(t, report.Error.Error(), "did not return a readable /status")
 	reason, _ := errx.ReasonOf(report.Error)
 	assert.Equal(t, reasons.ServiceOperationFailed, reason)
+	hints, _ := errx.Hints(report.Error)
+	assert.NotContains(t, strings.Join(hints, "\n"), "systemd did not say", "systemd answered")
+}
+
+func TestRequireDaemonComponentsStep_FailedQueryStillWaitsForTheSocket(t *testing.T) {
+	logs := captureLogs(t)
+	sockPath := filepath.Join(t.TempDir(), "d.sock")
+	// The daemon's socket comes up while systemd cannot say whether it runs.
+	daemonQueryReturns(t, func(context.Context, string) (bool, error) {
+		serveDaemonStatusAt(t, sockPath, daemon.StatusResponse{
+			Components: map[string]daemon.ComponentStatus{daemon.ComponentNameBlockNode: {}},
+		})
+		return false, errorx.ExternalError.New("failed to connect to systemd")
+	})
+
+	report := runCheckStep(t, sockPath, daemon.ComponentNameBlockNode)
+
+	require.NoError(t, report.Error)
+	assert.Equal(t, automa.StatusSuccess, report.Status, "a failed query is not read as not running")
+	assert.Empty(t, report.Metadata[models.ReportMetaWarning])
+	assert.Contains(t, strings.Join(warnLines(logs), "\n"), "failed to connect to systemd")
+}
+
+func TestRequireDaemonComponentsStep_FailsWithTheSystemdErrorWhenNeitherSystemdNorTheSocketAnswers(t *testing.T) {
+	daemonQueryReturns(t, func(context.Context, string) (bool, error) {
+		return false, errorx.ExternalError.New("failed to connect to systemd")
+	})
+
+	report := runCheckStep(t, filepath.Join(t.TempDir(), "absent.sock"), daemon.ComponentNameBlockNode)
+
+	require.Error(t, report.Error)
+	assert.Equal(t, automa.StatusFailed, report.Status)
+	assert.Contains(t, report.Error.Error(), "did not return a readable /status")
+	reason, _ := errx.ReasonOf(report.Error)
+	assert.Equal(t, reasons.ServiceOperationFailed, reason)
+	hints, _ := errx.Hints(report.Error)
+	require.GreaterOrEqual(t, len(hints), 2)
+	assert.Contains(t, hints[0], "failed to connect to systemd")
+	assert.NotContains(t, hints[0], "{reason:")
+	assert.Equal(t, "Check: sudo systemctl is-active solo-provisioner-daemon", hints[1])
 }
 
 func TestRequireDaemonComponentsStep_ExpectedComponentPresent(t *testing.T) {

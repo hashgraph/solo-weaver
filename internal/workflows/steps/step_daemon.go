@@ -83,7 +83,18 @@ func InstallDaemonBinaryStep(src DaemonBinarySource, paths models.WeaverPaths) *
 		WithExecute(func(ctx context.Context, stp automa.Step) *automa.Report {
 			// Refuse to replace a running daemon binary: the copy would succeed, but
 			// the running daemon would keep the old binary until it restarts.
-			if running, _ := pkgos.IsServiceRunning(ctx, daemonServiceName); running {
+			// An unknown state is refused too: the daemon may be running.
+			running, err := pkgos.IsServiceRunning(ctx, daemonServiceName)
+			if err != nil {
+				return automa.StepFailureReport(stp.Id(),
+					automa.WithError(errx.Decorate(
+						errorx.ExternalError.Wrap(err, "could not determine whether %s is running", daemonServiceName),
+						reasons.ServiceOperationFailed,
+						"Check the daemon: sudo systemctl is-active "+daemonServiceName,
+						"Check for a job still queued: sudo systemctl list-jobs",
+					)))
+			}
+			if running {
 				return automa.StepFailureReport(stp.Id(),
 					automa.WithError(errorx.IllegalState.New(
 						"daemon service '%s' is already running — stop it before installing", daemonServiceName).
@@ -479,7 +490,8 @@ func RemoveDaemonServiceStep(paths models.WeaverPaths) *automa.StepBuilder {
 	return automa.NewStepBuilder().WithId("remove-daemon-service").
 		WithExecute(func(ctx context.Context, stp automa.Step) *automa.Report {
 			// Stop before disable — disabling a running unit does not stop it.
-			_ = pkgos.StopService(ctx, daemonServiceName)
+			stopErr := pkgos.StopService(ctx, daemonServiceName)
+			logStopFailure(daemonServiceName, stopErr)
 			_ = pkgos.DisableService(ctx, daemonServiceName)
 
 			removeDaemonServiceFiles(sandboxPath, symlinkPath)
@@ -492,7 +504,11 @@ func RemoveDaemonServiceStep(paths models.WeaverPaths) *automa.StepBuilder {
 				Str("sandbox_path", sandboxPath).
 				Str("symlink_path", symlinkPath).
 				Msg("Solo Provisioner Daemon service removed")
-			return automa.StepSuccessReport(stp.Id())
+			meta := map[string]string{}
+			if warning := stopWarning(ctx, daemonServiceName, stopErr); warning != "" {
+				meta[models.ReportMetaWarning] = warning
+			}
+			return automa.StepSuccessReport(stp.Id(), automa.WithMetadata(meta))
 		}).
 		WithPrepare(func(ctx context.Context, stp automa.Step) (context.Context, error) {
 			notify.As().StepStart(ctx, stp, "Removing solo-provisioner-daemon systemd service")
@@ -620,8 +636,8 @@ func StopDaemonServiceStep() *automa.StepBuilder {
 				logx.As().Warn().Err(err).Msgf(
 					"could not confirm %s stopped; the stop returned no error", daemonServiceName)
 				meta = map[string]string{
-					models.ReportMetaWarning: "could not confirm " + daemonServiceName + " stopped: " +
-						doctor.OperatorMessage(err) + ". Check: sudo systemctl status " + daemonServiceName,
+					models.ReportMetaWarning: warningLine("could not confirm "+daemonServiceName+" stopped", err,
+						"Check: sudo systemctl status "+daemonServiceName),
 				}
 			}
 			if running {
@@ -672,8 +688,8 @@ func RestartDaemonServiceStep() *automa.StepBuilder {
 				return automa.SkippedReport(stp,
 					automa.WithDetail("could not determine daemon state; restart skipped"),
 					automa.WithMetadata(map[string]string{
-						models.ReportMetaWarning: daemonServiceName + " was not restarted to apply the config: " +
-							doctor.OperatorMessage(err) + ". Run: sudo systemctl restart " + daemonServiceName,
+						models.ReportMetaWarning: warningLine(daemonServiceName+" was not restarted to apply the config", err,
+							"Run: sudo systemctl restart "+daemonServiceName),
 					}))
 			}
 			if !running {
@@ -909,9 +925,9 @@ const CheckDaemonComponentPrerequisitesStepId = "check-daemon-component-prerequi
 func RequireDaemonComponentsStep(sockPath string, expectComponents ...string) *automa.StepBuilder {
 	return automa.NewStepBuilder().WithId(CheckDaemonComponentPrerequisitesStepId).
 		WithExecute(func(ctx context.Context, stp automa.Step) *automa.Report {
-			status := FetchDaemonStatusAfterRestart(ctx, sockPath, true)
+			status, queryErr := FetchDaemonStatusAfterRestart(ctx, sockPath, true)
 			if status == nil {
-				return automa.StepFailureReport(stp.Id(), automa.WithError(DaemonStatusUnreadableError()))
+				return automa.StepFailureReport(stp.Id(), automa.WithError(DaemonStatusUnreadableError(queryErr)))
 			}
 			problems := componentProblemHints(status)
 			// A logged warning does not outlive a failed step in the TUI, so the
@@ -1011,39 +1027,62 @@ func joinAnd(items []string) string {
 }
 
 // DaemonStatusUnreadableError reports a daemon whose /status could not be read,
-// so which components it runs cannot be confirmed.
-func DaemonStatusUnreadableError() error {
+// so which components it runs cannot be confirmed. queryErr, when not nil, is
+// the systemd query that failed, so whether the daemon runs at all is unknown.
+func DaemonStatusUnreadableError(queryErr error) error {
+	var hints []string
+	if queryErr != nil {
+		hints = append(hints,
+			"systemd did not say whether it is running: "+strings.TrimRight(doctor.OperatorMessage(queryErr), "."),
+			"Check: sudo systemctl is-active "+daemonServiceName)
+	}
+	hints = append(hints,
+		"See its recent log: sudo journalctl -u "+daemonServiceName+" -n 50 --no-pager",
+		"Restart it: sudo systemctl restart "+daemonServiceName+", then re-run: sudo solo-provisioner daemon service check")
 	return errx.Decorate(
 		errorx.IllegalState.New("%s did not return a readable /status, so its components could not be confirmed",
 			daemonServiceName),
 		reasons.ServiceOperationFailed,
-		"See its recent log: sudo journalctl -u "+daemonServiceName+" -n 50 --no-pager",
-		"Restart it: sudo systemctl restart "+daemonServiceName+", then re-run: sudo solo-provisioner daemon service check")
+		hints...)
 }
+
+// daemonRunningAfterRestart and daemonStatusRetryInterval are
+// FetchDaemonStatusAfterRestart's systemd query and retry interval; tests
+// replace them.
+var (
+	daemonRunningAfterRestart = pkgos.IsServiceRunning
+	daemonStatusRetryInterval = time.Second
+)
 
 // FetchDaemonStatusAfterRestart fetches /status, retrying for a few seconds
 // when the service is running but its socket is not serving yet — the brief
-// window right after a restart. With retry false a single fetch decides. It
-// returns nil when /status could not be read.
-func FetchDaemonStatusAfterRestart(ctx context.Context, sockPath string, retry bool) *daemon.StatusResponse {
-	status := FetchDaemonStatus(sockPath)
+// window right after a restart. With retry false a single fetch decides. The
+// systemd query only saves the wait when the daemon is not running: when it
+// fails, the retries run anyway, and queryErr is returned with a nil status if
+// the socket never answers.
+func FetchDaemonStatusAfterRestart(ctx context.Context, sockPath string, retry bool) (status *daemon.StatusResponse, queryErr error) {
+	status = FetchDaemonStatus(sockPath)
 	if status != nil || !retry {
-		return status
+		return status, nil
 	}
-	if running, _ := pkgos.IsServiceRunning(ctx, daemonServiceName); !running {
-		return nil
+	running, queryErr := daemonRunningAfterRestart(ctx, daemonServiceName)
+	if queryErr != nil {
+		logx.As().Warn().Err(queryErr).Msgf(
+			"could not determine %s service state; waiting for its status endpoint anyway", daemonServiceName)
+	} else if !running {
+		return nil, nil
 	}
 	for i := 0; i < 5; i++ {
 		select {
 		case <-ctx.Done():
-			return nil
-		case <-time.After(time.Second):
+			return nil, queryErr
+		case <-time.After(daemonStatusRetryInterval):
 		}
 		if status = FetchDaemonStatus(sockPath); status != nil {
-			return status
+			return status, nil
 		}
 	}
-	return nil
+	return nil, queryErr
 }
 
 // CheckDaemonComponentPrerequisites queries GET /status on the daemon socket at
