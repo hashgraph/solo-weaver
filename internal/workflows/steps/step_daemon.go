@@ -5,6 +5,7 @@ package steps
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -441,11 +442,88 @@ func installDaemonServiceFiles(sandboxPath, symlinkPath string, extraPaths []str
 	return nil
 }
 
-// removeDaemonServiceFiles removes the /usr/lib/systemd/system symlink and the
-// sandbox unit file. Errors for non-existent paths are ignored.
-func removeDaemonServiceFiles(sandboxPath, symlinkPath string) {
+// The links systemctl enable creates for the daemon unit. Its file lives outside
+// the unit search path, so both point at the sandbox unit file (by its resolved
+// path on newer systemd).
+var (
+	daemonUnitLink  = "/etc/systemd/system/solo-provisioner-daemon.service"
+	daemonWantsLink = "/etc/systemd/system/multi-user.target.wants/solo-provisioner-daemon.service"
+)
+
+// removeDaemonServiceFiles removes the /usr/lib/systemd/system symlink, each of
+// unitLinks that points at the sandbox unit file, and the sandbox unit file.
+// Errors for non-existent paths are ignored. It returns a warning for each unit
+// link it left in place.
+func removeDaemonServiceFiles(sandboxPath, symlinkPath string, unitLinks ...string) []string {
 	_ = os.Remove(symlinkPath)
+	var warnings []string
+	for _, link := range unitLinks {
+		if w := removeUnitLink(link, sandboxPath); w != "" {
+			warnings = append(warnings, w)
+		}
+	}
 	_ = os.Remove(sandboxPath)
+	return warnings
+}
+
+// removeUnitLink removes link if it is a symlink to target, even a dangling one.
+// systemctl disable normally removes it first; this covers a disable that failed.
+// It returns a warning when link is still there afterwards, and "" otherwise.
+func removeUnitLink(link, target string) string {
+	info, err := os.Lstat(link)
+	if os.IsNotExist(err) {
+		return ""
+	}
+	if err != nil {
+		logx.As().Warn().Err(err).Str("path", link).Msg("Could not check solo-provisioner-daemon unit link")
+		return warningLine("Could not check "+link, pathCause(err), "Check: ls -l "+link)
+	}
+	dest, _ := os.Readlink(link)
+	if dest != "" && !filepath.IsAbs(dest) {
+		dest = filepath.Join(resolvePath(filepath.Dir(link)), dest)
+	}
+	ours := filepath.Clean(dest) == filepath.Clean(target) || resolvePath(dest) == resolvePath(target)
+	if info.Mode()&os.ModeSymlink == 0 || !ours {
+		logx.As().Warn().Str("path", link).Str("target", dest).Str("expected_target", target).
+			Msg("Left in place: not a link to the solo-provisioner-daemon unit file")
+		if info.Mode()&os.ModeSymlink == 0 {
+			return "Left " + link + " in place: it is not a symlink to " + target + ". Check: ls -l " + link
+		}
+		return "Left " + link + " in place: it points at " + dest + ", not " + target +
+			". If it is a leftover solo-provisioner-daemon link, remove it: sudo rm " + link
+	}
+	if err := os.Remove(link); err != nil && !os.IsNotExist(err) {
+		logx.As().Warn().Err(err).Str("path", link).Msg("Could not remove solo-provisioner-daemon unit link")
+		dir := filepath.Dir(link)
+		return warningLine("Could not remove "+link, pathCause(err), "Check: lsattr -d "+dir+"; findmnt -T "+dir)
+	}
+	logx.As().Info().Str("path", link).Msg("Removed a solo-provisioner-daemon unit link that systemctl disable left behind")
+	return ""
+}
+
+// pathCause drops the operation and path an *os.PathError repeats.
+func pathCause(err error) error {
+	if inner := errors.Unwrap(err); inner != nil {
+		return inner
+	}
+	return err
+}
+
+// resolvePath resolves the symlinks in p's deepest existing directory, so a path
+// whose file or directories are gone still compares equal to its resolved form.
+func resolvePath(p string) string {
+	dir, rest := filepath.Clean(p), ""
+	for {
+		if resolved, err := filepath.EvalSymlinks(dir); err == nil {
+			return filepath.Join(resolved, rest)
+		}
+		parent := filepath.Dir(dir)
+		if parent == dir {
+			return filepath.Clean(p)
+		}
+		rest = filepath.Join(filepath.Base(dir), rest)
+		dir = parent
+	}
 }
 
 // InstallDaemonServiceStep installs the solo-provisioner-daemon systemd service
@@ -555,7 +633,7 @@ func RemoveDaemonServiceStep(paths models.WeaverPaths) *automa.StepBuilder {
 			logStopFailure(daemonServiceName, stopErr)
 			_ = pkgos.DisableService(ctx, daemonServiceName)
 
-			removeDaemonServiceFiles(sandboxPath, symlinkPath)
+			warnings := removeDaemonServiceFiles(sandboxPath, symlinkPath, daemonUnitLink, daemonWantsLink)
 
 			if err := pkgos.DaemonReload(ctx); err != nil {
 				logx.As().Warn().Err(err).Msg("daemon-reload failed after removing daemon service file")
@@ -569,7 +647,9 @@ func RemoveDaemonServiceStep(paths models.WeaverPaths) *automa.StepBuilder {
 			if warning := stopWarning(ctx, daemonServiceName, stopErr); warning != "" {
 				meta[models.ReportMetaWarning] = warning
 			}
-			return automa.StepSuccessReport(stp.Id(), automa.WithMetadata(meta))
+			report := automa.StepSuccessReport(stp.Id(), automa.WithMetadata(meta))
+			AddReportWarnings(report, warnings)
+			return report
 		}).
 		WithPrepare(func(ctx context.Context, stp automa.Step) (context.Context, error) {
 			notify.As().StepStart(ctx, stp, "Removing solo-provisioner-daemon systemd service")
