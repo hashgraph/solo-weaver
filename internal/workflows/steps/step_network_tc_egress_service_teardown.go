@@ -39,20 +39,30 @@ func TcEgressServiceTeardown() *automa.StepBuilder {
 			notify.As().StepCompletion(ctx, stp, rpt, "bandwidth-shaper boot service removed")
 		}).
 		WithExecute(func(ctx context.Context, stp automa.Step) *automa.Report {
-			if err := shape.RemoveTcEgressUnit(ctx); err != nil {
-				return automa.FailureReport(stp, automa.WithError(
+			stopErr, err := shape.RemoveTcEgressUnit(ctx)
+			logStopFailure(shape.TcEgressService, stopErr)
+			meta := map[string]string{}
+			if warning := stopWarning(ctx, shape.TcEgressService, stopErr); warning != "" {
+				meta[models.ReportMetaWarning] = warning
+			}
+			if err != nil {
+				// Script first, mirroring RemoveTcEgressUnit's removal order.
+				resolution := []string{"Remove the boot script: rm " + shape.TcEgressScriptPath}
+				if meta[models.ReportMetaWarning] != "" {
+					resolution = append(resolution, "Stop: sudo systemctl stop "+shape.TcEgressService)
+				}
+				resolution = append(resolution,
+					"Disable manually: systemctl disable "+shape.TcEgressService,
+					"Remove the unit file: rm "+shape.TcEgressServiceUnitPath,
+					"Then reload systemd: systemctl daemon-reload",
+				)
+				return automa.FailureReport(stp, automa.WithMetadata(meta), automa.WithError(
 					errorx.Decorate(err, "failed to remove the bandwidth-shaper boot service").
-						WithProperty(models.ErrPropertyResolution, []string{
-							// Script first, mirroring RemoveTcEgressUnit's removal order.
-							"Remove the boot script: rm " + shape.TcEgressScriptPath,
-							"Disable manually: systemctl disable " + shape.TcEgressService,
-							"Remove the unit file: rm " + shape.TcEgressServiceUnitPath,
-							"Then reload systemd: systemctl daemon-reload",
-						})))
+						WithProperty(models.ErrPropertyResolution, resolution)))
 			}
 			logx.As().Info().Str("service", shape.TcEgressService).
 				Msg("bandwidth-shaper boot service removed")
-			return automa.SuccessReport(stp)
+			return automa.SuccessReport(stp, automa.WithMetadata(meta))
 		}).
 		WithRollback(func(ctx context.Context, stp automa.Step) *automa.Report {
 			return automa.SkippedReport(stp,

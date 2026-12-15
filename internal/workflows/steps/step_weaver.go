@@ -292,7 +292,14 @@ func InstallColocatedDaemonBinary(binDir string) *automa.StepBuilder {
 			// The rename above leaves a running daemon on its old inode, so the process
 			// keeps executing the previous binary. Say so rather than letting the
 			// on-disk and running versions diverge silently.
-			if running, err := pkgos.IsServiceRunning(ctx, daemonServiceName); err == nil && running {
+			running, err := pkgos.IsServiceRunning(ctx, daemonServiceName)
+			if err != nil {
+				logx.As().Warn().Err(err).Str("service", daemonServiceName).Msg(
+					"could not determine whether solo-provisioner-daemon is running; if it is, it keeps its current binary")
+				warnings = append(warnings, warningLine(
+					"A new "+daemonServiceName+" binary was installed, but its service state is unknown", err,
+					"Check: sudo systemctl is-active "+daemonServiceName+"; if active, restart it to run the new binary"))
+			} else if running {
 				logx.As().Info().Str("service", daemonServiceName).Msg(
 					"solo-provisioner-daemon is running and keeps its current binary; " +
 						"restart the service to run the newly installed one")
