@@ -107,7 +107,9 @@ func Test_DNSRefreshUnit_Remove_Integration(t *testing.T) {
 
 	t.Run("removes both units when both are present", func(t *testing.T) {
 		require.NoError(t, SyncDNSRefreshTimer(ctx, true))
-		require.NoError(t, SyncDNSRefreshTimer(ctx, false))
+		stopErr, err := RemoveDNSRefreshTimer(ctx)
+		require.NoError(t, err)
+		require.NoError(t, stopErr, "the running timer must stop")
 
 		require.NoFileExists(t, DNSRefreshTimerUnitPath)
 		require.NoFileExists(t, DNSRefreshServiceUnitPath)

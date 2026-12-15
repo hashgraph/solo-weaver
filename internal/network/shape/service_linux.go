@@ -8,7 +8,6 @@ import (
 	"context"
 	"os"
 
-	"github.com/automa-saga/logx"
 	"github.com/hashgraph/solo-weaver/internal/network/unitconv"
 	"github.com/hashgraph/solo-weaver/internal/templates"
 	soos "github.com/hashgraph/solo-weaver/pkg/os"
@@ -39,30 +38,30 @@ func RestartTcEgressService(ctx context.Context) error {
 //
 // The script is removed first because it is the guard the startup migration
 // keys on; see docs/dev/traffic-shaper.md. Idempotent.
-func RemoveTcEgressUnit(ctx context.Context) error {
+//
+// A failed stop does not stop the teardown: it comes back as stopErr, for the
+// caller to log and report, and err is nil unless a later step failed.
+func RemoveTcEgressUnit(ctx context.Context) (stopErr, err error) {
 	_, statErr := os.Stat(TcEgressServiceUnitPath)
 	unitPresent := statErr == nil
 
 	// Removed even when the unit is already gone, so no orphaned script is left.
 	if err := os.Remove(TcEgressScriptPath); err != nil && !os.IsNotExist(err) {
-		return errorx.ExternalError.Wrap(err, "failed to remove boot script %s", TcEgressScriptPath)
+		return nil, errorx.ExternalError.Wrap(err, "failed to remove boot script %s", TcEgressScriptPath)
 	}
 
 	if !unitPresent {
-		return nil
+		return nil, nil
 	}
 
-	if running, _ := soos.IsServiceRunning(ctx, TcEgressService); running {
-		if err := soos.StopService(ctx, TcEgressService); err != nil {
-			logx.As().Warn().Err(err).Str("service", TcEgressService).
-				Msg("could not stop bandwidth-shaper service; continuing teardown")
-		}
-	}
+	// Stopped whatever its state: with no ExecStop, a stop runs nothing and
+	// leaves the live tc state alone.
+	stopErr = soos.StopService(ctx, TcEgressService)
 	if err := soos.DisableService(ctx, TcEgressService); err != nil {
-		return errorx.ExternalError.Wrap(err, "failed to disable %s", TcEgressService)
+		return stopErr, errorx.ExternalError.Wrap(err, "failed to disable %s", TcEgressService)
 	}
 	if err := os.Remove(TcEgressServiceUnitPath); err != nil && !os.IsNotExist(err) {
-		return errorx.ExternalError.Wrap(err, "failed to remove unit file %s", TcEgressServiceUnitPath)
+		return stopErr, errorx.ExternalError.Wrap(err, "failed to remove unit file %s", TcEgressServiceUnitPath)
 	}
-	return soos.DaemonReload(ctx)
+	return stopErr, soos.DaemonReload(ctx)
 }

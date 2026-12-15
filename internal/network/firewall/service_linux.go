@@ -51,7 +51,15 @@ func EnsureNetworkNftUnit(ctx context.Context) error {
 // Byte-compares before writing, for the same reason EnsureNetworkNftUnit does.
 func SyncDNSRefreshTimer(ctx context.Context, wanted bool) error {
 	if !wanted {
-		return removeDNSRefreshTimer(ctx)
+		stopErr, err := RemoveDNSRefreshTimer(ctx)
+		switch {
+		case soos.IsNoSuchUnit(stopErr):
+			// Only the service file was left: there was no timer to stop.
+			logx.As().Debug().Err(stopErr).Str("unit", DNSRefreshTimer).Msg("no DNS refresh timer to stop")
+		case stopErr != nil:
+			logx.As().Warn().Err(stopErr).Str("unit", DNSRefreshTimer).Msg("could not stop the DNS refresh timer")
+		}
+		return err
 	}
 
 	changed := false
@@ -96,22 +104,21 @@ func SyncDNSRefreshTimer(ctx context.Context, wanted bool) error {
 	return nil
 }
 
-// removeDNSRefreshTimer stops, disables and deletes both units. Every step is
+// RemoveDNSRefreshTimer stops, disables and deletes both units. Every step is
 // best-effort: this runs on the way to a successful apply, and a leftover unit
-// must not fail a firewall change.
+// must not fail a firewall change. A failed stop comes back as stopErr, for the
+// caller to log and report; err is the daemon-reload's.
 //
 // Skips only when NEITHER file is present. A crash between SyncDNSRefreshTimer's
 // two writes (service first, timer second), or a manual removal of just one
 // file, must not strand the other unit on disk forever.
-func removeDNSRefreshTimer(ctx context.Context) error {
+func RemoveDNSRefreshTimer(ctx context.Context) (stopErr, err error) {
 	_, errTimer := os.Stat(DNSRefreshTimerUnitPath)
 	_, errService := os.Stat(DNSRefreshServiceUnitPath)
 	if os.IsNotExist(errTimer) && os.IsNotExist(errService) {
-		return nil
+		return nil, nil
 	}
-	if err := soos.StopService(ctx, DNSRefreshTimer); err != nil {
-		logx.As().Debug().Err(err).Str("unit", DNSRefreshTimer).Msg("could not stop the DNS refresh timer")
-	}
+	stopErr = soos.StopService(ctx, DNSRefreshTimer)
 	if err := soos.DisableService(ctx, DNSRefreshTimer); err != nil {
 		logx.As().Debug().Err(err).Str("unit", DNSRefreshTimer).Msg("could not disable the DNS refresh timer")
 	}
@@ -120,7 +127,7 @@ func removeDNSRefreshTimer(ctx context.Context) error {
 			logx.As().Warn().Err(err).Str("path", p).Msg("could not remove the DNS refresh unit")
 		}
 	}
-	return soos.DaemonReload(ctx)
+	return stopErr, soos.DaemonReload(ctx)
 }
 
 func writeEmbedded(content []byte, destPath string) error {
