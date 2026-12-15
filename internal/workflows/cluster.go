@@ -157,6 +157,7 @@ func WithWorkflowExecutionMode(wf *automa.WorkflowBuilder, opts *models.Workflow
 func UninstallClusterWorkflow() *automa.WorkflowBuilder {
 	teardownSteps := []automa.Builder{
 		// Stop services
+		steps.RemoveDaemonServiceStep(models.Paths()),
 		steps.TeardownSystemdService(software.CrioServiceName),
 		steps.TeardownSystemdService(software.KubeletServiceName),
 

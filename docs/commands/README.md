@@ -356,6 +356,18 @@ sudo solo-provisioner kube cluster uninstall
 
 > **Every running workload stops.** This includes the block node.
 
+It also stops and disables the solo-provisioner daemon and removes its unit file and its three unit
+links: `/usr/lib/systemd/system/solo-provisioner-daemon.service`,
+`/etc/systemd/system/solo-provisioner-daemon.service` and
+`/etc/systemd/system/multi-user.target.wants/solo-provisioner-daemon.service`, including links an
+earlier uninstall left dangling. A host without the daemon uninstalls as before. On a consensus host
+this also ends a consensus migration soak in progress; its state is deleted with the rest of
+`/opt/solo/weaver`, so it does not resume. The daemon binary stays in
+`/opt/solo/weaver/bin`, and `block node install --traffic-shaping-enabled` provisions the daemon
+again. Until then the host firewall stays loaded and is replayed at boot, but nothing re-asserts it
+every minute. If the uninstall warns that the daemon was not stopped (systemd unreachable), run
+`sudo systemctl stop solo-provisioner-daemon` before the next `block node install`.
+
 It also deletes everything under `/opt/solo/weaver/state/` except `action_history.yaml` and the
 `.lock` files, so it takes every state lock first. While any other solo-provisioner command holds one, it fails at
 once with `<record> is being modified (held by pid N)`, before tearing anything down. Re-run it
