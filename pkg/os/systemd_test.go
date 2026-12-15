@@ -807,6 +807,37 @@ func Test_Systemd_StopService_WaitsWhenListJobsFails(t *testing.T) {
 	assert.Contains(t, err.Error(), "timed out waiting for systemd to stop sw-test.service")
 }
 
+func Test_Systemd_IsNoSuchUnit(t *testing.T) {
+	t.Run("systemd has no such unit loaded", func(t *testing.T) {
+		fakeSystemdRejecting(t, "org.freedesktop.systemd1.NoSuchUnit")
+
+		err := StopService(context.Background(), "sw-test")
+
+		require.Error(t, err)
+		require.True(t, IsNoSuchUnit(err), "%v", err)
+	})
+
+	others := []string{
+		"org.freedesktop.systemd1.OnlyByDependency",
+		"org.freedesktop.systemd1.TransactionIsDestructive",
+		"org.freedesktop.DBus.Error.AccessDenied",
+	}
+	for _, name := range others {
+		t.Run("another refusal: "+name, func(t *testing.T) {
+			fakeSystemdRejecting(t, name)
+
+			err := StopService(context.Background(), "sw-test")
+
+			require.Error(t, err)
+			require.False(t, IsNoSuchUnit(err), "%v", err)
+		})
+	}
+
+	t.Run("no error", func(t *testing.T) {
+		require.False(t, IsNoSuchUnit(nil))
+	})
+}
+
 func Test_Systemd_IsRequestRejected(t *testing.T) {
 	refusals := []string{
 		"org.freedesktop.systemd1.OnlyByDependency",

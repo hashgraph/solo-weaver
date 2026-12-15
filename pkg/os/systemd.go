@@ -203,10 +203,22 @@ const systemdErrorPrefix = "org.freedesktop.systemd1."
 // refuses before it queues a job, so a rejected start or stop left none behind.
 // A timeout or a failed job is not a rejection.
 func IsRequestRejected(err error) bool {
+	return strings.HasPrefix(dbusErrorName(err), systemdErrorPrefix)
+}
+
+// IsNoSuchUnit reports whether systemd refused the request because the unit is
+// not loaded. systemd refuses a stop this way only for an inactive unit, so a
+// stop refused with it left nothing running.
+func IsNoSuchUnit(err error) bool {
+	return dbusErrorName(err) == systemdErrorPrefix+"NoSuchUnit"
+}
+
+// dbusErrorName is the name of the D-Bus error in err's cause chain, or "".
+func dbusErrorName(err error) string {
 	for err != nil {
 		var dbusErr godbus.Error
 		if errors.As(err, &dbusErr) {
-			return strings.HasPrefix(dbusErr.Name, systemdErrorPrefix)
+			return dbusErr.Name
 		}
 		if ex := errorx.Cast(err); ex != nil {
 			err = ex.Cause()
@@ -214,7 +226,7 @@ func IsRequestRejected(err error) bool {
 		}
 		err = errors.Unwrap(err)
 	}
-	return false
+	return ""
 }
 
 // StopService stops the specified service.
