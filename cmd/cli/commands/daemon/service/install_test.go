@@ -545,3 +545,46 @@ func TestInstall_RefusesWhenTheDaemonStateCannotBeRead(t *testing.T) {
 		"Check for a job still queued: sudo systemctl list-jobs",
 	}, hints)
 }
+
+func TestInstall_WorkflowFailureWhenTheDaemonStateIsUnknown(t *testing.T) {
+	setInstallFlags(t, installFlags{components: "block-node"})
+	fakeServiceRunning(t, false)
+	workflowReturns(errors.New("connection refused"), nil)
+	// Install's own check answers; the one after the failed workflow does not.
+	calls := 0
+	isServiceRunning = func(context.Context, string) (bool, error) {
+		calls++
+		if calls == 1 {
+			return false, nil
+		}
+		return false, errorx.ExternalError.New("failed to connect to systemd")
+	}
+
+	err, _, _ := runInstall(t, enabledBlockNodeConfig())
+
+	require.Error(t, err)
+	hints, _ := errx.Hints(err)
+	require.NotEmpty(t, hints)
+	assert.Contains(t, hints[0], "could not tell whether the daemon is running")
+	assert.Contains(t, hints[0], "sudo systemctl is-active solo-provisioner-daemon")
+	assert.Contains(t, hints, reRunHint)
+}
+
+func TestInstall_DoesNotAskSystemdAgainAfterAStepTimedOut(t *testing.T) {
+	setInstallFlags(t, installFlags{components: "block-node"})
+	fakeServiceRunning(t, false)
+	workflowReturns(errx.Decorate(errorx.TimeoutElapsed.New("timed out waiting for systemd"),
+		reasons.ServiceOperationFailed, "Check for a job still queued: sudo systemctl list-jobs"), nil)
+	calls := 0
+	isServiceRunning = func(context.Context, string) (bool, error) {
+		calls++
+		return false, nil
+	}
+
+	err, _, _ := runInstall(t, enabledBlockNodeConfig())
+
+	require.Error(t, err)
+	assert.Equal(t, 1, calls, "a timed-out step means systemd is not answering; asking again waits out another bound")
+	hints, _ := errx.Hints(err)
+	assert.Contains(t, hints, "Check for a job still queued: sudo systemctl list-jobs")
+}
