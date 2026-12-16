@@ -75,10 +75,8 @@ var installCmd = &cobra.Command{
 		}
 
 		// ── 1. Fail fast if the service is already running ────────────────────
-		// copyBinaryFile uses O_TRUNC which raises "text file busy" on an active
-		// executable, but we also refuse to touch daemon.yaml while the service is
-		// running to avoid leaving a partial-update state (config changed on disk,
-		// service still running with old in-memory config).
+		// A running daemon would keep its old binary and its in-memory config
+		// while both change on disk, so nothing is touched while it runs.
 		running, err := isServiceRunning(cmd.Context(), daemonServiceName)
 		if err != nil {
 			return errx.Decorate(

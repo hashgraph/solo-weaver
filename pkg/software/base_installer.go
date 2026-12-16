@@ -1038,28 +1038,20 @@ func (b *baseInstaller) VerifyInstallation() (*state.SoftwareState, error) {
 	return softwareState, nil
 }
 
-// installFile copies a file with permissions using the fileManager
-// This is a helper method that can be used by any installer that needs to copy files
-// with specific permissions during installation.
+// installFile installs a copy of src at dst with perm. It renames the copy into
+// place, so it works while the old dst is a running binary. When only the
+// directory sync fails (fsx.FileSyncError), dst is already the new file; the
+// install still fails, so the operator checks the disk before going on.
 func (b *baseInstaller) installFile(src, dst string, perm os.FileMode) error {
-
-	// Create destination directory if it doesn't exist
 	destDir := path.Dir(dst)
 	err := b.fileManager.CreateDirectory(destDir, true)
 	if err != nil {
 		return errorx.IllegalState.Wrap(err, "failed to create directory %s", destDir)
 	}
 
-	// Copy file
-	err = b.fileManager.CopyFile(src, dst, true)
+	err = b.fileManager.AtomicCopyFile(src, dst, perm)
 	if err != nil {
-		return errorx.IllegalState.Wrap(err, "failed to copy %s to %s", src, dst)
-	}
-
-	// Set permissions
-	err = b.fileManager.WritePermissions(dst, perm, false)
-	if err != nil {
-		return errorx.IllegalState.Wrap(err, "failed to set permissions on %s", dst)
+		return errorx.IllegalState.Wrap(err, "failed to install %s at %s", src, dst)
 	}
 
 	return nil

@@ -5,7 +5,6 @@ package steps
 import (
 	"context"
 	"fmt"
-	"io"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -33,6 +32,10 @@ var errWeaverInstallationRequired = errorx.IllegalState.New("solo-provisioner in
 
 // syncDir fsyncs a directory; a var so tests can make it fail.
 var syncDir = fsx.SyncDir
+
+// atomicCopyFile is fsx.AtomicCopyFile; a var so tests can make its directory
+// sync fail.
+var atomicCopyFile = fsx.AtomicCopyFile
 
 // executable is os.Executable; a var so tests can place a co-located daemon binary.
 var executable = os.Executable
@@ -169,67 +172,18 @@ func InstallWeaver(binDir string) *automa.StepBuilder {
 					automa.WithError(errorx.InternalError.Wrap(err, "failed to locate current executable")))
 			}
 
-			if err := os.MkdirAll(binDir, 0o755); err != nil {
-				return automa.StepFailureReport(stp.Id(),
-					automa.WithError(errorx.InternalError.Wrap(err, "failed to create bin directory %s", binDir)))
-			}
-
 			destPath := filepath.Join(binDir, weaverBinaryName)
 
-			src, err := os.Open(srcPath)
-			if err != nil {
-				return automa.StepFailureReport(stp.Id(), automa.WithError(errorx.InternalError.Wrap(err, "failed to open source executable %s", srcPath)))
-			}
-			defer src.Close()
-
-			// write to a temp file in the destination dir then rename
-			tmpFile, err := os.CreateTemp(binDir, weaverBinaryName+".tmp.*")
-			if err != nil {
-				return automa.StepFailureReport(stp.Id(),
-					automa.WithError(errorx.InternalError.
-						Wrap(err, "failed to create temp file in %s", binDir)))
-			}
-			tmpPath := tmpFile.Name()
-
-			if _, err := io.Copy(tmpFile, src); err != nil {
-				_ = tmpFile.Close()
-				_ = os.Remove(tmpPath)
-				return automa.StepFailureReport(stp.Id(),
-					automa.WithError(errorx.InternalError.Wrap(err, "failed to copy binary")))
-			}
-
-			if err := tmpFile.Sync(); err != nil {
-				_ = tmpFile.Close()
-				_ = os.Remove(tmpPath)
-				return automa.StepFailureReport(stp.Id(),
-					automa.WithError(errx.Decorate(errorx.InternalError.Wrap(err, "failed to finalize temp file"),
-						reasons.Internal, "Check the disk (dmesg | tail), then "+reinstallHint)))
-			}
-
-			if err := tmpFile.Close(); err != nil {
-				_ = os.Remove(tmpPath)
-				return automa.StepFailureReport(stp.Id(),
-					automa.WithError(errorx.InternalError.Wrap(err, "failed to finalize temp file")))
-			}
-
-			// ensure executable permission
-			if err := os.Chmod(tmpPath, 0o755); err != nil {
-				_ = os.Remove(tmpPath)
-				return automa.StepFailureReport(stp.Id(),
-					automa.WithError(errorx.InternalError.
-						Wrap(err, "failed to set executable permission")))
-			}
-
-			// atomically move into place
-			if err := os.Rename(tmpPath, destPath); err != nil {
-				_ = os.Remove(tmpPath)
-				return automa.StepFailureReport(stp.Id(),
-					automa.WithError(errorx.InternalError.
-						Wrap(err, "failed to install binary to %s", destPath)))
-			}
-
 			var warnings []string
-			if err := syncDir(binDir); err != nil {
+			if err := installBinary(srcPath, destPath); err != nil {
+				if !errorx.IsOfType(err, fsx.FileSyncError) {
+					return automa.StepFailureReport(stp.Id(),
+						automa.WithError(errx.Decorate(errorx.ExternalError.Wrap(err, "failed to install %s to %s", srcPath, destPath),
+							reasons.PreconditionNotMet,
+							"Run it as root: sudo "+srcPath+" install",
+							"Check that "+binDir+" is a writable directory: ls -ld "+binDir,
+							"Check the disk (df -h "+binDir+"; dmesg | tail), then "+reinstallHint)))
+				}
 				logx.As().Warn().Err(err).Str("weaver_path", destPath).
 					Msg("Installed solo-provisioner, but could not sync it to disk")
 				warnings = append(warnings, notSyncedWarning(weaverBinaryName, binDir))
@@ -308,8 +262,7 @@ func InstallColocatedDaemonBinary(binDir string) *automa.StepBuilder {
 
 			// Re-running `install` from the already-installed location makes the
 			// search dir and binDir the same, so the sibling found above IS the
-			// destination. copyBinaryFile opens the destination O_TRUNC, which would
-			// erase the installed daemon binary.
+			// destination.
 			dstPath := filepath.Join(binDir, software.DaemonBinaryName)
 			if sameFile(srcPath, dstPath) {
 				logx.As().Debug().Str("path", dstPath).
@@ -317,11 +270,8 @@ func InstallColocatedDaemonBinary(binDir string) *automa.StepBuilder {
 				return automa.StepSuccessReport(stp.Id())
 			}
 
-			// Atomic copy, not copyBinaryFile: this step swallows its own errors, so a
-			// half-written destination would be left behind AND reported as success,
-			// corrupting a daemon binary that was working before self-install ran.
 			var warnings []string
-			if err := copyBinaryAtomic(srcPath, dstPath); err != nil {
+			if err := installBinary(srcPath, dstPath); err != nil {
 				if !errorx.IsOfType(err, fsx.FileSyncError) {
 					logx.As().Warn().Err(err).
 						Str("src", srcPath).

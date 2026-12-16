@@ -1759,3 +1759,36 @@ func Test_CheckInstallation_StateIsCached(t *testing.T) {
 
 	assert.Equal(t, int32(1), mr.calls.Load(), "runtime should only be consulted once; subsequent calls use cached state")
 }
+
+// installFile renames the copy into place, so a running binary at dst (an
+// operator's `watch kubectl ...`) does not make it fail with text file busy.
+func Test_BaseInstaller_installFile_ReplacesARunningBinary(t *testing.T) {
+	sleep, err := exec.LookPath("sleep")
+	if err != nil {
+		t.Skipf("no sleep binary to run: %v", err)
+	}
+	fsxManager, err := fsx.NewManager()
+	require.NoError(t, err)
+	b := &baseInstaller{fileManager: fsxManager}
+
+	dir := t.TempDir()
+	dst := filepath.Join(dir, "bin", "kubectl")
+	require.NoError(t, b.installFile(sleep, dst, models.DefaultDirOrExecPerm))
+	cmd := exec.Command(dst, "30")
+	require.NoError(t, cmd.Start())
+	t.Cleanup(func() {
+		_ = cmd.Process.Kill()
+		_ = cmd.Wait()
+	})
+	src := filepath.Join(dir, "kubectl-new")
+	require.NoError(t, os.WriteFile(src, []byte("new-binary"), 0o644))
+
+	require.NoError(t, b.installFile(src, dst, models.DefaultDirOrExecPerm))
+
+	got, err := os.ReadFile(dst)
+	require.NoError(t, err)
+	require.Equal(t, "new-binary", string(got))
+	info, err := os.Stat(dst)
+	require.NoError(t, err)
+	require.Equal(t, os.FileMode(models.DefaultDirOrExecPerm), info.Mode().Perm())
+}

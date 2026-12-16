@@ -102,7 +102,7 @@ func TestInstallColocatedDaemonBinary_NoSiblingSucceedsWithoutInstalling(t *test
 	require.True(t, os.IsNotExist(err), "no daemon binary should have been installed")
 }
 
-func TestCopyBinaryAtomic(t *testing.T) {
+func TestInstallBinary(t *testing.T) {
 	t.Parallel()
 
 	t.Run("installs the source and makes it executable", func(t *testing.T) {
@@ -112,7 +112,7 @@ func TestCopyBinaryAtomic(t *testing.T) {
 		require.NoError(t, os.WriteFile(src, []byte("new-binary"), 0o755))
 		dst := filepath.Join(dir, "sub", "dst")
 
-		require.NoError(t, copyBinaryAtomic(src, dst))
+		require.NoError(t, installBinary(src, dst))
 
 		got, err := os.ReadFile(dst)
 		require.NoError(t, err)
@@ -132,7 +132,7 @@ func TestCopyBinaryAtomic(t *testing.T) {
 		dst := filepath.Join(dir, "dst")
 		require.NoError(t, os.WriteFile(dst, []byte("existing-binary"), 0o755))
 
-		require.Error(t, copyBinaryAtomic(filepath.Join(dir, "missing"), dst))
+		require.Error(t, installBinary(filepath.Join(dir, "missing"), dst))
 
 		got, err := os.ReadFile(dst)
 		require.NoError(t, err)
@@ -146,8 +146,8 @@ func TestCopyBinaryAtomic(t *testing.T) {
 		require.NoError(t, os.WriteFile(src, []byte("x"), 0o755))
 		dst := filepath.Join(dir, "dst")
 
-		require.NoError(t, copyBinaryAtomic(src, dst))
-		require.Error(t, copyBinaryAtomic(filepath.Join(dir, "missing"), dst))
+		require.NoError(t, installBinary(src, dst))
+		require.Error(t, installBinary(filepath.Join(dir, "missing"), dst))
 
 		entries, err := os.ReadDir(dir)
 		require.NoError(t, err)
@@ -178,7 +178,7 @@ func TestSameFile(t *testing.T) {
 	require.True(t, sameFile(a, link), "a symlink to the source is the same file")
 }
 
-func TestCopyBinaryAtomic_SyncFailureLeavesTheBinaryInPlace(t *testing.T) {
+func TestInstallBinary_SyncFailureLeavesTheBinaryInPlace(t *testing.T) {
 	dir := t.TempDir()
 	src := filepath.Join(dir, "src")
 	require.NoError(t, os.WriteFile(src, []byte("new-binary"), 0o755))
@@ -186,7 +186,7 @@ func TestCopyBinaryAtomic_SyncFailureLeavesTheBinaryInPlace(t *testing.T) {
 	dst := filepath.Join(dstDir, "dst")
 	synced := failDirSyncs(t, dstDir)
 
-	err := copyBinaryAtomic(src, dst)
+	err := installBinary(src, dst)
 
 	require.True(t, errorx.IsOfType(err, fsx.FileSyncError), "got %v", err)
 	require.Equal(t, []string{dstDir}, *synced)
@@ -246,4 +246,30 @@ func TestInstallColocatedDaemonBinary_CopyFailureNeitherWarnsNorSyncs(t *testing
 	got, err := os.ReadFile(binDir)
 	require.NoError(t, err)
 	require.Equal(t, "not a dir", string(got))
+}
+
+// A directory sync failure after the rename leaves the new binary in place, so
+// the --daemon-bin install warns instead of failing (and its rollback deleting it).
+func TestInstallDaemonBinaryStep_SyncFailureWarnsWithTheBinaryInPlace(t *testing.T) {
+	if os.Geteuid() != 0 {
+		t.Skip("the step chowns the bin directory to root")
+	}
+	dir := t.TempDir()
+	src := filepath.Join(dir, "daemon-new")
+	require.NoError(t, os.WriteFile(src, []byte("#!/bin/sh\necho '{\"version\":\"0.0.0\",\"commit\":\"uat\"}'\n"), 0o755))
+	paths := models.WeaverPaths{BinDir: filepath.Join(dir, "bin")}
+	synced := failDirSyncs(t, paths.BinDir)
+
+	step, err := InstallDaemonBinaryStep(DaemonBinarySource{BinPath: src}, paths).Build()
+	require.NoError(t, err)
+	report := step.Execute(context.Background())
+
+	require.NoError(t, report.Error)
+	require.Equal(t, []string{paths.BinDir}, *synced)
+	got, err := os.ReadFile(filepath.Join(paths.BinDir, software.DaemonBinaryName))
+	require.NoError(t, err)
+	require.Contains(t, string(got), "0.0.0")
+	require.Equal(t,
+		"solo-provisioner-daemon was installed in "+paths.BinDir+" but not synced to disk; see the log for the error. Check the disk (dmesg | tail), then re-run 'sudo solo-provisioner install'.",
+		report.Metadata[models.ReportMetaWarning])
 }

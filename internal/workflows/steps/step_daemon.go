@@ -6,7 +6,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"io"
 	"net"
 	"net/http"
 	"os"
@@ -25,6 +24,7 @@ import (
 	"github.com/hashgraph/solo-weaver/internal/network/policy"
 	"github.com/hashgraph/solo-weaver/internal/templates"
 	"github.com/hashgraph/solo-weaver/internal/workflows/notify"
+	"github.com/hashgraph/solo-weaver/pkg/fsx"
 	"github.com/hashgraph/solo-weaver/pkg/models"
 	pkgos "github.com/hashgraph/solo-weaver/pkg/os"
 	"github.com/hashgraph/solo-weaver/pkg/reasons"
@@ -79,9 +79,8 @@ func InstallDaemonBinaryStep(src DaemonBinarySource, paths models.WeaverPaths) *
 
 	return automa.NewStepBuilder().WithId("install-daemon-binary").
 		WithExecute(func(ctx context.Context, stp automa.Step) *automa.Report {
-			// Refuse to overwrite a running daemon binary — copyBinaryFile uses
-			// O_TRUNC which fails with "text file busy" on an active executable.
-			// The operator must stop the service before installing a new binary.
+			// Refuse to replace a running daemon binary: the copy would succeed, but
+			// the running daemon would keep the old binary until it restarts.
 			if running, _ := pkgos.IsServiceRunning(ctx, daemonServiceName); running {
 				return automa.StepFailureReport(stp.Id(),
 					automa.WithError(errorx.IllegalState.New(
@@ -200,8 +199,7 @@ func InstallDaemonBinaryStep(src DaemonBinarySource, paths models.WeaverPaths) *
 			}
 
 			// The resolved source can already BE the installed binary, so there is
-			// nothing to install — and copyBinaryFile opens the destination O_TRUNC,
-			// which would erase it. This precedes the --version probe below: the probe
+			// nothing to install. This precedes the --version probe below: the probe
 			// guards a binary that is about to replace a working one, and this binary
 			// already cleared it when it was installed.
 			if sameFile(src.BinPath, dstPath) {
@@ -212,7 +210,7 @@ func InstallDaemonBinaryStep(src DaemonBinarySource, paths models.WeaverPaths) *
 			}
 
 			// TOCTOU note: the checksum above (when supplied) verifies src.BinPath,
-			// then this exec and the copyBinaryFile below independently re-open the
+			// then this exec and the installBinary below independently re-open the
 			// same path — a swap between verify and use is theoretically possible.
 			// Accepted: the path is an operator-supplied local file on a root-gated
 			// install command (see DaemonBinarySource doc), so an attacker able to
@@ -248,20 +246,26 @@ func InstallDaemonBinaryStep(src DaemonBinarySource, paths models.WeaverPaths) *
 				Str("commit", vout.Commit).
 				Msg("Daemon binary platform verified")
 
-			if err := copyBinaryFile(src.BinPath, dstPath); err != nil {
-				return automa.StepFailureReport(stp.Id(),
-					automa.WithError(errorx.InternalError.Wrap(err, "failed to install daemon binary to %s", dstPath).
-						WithProperty(models.ErrPropertyResolution, []string{
-							"Check available disk space: df -h " + paths.BinDir,
-							"Ensure the target directory is writable: ls -la " + paths.BinDir,
-						})))
+			var warnings []string
+			if err := installBinary(src.BinPath, dstPath); err != nil {
+				if !errorx.IsOfType(err, fsx.FileSyncError) {
+					return automa.StepFailureReport(stp.Id(),
+						automa.WithError(errorx.InternalError.Wrap(err, "failed to install daemon binary to %s", dstPath).
+							WithProperty(models.ErrPropertyResolution, []string{
+								"Check available disk space: df -h " + paths.BinDir,
+								"Ensure the target directory is writable: ls -la " + paths.BinDir,
+							})))
+				}
+				logx.As().Warn().Err(err).Str("dst", dstPath).
+					Msg("Installed the solo-provisioner-daemon binary, but could not sync it to disk")
+				warnings = append(warnings, notSyncedWarning(software.DaemonBinaryName, paths.BinDir))
 			}
 
 			logx.As().Info().
 				Str("src", src.BinPath).
 				Str("dst", dstPath).
 				Msg("Daemon binary installed")
-			return automa.StepSuccessReport(stp.Id())
+			return automa.StepSuccessReport(stp.Id(), warningMetadata(warnings))
 		}).
 		WithPrepare(func(ctx context.Context, stp automa.Step) (context.Context, error) {
 			if src.BinPath == "" {
@@ -284,8 +288,7 @@ func InstallDaemonBinaryStep(src DaemonBinarySource, paths models.WeaverPaths) *
 }
 
 // sameFile reports whether src and dst name the same file on disk, resolving
-// symlinks and hard links. Copying a file onto itself with copyBinaryFile
-// truncates it to zero bytes, so callers must check this first.
+// symlinks and hard links.
 func sameFile(src, dst string) bool {
 	srcInfo, err := os.Stat(src)
 	if err != nil {
@@ -298,83 +301,16 @@ func sameFile(src, dst string) bool {
 	return os.SameFile(srcInfo, dstInfo)
 }
 
-// copyBinaryAtomic installs src at dst by copying into a temp file alongside dst
-// and renaming it into place, so dst is either the old binary or the complete new
-// one — never a half-written file. A copy that fails partway (disk full, signal)
-// leaves the existing dst untouched.
-//
-// Prefer this over copyBinaryFile whenever a valid binary may already exist at dst
-// and the caller cannot surface a partial-write failure to the operator.
-//
-// Renaming over a running executable succeeds on Linux: the running process keeps
-// its own inode, so it is unaffected and picks up the new binary only when it next
-// restarts. Callers that need the running process to match dst must restart it.
-//
-// dst's directory is fsynced after the rename. A FileSyncError means dst is in
-// place but may not survive a power cut; any other error leaves dst unchanged.
-func copyBinaryAtomic(src, dst string) error {
-	dstDir := filepath.Dir(dst)
-	if err := os.MkdirAll(dstDir, 0o755); err != nil {
+// installBinary installs src at dst as an executable, creating dst's directory.
+// The copy is renamed into place, so dst is either the old binary or the whole
+// new one, and a running dst does not block it. A FileSyncError means dst is in
+// place but its directory may not survive a power cut; any other error leaves
+// dst unchanged.
+func installBinary(src, dst string) error {
+	if err := os.MkdirAll(filepath.Dir(dst), models.DefaultDirOrExecPerm); err != nil {
 		return err
 	}
-
-	in, err := os.Open(src) //nolint:gosec
-	if err != nil {
-		return err
-	}
-	defer func() { _ = in.Close() }()
-
-	// The temp file must live in dst's directory so the rename is a same-filesystem
-	// move, which is what makes it atomic.
-	tmp, err := os.CreateTemp(dstDir, filepath.Base(dst)+".tmp.*")
-	if err != nil {
-		return err
-	}
-	tmpPath := tmp.Name()
-
-	if _, err := io.Copy(tmp, in); err != nil {
-		_ = tmp.Close()
-		_ = os.Remove(tmpPath)
-		return err
-	}
-	if err := tmp.Sync(); err != nil {
-		_ = tmp.Close()
-		_ = os.Remove(tmpPath)
-		return err
-	}
-	if err := tmp.Close(); err != nil {
-		_ = os.Remove(tmpPath)
-		return err
-	}
-	if err := os.Chmod(tmpPath, 0o755); err != nil {
-		_ = os.Remove(tmpPath)
-		return err
-	}
-	if err := os.Rename(tmpPath, dst); err != nil {
-		_ = os.Remove(tmpPath)
-		return err
-	}
-	return syncDir(dstDir)
-}
-
-// copyBinaryFile copies src to dst with executable permissions (0755).
-func copyBinaryFile(src, dst string) error {
-	in, err := os.Open(src) //nolint:gosec
-	if err != nil {
-		return err
-	}
-	defer in.Close()
-
-	out, err := os.OpenFile(dst, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o755)
-	if err != nil {
-		return err
-	}
-	defer out.Close()
-
-	if _, err := io.Copy(out, in); err != nil {
-		return err
-	}
-	return out.Sync()
+	return atomicCopyFile(src, dst, models.DefaultDirOrExecPerm)
 }
 
 // daemonServiceTemplateData is the rendering context for the daemon service unit template.

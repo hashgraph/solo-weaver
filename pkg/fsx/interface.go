@@ -104,6 +104,12 @@ type Manager interface {
 	// path but may not survive a power cut; any other error leaves path unchanged.
 	AtomicWriteFile(path string, payload []byte, perm fs.FileMode) error
 
+	// AtomicCopyFile installs a copy of src at dst through a temp file in dst's
+	// directory and a rename, with AtomicWriteFile's guarantees. It works while dst
+	// is a running executable. dst's directory must exist; a symlink at dst is
+	// replaced, not followed; temp files a killed earlier copy left are removed.
+	AtomicCopyFile(src, dst string, perm fs.FileMode) error
+
 	// AppendToFile appends payload to a file. If the file does not exist, it will be created.
 	// The file and then its directory are fsynced after the write. A FileSyncError
 	// means payload was appended but may not survive a power cut.

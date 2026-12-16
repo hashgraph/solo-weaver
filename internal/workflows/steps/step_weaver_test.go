@@ -53,13 +53,20 @@ func TestUninstallWeaver_RemovesExecutable(t *testing.T) {
 }
 
 // failDirSyncs replaces syncDir with one that records each directory it is asked
-// to sync and fails for the directories in failFor. Tests that call it must not
-// run in parallel.
+// to sync and fails for the directories in failFor. atomicCopyFile syncs dst's
+// directory inside fsx, so it is replaced too, to go through the fake after the
+// real copy. Tests that call it must not run in parallel.
 func failDirSyncs(t *testing.T, failFor ...string) *[]string {
 	t.Helper()
 	synced := &[]string{}
-	orig := syncDir
-	t.Cleanup(func() { syncDir = orig })
+	orig, origCopy := syncDir, atomicCopyFile
+	t.Cleanup(func() { syncDir, atomicCopyFile = orig, origCopy })
+	atomicCopyFile = func(src, dst string, perm os.FileMode) error {
+		if err := fsx.AtomicCopyFile(src, dst, perm); err != nil {
+			return err
+		}
+		return syncDir(filepath.Dir(dst))
+	}
 	syncDir = func(dir string) error {
 		*synced = append(*synced, dir)
 		if slices.Contains(failFor, dir) {
