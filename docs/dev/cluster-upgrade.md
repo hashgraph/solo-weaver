@@ -2,7 +2,9 @@
 
 How `kube cluster upgrade` moves a single-node cluster to the Kubernetes and Cilium versions this binary
 installs: how the plan is built, what each step (a *hop*) does, and what it records. The command's flags
-and output are in [the command guide](../commands/README.md#upgrade-experimental).
+and output are in [the command guide](../commands/README.md#upgrade-experimental). What to expect on the
+node, and what to do when a step fails or a run is killed, is in the
+[cluster upgrade runbook](../cluster-upgrade-runbook.md).
 
 The code is in `internal/bll/clusterupgrade` (plan and executors), `internal/workflows/cluster_upgrade.go`
 (one workflow per hop kind) and `internal/workflows/steps` (the steps).
@@ -379,20 +381,22 @@ release left failed blocks the next plan (`release-not-deployed`) until it is ro
 The upgrade runs in place, one hop at a time. The cluster is not shut down and the node is not drained:
 on one node there is nowhere to move pods. So a pod that a hop restarts is down until it runs again.
 
-| Hop | What restarts | Seen in the full-ladder UAT |
-|---|---|---|
-| Kubernetes, to a new minor (1.33 → 1.34) | **Every pod on the node, the block node included.** kubeadm restarts the control plane. Then cri-o starts on a new minor and removes every pod, and the kubelet creates them again. | Starting cri-o and the kubelet took 7.5 minutes |
-| Kubernetes, patch (1.33.4 → 1.33.13) | The control-plane pods, one at a time, so the API server is down for short spells. cri-o and the kubelet restart, but running containers keep running. | From stopping cri-o and the kubelet to a healthy node: about 20 seconds |
-| Cilium | The Cilium agent and operator. Traffic keeps flowing while the agent restarts, because the datapath stays loaded; a pod that starts meanwhile waits for the agent. | |
-| Structural, Charts | The chart's own pods. A node-exporter swap has no node metrics between its uninstall and its install. | |
+| Hop | What restarts |
+|---|---|
+| Kubernetes, to a new minor (1.33 → 1.34) | **Every pod on the node, the block node included.** kubeadm restarts the control plane. Then cri-o starts on a new minor and removes every pod, and the kubelet creates them again. |
+| Kubernetes, patch (1.33.4 → 1.33.13) | The control-plane pods, one at a time, so the API server is down for short spells. cri-o and the kubelet restart, but running containers keep running. |
+| Cilium | The Cilium agent and operator. Traffic keeps flowing while the agent restarts, because the datapath stays loaded; a pod that starts meanwhile waits for the agent. |
+| Structural, Charts | The chart's own pods. A node-exporter swap has no node metrics between its uninstall and its install. |
+
+How long each kind of hop takes, and how long the block node and the API server are unreachable, is
+measured in the [runbook](../cluster-upgrade-runbook.md#what-each-step-does-to-the-node).
 
 cri-o removes the pods because of its version file (`crio.version_file`, set in
 `pkg/software/crio_installer.go`). When cri-o starts and the file names another minor version, cri-o takes
 it as an upgrade and removes every pod sandbox. The kubelet then creates every pod again, the static
 control-plane pods included.
 
-A walk from Kubernetes 1.33 to 1.36 has three minor hops, so the block node restarts three times. Plan a
-maintenance window for the whole walk.
+A walk from Kubernetes 1.33 to 1.36 has three minor hops, so the block node restarts three times.
 
 ## The command
 
@@ -457,3 +461,4 @@ A run that applies hops handles Ctrl-C and signals itself. `--plan` and `--dry-r
 - On a VM, as root, against the live cluster (`require_cluster` tag): `TestWithCluster_ApplyNextHop` runs
   the engine (one hop, or every hop with `HOP_ALL=1`); `TestWithCluster_ApplyCiliumHop`,
   `TestWithCluster_ApplyKubernetesHop` and `TestWithCluster_ApplyStructuralHop` run one executor.
+- Scenarios on VMs, from a cluster an older release installed: [cluster-upgrade-uat.md](cluster-upgrade-uat.md).
