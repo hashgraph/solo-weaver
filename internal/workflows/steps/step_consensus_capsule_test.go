@@ -45,10 +45,10 @@ type fakeCapsuleClient struct {
 	storageClasses []unstructured.Unstructured
 	scListErr      error
 	scListCalls    int
-	// objects answers GetResource; getFn, when set, overrides it per call.
-	objects  map[string]*unstructured.Unstructured
-	getFn    func(name string) (*unstructured.Unstructured, bool, error)
-	getCalls int
+	// resources answers GetResource; getFn, when set, overrides it per call.
+	resources map[string]*unstructured.Unstructured
+	getFn     func(name string) (*unstructured.Unstructured, bool, error)
+	getCalls  int
 }
 
 func (f *fakeCapsuleClient) ResourceExists(_ context.Context, _, _, _, name string) (bool, error) {
@@ -100,7 +100,7 @@ func (f *fakeCapsuleClient) GetResource(_ context.Context, _, _, _, name string)
 	if f.getFn != nil {
 		return f.getFn(name)
 	}
-	obj, ok := f.objects[name]
+	obj, ok := f.resources[name]
 	return obj, ok, nil
 }
 
