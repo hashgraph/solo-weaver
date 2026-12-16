@@ -176,7 +176,7 @@ func operatorCan(ctx context.Context, kc *kube.Client, verb, resource, namespace
 }
 
 // reconcileTestInputs is a minimal node: emptyDir volumes, no key secrets, and
-// placeholder configs that pass the operator content checks (JSON or properties).
+// placeholder configs that pass the operator content checks (XML, JSON or properties).
 // The pod need not start; the test only waits for the reconcile.
 func reconcileTestInputs() models.ConsensusNodeInputs {
 	const props = "# solo-weaver reconcile test\n"
@@ -192,7 +192,7 @@ func reconcileTestInputs() models.ConsensusNodeInputs {
 		ConsensusImageRepo:          "gcr.io/hedera-registry/consensus-node",
 		ConsensusImageTag:           "v0.74.2",
 		ImagePinned:                 true,
-		ConfigLog4j2:                props,
+		ConfigLog4j2:                "<Configuration/>",
 		ConfigSettings:              props,
 		ConfigAppProperties:         props,
 		ConfigAppOverrideProperties: props,
