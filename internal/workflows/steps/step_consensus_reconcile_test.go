@@ -50,7 +50,7 @@ func runReconcileWait(t *testing.T, fake *fakeCapsuleClient, timeout time.Durati
 }
 
 func TestWaitCapsuleReconciled_ReconciledByObservedGeneration(t *testing.T) {
-	fake := &fakeCapsuleClient{objects: map[string]*unstructured.Unstructured{
+	fake := &fakeCapsuleClient{resources: map[string]*unstructured.Unstructured{
 		reconcileCapsuleName: genCapsule(reconcileCapsuleName, 2, 2, "Pending"),
 	}}
 	rpt := runReconcileWait(t, fake, time.Second)
@@ -74,7 +74,7 @@ func TestWaitCapsuleReconciled_WaitsUntilTheOperatorCatchesUp(t *testing.T) {
 
 // A --force reinstall keeps the phase of the old generation; it must not pass.
 func TestWaitCapsuleReconciled_OldPhaseWithNewGenerationIsNotSuccess(t *testing.T) {
-	fake := &fakeCapsuleClient{objects: map[string]*unstructured.Unstructured{
+	fake := &fakeCapsuleClient{resources: map[string]*unstructured.Unstructured{
 		reconcileCapsuleName: genCapsule(reconcileCapsuleName, 3, 2, "Active"),
 	}}
 	rpt := runReconcileWait(t, fake, 20*time.Millisecond)
@@ -85,7 +85,7 @@ func TestWaitCapsuleReconciled_OldPhaseWithNewGenerationIsNotSuccess(t *testing.
 
 // The RBAC gap of #1526: the operator never writes status.
 func TestWaitCapsuleReconciled_NoStatusTimesOut(t *testing.T) {
-	fake := &fakeCapsuleClient{objects: map[string]*unstructured.Unstructured{
+	fake := &fakeCapsuleClient{resources: map[string]*unstructured.Unstructured{
 		reconcileCapsuleName: genCapsule(reconcileCapsuleName, 1, -1, ""),
 	}}
 	rpt := runReconcileWait(t, fake, 10*time.Millisecond)
@@ -101,7 +101,7 @@ func TestWaitCapsuleReconciled_TimeoutShowsFalseConditions(t *testing.T) {
 		map[string]any{"type": "ApplicationPropertiesReady", "status": "False", "reason": "ConfigMapNotFound",
 			"message": `referenced config "app-props" has no ConfigMap "app-props" yet`},
 	}
-	fake := &fakeCapsuleClient{objects: map[string]*unstructured.Unstructured{reconcileCapsuleName: obj}}
+	fake := &fakeCapsuleClient{resources: map[string]*unstructured.Unstructured{reconcileCapsuleName: obj}}
 	rpt := runReconcileWait(t, fake, 10*time.Millisecond)
 	require.Equal(t, automa.StatusFailed, rpt.Status)
 	msg := rpt.Error.Error()
@@ -197,8 +197,8 @@ func TestWaitCapsuleReconciled_OnlyTheLastReadExplainsTheTimeout(t *testing.T) {
 
 func TestReportConsensusCapsuleStatus_UnreconciledIsNotPending(t *testing.T) {
 	fake := &fakeCapsuleClient{
-		existing: map[string]string{reconcileCapsuleName: ""},
-		objects:  map[string]*unstructured.Unstructured{reconcileCapsuleName: genCapsule(reconcileCapsuleName, 2, 1, "")},
+		existing:  map[string]string{reconcileCapsuleName: ""},
+		resources: map[string]*unstructured.Unstructured{reconcileCapsuleName: genCapsule(reconcileCapsuleName, 2, 1, "")},
 	}
 	details := captureStepDetails(t)
 	rpt := runReport(t, fake)
@@ -213,8 +213,8 @@ func TestReportConsensusCapsuleStatus_UnreconciledIsNotPending(t *testing.T) {
 
 func TestReportConsensusCapsuleStatus_ReconciledKeepsThePhase(t *testing.T) {
 	fake := &fakeCapsuleClient{
-		existing: map[string]string{reconcileCapsuleName: ""},
-		objects:  map[string]*unstructured.Unstructured{reconcileCapsuleName: genCapsule(reconcileCapsuleName, 2, 2, "")},
+		existing:  map[string]string{reconcileCapsuleName: ""},
+		resources: map[string]*unstructured.Unstructured{reconcileCapsuleName: genCapsule(reconcileCapsuleName, 2, 2, "")},
 	}
 	rpt := runReport(t, fake)
 	require.Equal(t, automa.StatusSuccess, rpt.Status)
