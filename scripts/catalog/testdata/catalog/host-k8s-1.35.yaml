@@ -1,0 +1,64 @@
+# SPDX-License-Identifier: Apache-2.0
+
+kubernetes:
+
+- minor: '1.35'
+  charts: {}
+
+host:
+
+- name: cri-o
+  versions:
+    1.35.2:
+      archives:
+        - name: 'cri-o.{{.ARCH}}.v{{.VERSION}}.tar.gz'
+          url: 'https://storage.googleapis.com/cri-o/artifacts/cri-o.{{.ARCH}}.v{{.VERSION}}.tar.gz'
+          linux:
+            amd64:
+              algorithm: 'sha256'
+              checksum: 'crio-archive-1.35.2'
+      binaries:
+        - name: 'cri-o/bin/crio'
+          archive: 'cri-o.{{.ARCH}}.v{{.VERSION}}.tar.gz'
+          linux:
+            amd64:
+              algorithm: 'sha256'
+              checksum: 'crio-1.35.2'
+
+- name: kubelet
+  versions:
+    1.35.1:
+      binaries:
+        - name: 'kubelet'
+          url: 'https://dl.k8s.io/release/v{{.VERSION}}/bin/{{.OS}}/{{.ARCH}}/kubelet'
+          linux:
+            amd64:
+              algorithm: 'sha512'
+              checksum: 'kubelet-1.35.1'
+      configs:
+        - name: 'kubelet.service'
+          url: 'https://raw.githubusercontent.com/kubernetes/release/v0.18.0/cmd/krel/templates/latest/kubelet/kubelet.service'
+          algorithm: 'sha512'
+          checksum: 'kubelet-service'
+
+- name: kubeadm
+  versions:
+    1.35.1:
+      binaries:
+        - name: 'kubeadm'
+          url: 'https://dl.k8s.io/release/v{{.VERSION}}/bin/{{.OS}}/{{.ARCH}}/kubeadm'
+          linux:
+            amd64:
+              algorithm: 'sha512'
+              checksum: 'kubeadm-1.35.1'
+
+- name: kubectl
+  versions:
+    1.35.1:
+      binaries:
+        - name: 'kubectl'
+          url: 'https://dl.k8s.io/release/v{{.VERSION}}/bin/{{.OS}}/{{.ARCH}}/kubectl'
+          linux:
+            amd64:
+              algorithm: 'sha512'
+              checksum: 'kubectl-1.35.1'

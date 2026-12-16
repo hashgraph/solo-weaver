@@ -21,6 +21,29 @@ The file format and the rules the loader checks are in
   runs it. `pkg/software/catalog_history_test.go` lists the versions that must
   stay.
 
+## Checking the catalog
+
+Run this after any change to the catalog files:
+
+```bash
+task catalog:check
+```
+
+It reads the files on disk and changes nothing. It fails on:
+
+- anything the catalog loader rejects, such as a minor with a `kubelet` version
+  but no `kubernetes:` entry, or an empty chart checksum;
+- an empty or missing host checksum, or a host algorithm other than `md5`,
+  `sha256` or `sha512`;
+- a `kubeadm` or `kubectl` version list or default that differs from
+  `kubelet`'s;
+- a `kubelet` minor with no `cri-o` version, or a `cri-o` default on another
+  minor than the `kubelet` default;
+- an upgrade step between two catalog minors that no Cilium version covers,
+  including steps above the default minor.
+
+PR Checks runs it when `pkg/software/`, the upgrade planner or the tool changes.
+
 ## Finding a minor's chart minimums
 
 Check every chart in `cluster.yaml` against the new minor. Cilium, in

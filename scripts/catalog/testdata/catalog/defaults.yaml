@@ -1,0 +1,11 @@
+# SPDX-License-Identifier: Apache-2.0
+
+host:
+  cri-o: "1.35.2"
+  kubelet: "1.35.1"
+  kubeadm: "1.35.1"
+  kubectl: "1.35.1"
+
+cluster:
+  cilium: "1.20.2"
+  metallb: "0.16.1"

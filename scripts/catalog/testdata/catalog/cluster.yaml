@@ -1,0 +1,17 @@
+# SPDX-License-Identifier: Apache-2.0
+
+cluster:
+
+- name: metallb
+  type: classic
+  repo: 'https://metallb.github.io/metallb'
+  chart: 'metallb/metallb'
+  namespace: 'metallb-system'
+  release: 'metallb'
+  versions:
+    0.15.2:
+      algorithm: 'sha256'
+      checksum: 'm1'
+    0.16.1:
+      algorithm: 'sha256'
+      checksum: 'm2'

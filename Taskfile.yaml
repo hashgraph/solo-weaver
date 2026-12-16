@@ -187,6 +187,11 @@ tasks:
     cmds:
       - "go run ./scripts/host-checksums {{.CLI_ARGS}}"
 
+  catalog:check:
+    desc: "Check the catalog files in pkg/software/catalog/ for missed update steps: the loader's rules, empty host checksums, kubeadm/kubectl/cri-o versions that do not match kubelet, and an upgrade step no Cilium version covers. Changes nothing. Runs in CI when the catalog changes. See docs/dev/catalog-updates.md."
+    cmds:
+      - "go run ./scripts/catalog check {{.CLI_ARGS}}"
+
   bump:solo-operator:
     desc: "Bump solo-operator to VERSION in ONE command: the Go API module (go.mod + vendor, the CRD types), the SOLO_OPERATOR_VERSION constant (single source of truth for the chart + operator image + UC sidecar), and the catalog checksum — then it re-compiles and verifies the invariants. Host-only; needs 'helm' on PATH (the module and the ghcr chart are public; GITHUB_USER/GITHUB_ACCESS_TOKEN from the root .env are optional and used only when both are set). A breaking CRD change in the new version surfaces here as a compile error — fix the code and re-run. After it succeeds, run 'task vm:sync' to push vendor/ into the VM. Accepts 0.6.1 or v0.6.1."
     cmds:
