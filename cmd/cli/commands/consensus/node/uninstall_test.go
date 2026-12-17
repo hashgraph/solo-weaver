@@ -6,6 +6,7 @@ package node
 
 import (
 	"context"
+	"path/filepath"
 	"testing"
 
 	"github.com/automa-saga/errx"
@@ -100,6 +101,9 @@ func TestUninstallCmd_JSONOnATerminalWithoutForceIsRefused(t *testing.T) {
 		uninstallCmd.Flags().VisitAll(func(f *pflag.Flag) { f.Changed = false })
 	})
 	t.Cleanup(models.SetPaths(t.TempDir()))
+	// No cluster to reach, so a broken guard cannot use the developer's kubeconfig.
+	t.Setenv("KUBERNETES_SERVICE_HOST", "")
+	t.Setenv("KUBECONFIG", filepath.Join(t.TempDir(), "no-kubeconfig"))
 	common.OutputFormat, ui.NonInteractive = "json", true
 	prompt.StdinIsTerminal = func() bool { return true }
 
