@@ -4,6 +4,7 @@ package clusterupgrade
 
 import (
 	"context"
+	"fmt"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -18,6 +19,7 @@ import (
 	"github.com/hashgraph/solo-weaver/internal/kube"
 	"github.com/hashgraph/solo-weaver/internal/rsl"
 	"github.com/hashgraph/solo-weaver/internal/state"
+	"github.com/hashgraph/solo-weaver/internal/workflows/notify"
 	"github.com/hashgraph/solo-weaver/internal/workflows/steps"
 	"github.com/hashgraph/solo-weaver/pkg/models"
 	"github.com/hashgraph/solo-weaver/pkg/reasons"
@@ -171,12 +173,13 @@ func hopRecord(src LiveSources, ids []state.ComponentID, patch func(*state.State
 	}
 }
 
-// runHop runs wb as one hop through run: the hop's steps, a check that the node
+// runHop runs wb as hop through run: the hop's steps, a check that the node
 // is ready, a wait until the cluster is fully readable, then RecordState with
-// write. When the hop fails, afterFailure, if set, records what the hop may
-// have changed before it failed. One upgrade entry with inputs and the files
-// written is appended once the workflow has run.
-func runHop(ctx context.Context, src LiveSources, run WorkflowRunner, inputs map[string]string,
+// write. The run is one progress phase named by hopTitle, so the hop stays on
+// screen after it ends. When the hop fails, afterFailure, if set, records what
+// the hop may have changed before it failed. One upgrade entry with inputs and
+// the files written is appended once the workflow has run.
+func runHop(ctx context.Context, src LiveSources, run WorkflowRunner, hop Hop, inputs map[string]string,
 	wb *automa.WorkflowBuilder, write, afterFailure recordFunc) error {
 	intent := models.Intent{Action: models.ActionUpgrade, Target: models.TargetCluster}
 	return run(ctx, func() (*automa.Report, error) {
@@ -188,7 +191,16 @@ func runHop(ctx context.Context, src LiveSources, run WorkflowRunner, inputs map
 		if err != nil {
 			return nil, errx.Decorate(errorx.InternalError.Wrap(err, "failed to build the hop workflow"), reasons.Internal)
 		}
+		// Notified here, not through the builder's callbacks: WithOnFailure
+		// replaces the hop's own failure handler.
+		title := hopTitle(hop)
+		notify.As().PhaseStart(ctx, wf, "%s", title)
 		report := wf.Execute(ctx)
+		if report.Status == automa.StatusFailed {
+			notify.As().PhaseFailure(ctx, wf, report, "%s", title)
+		} else {
+			notify.As().PhaseCompletion(ctx, wf, report, "%s", title)
+		}
 		entry := steps.WorkflowEntry(ctx, intent, inputs, report)
 		if afterFailure != nil && steps.OutcomeOf(report) == state.OutcomeFailed {
 			recordAfterFailure(ctx, afterFailure, &entry, report)
@@ -196,6 +208,20 @@ func runHop(ctx context.Context, src LiveSources, run WorkflowRunner, inputs map
 		steps.RecordEntry(src.State, entry, report)
 		return report, nil
 	})
+}
+
+// hopTitle names hop in the progress output, as the run's summary does. A
+// charts hop with several charts is named by their count: the TUI cuts a line
+// at the terminal width, and the bar and duration follow the title.
+func hopTitle(hop Hop) string {
+	name := hop.Describe()
+	if hop.Kind == KindCharts && len(hop.Charts) == 1 {
+		c := hop.Charts[0]
+		name = "chart " + c.Chart + " " + c.From + " -> " + c.To
+	} else if hop.Kind == KindCharts {
+		name = fmt.Sprintf("%d charts", len(hop.Charts))
+	}
+	return "Upgrade " + name + " (" + string(hop.Step) + ")"
 }
 
 // recordAfterFailure runs write after a failed hop and names the files it

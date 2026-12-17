@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/automa-saga/automa"
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -70,4 +71,28 @@ func TestModel_ShowsTheLatestInterrupt(t *testing.T) {
 	view := m.View()
 	assert.Contains(t, view, "stopping now")
 	assert.NotContains(t, view, "finishing the step")
+}
+
+// A command that runs its workflow as one named phase, such as a cluster
+// upgrade hop, leaves the phase's name and duration in the final view.
+func TestModel_FinishedPhaseStaysInTheFinalView(t *testing.T) {
+	orig := VerboseLevel
+	t.Cleanup(func() { VerboseLevel = orig })
+	VerboseLevel = 0
+
+	var m tea.Model = NewModel()
+	for _, msg := range []tea.Msg{
+		PhaseStartedMsg{ID: "kubernetes-hop", Name: "Upgrade kubernetes 1.33.13 -> 1.34.13 (minor)"},
+		StepStartedMsg{ID: "record-state", Name: "Recording state"},
+		StepDoneMsg{ID: "record-state", Name: "Recording state", Status: automa.StatusSuccess, Duration: time.Second},
+		PhaseDoneMsg{ID: "kubernetes-hop", Status: automa.StatusSuccess, Duration: 527 * time.Second},
+		WorkflowDoneMsg{},
+	} {
+		m, _ = m.Update(msg)
+	}
+
+	view := m.View()
+	assert.Contains(t, view, "Upgrade kubernetes 1.33.13 -> 1.34.13 (minor)")
+	assert.Contains(t, view, "(8m47s)")
+	assert.NotContains(t, view, "Recording state", "a finished phase folds its steps")
 }

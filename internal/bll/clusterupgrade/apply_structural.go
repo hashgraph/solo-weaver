@@ -121,5 +121,5 @@ func ApplyStructuralHop(ctx context.Context, src LiveSources, locks *state.HeldL
 	inputs := map[string]string{inputComponent: hop.Component, inputStep: string(hop.Step), inputFrom: hop.From, inputTo: hop.To}
 	logx.As().Info().Str("component", hop.Component).Str("step", string(hop.Step)).Str("from", hop.From).Str("to", hop.To).
 		Msg("Applying the structural hop")
-	return runHop(ctx, src, run, inputs, workflow(), hopRecord(src, []state.ComponentID{state.ComponentCluster}, nil), nil)
+	return runHop(ctx, src, run, hop, inputs, workflow(), hopRecord(src, []state.ComponentID{state.ComponentCluster}, nil), nil)
 }
