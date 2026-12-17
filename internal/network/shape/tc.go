@@ -43,9 +43,11 @@ type TCRunner interface {
 	// <handle>: fq_codel`, the leaf qdisc for a class.
 	QdiscAddFqCodel(ctx context.Context, nic, minor, handle string) error
 
-	// ClassStats runs `tc -s -j class show dev <dev>` and returns each class's
-	// cumulative counters keyed by tc handle (e.g. "1:40"). It is the read
-	// counterpart to the write verbs above, backing `network shape watch`.
+	// ClassStats runs `tc -s -j class show dev <dev>` and returns each HTB
+	// class's cumulative counters keyed by tc handle (e.g. "1:40"). iproute2
+	// before 6.2.0 prints text for it even with -j; both forms are read. It is
+	// the read counterpart to the write verbs above, backing `network shape
+	// watch` and the daemon's lane check.
 	ClassStats(ctx context.Context, dev string) (map[string]ClassStat, error)
 
 	// QdiscRootExists reports whether the `root handle 1: htb` qdisc is live on

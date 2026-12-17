@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -164,4 +165,129 @@ func parseFilters(out []byte, parent string) ([]string, error) {
 		}
 	}
 	return descs, nil
+}
+
+// tcClassJSON is the subset of one `tc -s -j class show` entry read here.
+// iproute2 nests a class's counters under "stats".
+type tcClassJSON struct {
+	Kind   string `json:"class"`
+	Handle string `json:"handle"`
+	Stats  *struct {
+		Bytes      uint64 `json:"bytes"`
+		Packets    uint64 `json:"packets"`
+		Drops      uint64 `json:"drops"`
+		Overlimits uint64 `json:"overlimits"`
+	} `json:"stats"`
+}
+
+// tcSentLine is the counters line of a class in tc's text output.
+var tcSentLine = regexp.MustCompile(`^\s*Sent (\d+) bytes (\d+) pkt \(dropped (\d+), overlimits (\d+)`)
+
+// parseClassStats reads the HTB class counters from `tc -s -j class show dev
+// <dev>`, keyed by handle. iproute2 6.2.0 added JSON to `tc class show`; older
+// releases print text even with -j, so the output's first byte picks the form.
+// Child classes of the leaf qdiscs carry no HTB counters and are left out.
+func parseClassStats(out []byte, dev string) (map[string]ClassStat, error) {
+	trimmed := bytes.TrimSpace(out)
+	if len(trimmed) > 0 && trimmed[0] == '[' {
+		return parseClassStatsJSON(trimmed, dev)
+	}
+	return parseClassStatsText(out, dev)
+}
+
+func parseClassStatsJSON(out []byte, dev string) (map[string]ClassStat, error) {
+	var raw []tcClassJSON
+	if err := json.Unmarshal(out, &raw); err != nil {
+		return nil, errorx.ExternalError.Wrap(err, "failed to parse tc class stats JSON for dev %s", dev)
+	}
+	stats := map[string]ClassStat{}
+	for _, c := range raw {
+		if c.Kind != "htb" {
+			continue
+		}
+		if c.Handle == "" || c.Stats == nil {
+			return nil, errorx.ExternalError.New("tc class %q on dev %s has no handle or no counters", c.Handle, dev)
+		}
+		stats[c.Handle] = ClassStat{
+			ClassID:    c.Handle,
+			Bytes:      c.Stats.Bytes,
+			Packets:    c.Stats.Packets,
+			Drops:      c.Stats.Drops,
+			Overlimits: c.Stats.Overlimits,
+		}
+	}
+	return stats, nil
+}
+
+// parseClassStatsText reads tc's text form: each class starts at a column-0
+// `class <kind> <handle>` line, and its `Sent` line follows. An HTB class
+// without one is an error, so a child's line is never taken for its parent's.
+func parseClassStatsText(out []byte, dev string) (map[string]ClassStat, error) {
+	stats := map[string]ClassStat{}
+	sawClass := false
+	pending := "" // the HTB class whose counters line is still to come
+	next := ""    // the line after pending's header, quoted if no counters line follows
+	for line := range strings.Lines(string(out)) {
+		if rest, ok := strings.CutPrefix(line, "class "); ok {
+			if pending != "" {
+				if next == "" {
+					next = firstLine([]byte(line))
+				}
+				return nil, errNoCountersLine(pending, dev, next)
+			}
+			sawClass = true
+			pending, next = "", ""
+			if f := strings.Fields(rest); len(f) >= 2 && f[0] == "htb" {
+				pending = f[1]
+			}
+			continue
+		}
+		if pending != "" && next == "" {
+			next = firstLine([]byte(strings.TrimRight(line, "\n")))
+		}
+		m := tcSentLine.FindStringSubmatch(line)
+		if pending == "" || m == nil {
+			continue
+		}
+		s, err := classStatFromSent(pending, m[1:])
+		if err != nil {
+			return nil, errorx.ExternalError.Wrap(err, "failed to read the counters of tc class %s on dev %s", pending, dev)
+		}
+		stats[pending] = s
+		pending = ""
+	}
+	if pending != "" {
+		return nil, errNoCountersLine(pending, dev, next)
+	}
+	if !sawClass && len(bytes.TrimSpace(out)) > 0 {
+		return nil, errorx.ExternalError.New("tc class show for dev %s printed no class: %q", dev, firstLine(out))
+	}
+	return stats, nil
+}
+
+// classStatFromSent builds a ClassStat from the bytes, packets, dropped and
+// overlimits fields of a `Sent` line.
+func classStatFromSent(handle string, fields []string) (ClassStat, error) {
+	var n [4]uint64
+	for i := range n {
+		v, err := strconv.ParseUint(fields[i], 10, 64)
+		if err != nil {
+			return ClassStat{}, err
+		}
+		n[i] = v
+	}
+	return ClassStat{ClassID: handle, Bytes: n[0], Packets: n[1], Drops: n[2], Overlimits: n[3]}, nil
+}
+
+func errNoCountersLine(handle, dev, next string) error {
+	return errorx.ExternalError.New("tc class %s on dev %s has no counters line; next line: %q", handle, dev, next)
+}
+
+// firstLine returns the first line of out, cut to 120 bytes, for an error message.
+func firstLine(out []byte) string {
+	line, _, _ := bytes.Cut(bytes.TrimSpace(out), []byte("\n"))
+	if len(line) > 120 {
+		line = line[:120]
+	}
+	return string(line)
 }
