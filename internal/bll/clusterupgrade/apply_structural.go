@@ -128,11 +128,11 @@ func ApplyStructuralHop(ctx context.Context, src LiveSources, locks *state.HeldL
 
 // keepStoppedSwap keeps the recorded legacy release of a swap that failed after
 // its uninstall, so the next upgrade still plans the swap. identity is the
-// recorded release's, the one the resolver plans a stopped swap from.
+// recorded release's, as ResumesSwap takes it.
 func keepStoppedSwap(src LiveSources, hop Hop, identity rsl.Identity) func(*state.State) {
 	recorded := src.State.State().ClusterState.Releases[hop.Component]
 	return func(st *state.State) {
-		if hop.Step != StepReplace || recorded.Absent() || identity != rsl.IdentityLegacy ||
+		if !ResumesSwap(hop.Component, identity) || recorded.Absent() ||
 			!st.ClusterState.Releases[hop.Component].Absent() {
 			return
 		}
