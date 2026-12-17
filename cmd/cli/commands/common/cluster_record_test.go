@@ -15,7 +15,9 @@ import (
 
 	"github.com/automa-saga/automa"
 	"github.com/automa-saga/errx"
+	"github.com/hashgraph/solo-weaver/internal/bll/clusterupgrade"
 	"github.com/hashgraph/solo-weaver/internal/reality"
+	"github.com/hashgraph/solo-weaver/internal/rsl"
 	"github.com/hashgraph/solo-weaver/internal/state"
 	"github.com/hashgraph/solo-weaver/internal/ui"
 	"github.com/hashgraph/solo-weaver/internal/workflows/steps"
@@ -609,6 +611,25 @@ func TestRunRecordingCluster_ESORunKeepsAStoppedSwapRecord(t *testing.T) {
 	}
 }
 
+// A recorded old chart that Helm marks uninstalled is not a stopped swap's
+// record: the next upgrade does not resume from it, so the run records the
+// cluster as it finds it.
+func TestRunRecordingCluster_UninstalledLegacyRecordIsNotKept(t *testing.T) {
+	sm, dir := newRecordingManager(t)
+	logs := captureLogs(t)
+	uninstalled := legacyNodeExporter
+	uninstalled.Status = release.StatusUninstalled
+	seedClusterRecord(t, sm, map[string]state.HelmReleaseInfo{"cilium": ciliumRelease, "node-exporter": uninstalled})
+	installed := map[string]state.HelmReleaseInfo{"cilium": ciliumRelease, "external-secrets": esoRelease}
+	useClusterReads(t, liveRead(map[string]state.HelmReleaseInfo{"cilium": ciliumRelease}), liveRead(installed))
+
+	_, err := runRecordingCluster(context.Background(), sm, esoInstall, nil, oneStepWorkflow(false))
+
+	require.NoError(t, err)
+	require.Equal(t, installed, loadClusterRecord(t, dir).Releases)
+	require.Empty(t, logLines(t, logs, keptSwapMessage))
+}
+
 // The kept record is logged by the write that keeps it, also when the check
 // before the run could not read the cluster.
 func TestRunRecordingCluster_KeptSwapRecordIsLoggedAfterAnUnreadCheck(t *testing.T) {
@@ -735,10 +756,10 @@ func TestRunRecordingCluster_ESORunDropsAGoneCatalogChart(t *testing.T) {
 	require.Equal(t, gone, loadClusterRecord(t, dir).Releases)
 }
 
-const keptSwapMessage = "Kept the record of the old node-exporter chart, which is gone; " +
+const keptSwapMessage = "Kept the record of an old chart, which is gone; " +
 	"the next kube cluster upgrade installs the catalog chart"
 
-// Only node-exporter is swapped for another chart, so the removal of another
+// Only a chart a hop replaces has a stopped swap, so the removal of another
 // release recorded under a chart the catalog does not install is reported.
 func TestRunRecordingCluster_RemovedForeignChartIsReported(t *testing.T) {
 	sm, _ := newRecordingManager(t)
@@ -980,4 +1001,19 @@ func TestRunRecordingCluster_UncheckedChangeIsNotLoggedWhenTheRecordFails(t *tes
 	require.NoError(t, err)
 	require.Contains(t, ui.CollectWarnings(report), notRecordedWarning)
 	require.Empty(t, logLines(t, logs, absorbedMessage))
+}
+
+// keepSwapRecords drops a stopped swap's record only once grafana-alloy is
+// gone, which holds for a swapped chart only alloy cluster uninstall removes.
+func TestSwappedChartsAreOwnedByAlloy(t *testing.T) {
+	var swapped []string
+	for target, keys := range ownedReleases {
+		for _, key := range keys {
+			if clusterupgrade.ResumesSwap(key, rsl.IdentityLegacy) {
+				swapped = append(swapped, key)
+				require.Equal(t, models.TargetAlloy, target, "%s is swapped by kube cluster upgrade", key)
+			}
+		}
+	}
+	require.NotEmpty(t, swapped, "no owned chart is swapped; the test checks nothing")
 }

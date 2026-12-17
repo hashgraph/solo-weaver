@@ -12,9 +12,11 @@ import (
 	"github.com/automa-saga/automa"
 	"github.com/automa-saga/errx"
 	"github.com/automa-saga/logx"
+	"github.com/hashgraph/solo-weaver/internal/bll/clusterupgrade"
 	"github.com/hashgraph/solo-weaver/internal/doctor"
 	"github.com/hashgraph/solo-weaver/internal/drift"
 	"github.com/hashgraph/solo-weaver/internal/reality"
+	"github.com/hashgraph/solo-weaver/internal/rsl"
 	"github.com/hashgraph/solo-weaver/internal/state"
 	"github.com/hashgraph/solo-weaver/internal/workflows/steps"
 	"github.com/hashgraph/solo-weaver/pkg/fsx"
@@ -153,8 +155,8 @@ type clusterRead struct {
 }
 
 // recordCluster is the RecordState write of the chart commands: the cluster as
-// the checker reads it, except that the record of a stopped node-exporter swap
-// with none live stays unless drops includes node-exporter (see stoppedSwap). It
+// the checker reads it, except that the record of a stopped chart swap with
+// none live stays unless drops includes its key (see keepSwapRecords). It
 // notes in read that it ran, whether the cluster was
 // read, and whether the record landed. The checker keeps the record when it cannot read the cluster, so
 // an error from it is an internal fault.
@@ -169,7 +171,7 @@ func recordCluster(sm state.Manager, read *clusterRead, drops []string) func(ctx
 		}
 		st := sm.State()
 		if !cs.Unobserved {
-			keepStoppedSwap(&cs, st.ClusterState.Releases, drops)
+			keepSwapRecords(&cs, st.ClusterState.Releases, drops)
 		}
 		read.unread, read.cs = cs.Unobserved, cs
 		st.ClusterState = cs
@@ -229,12 +231,12 @@ func checkReleases(ctx context.Context, sm state.Manager, keys []string) release
 			}
 		}
 	}
-	charts := catalogCharts()
-	logOtherReleases(baseline, live, keys, charts)
+	catalog := catalogReleases()
+	logOtherReleases(baseline, live, keys, catalog)
 	var lines []string
 	var records []state.OwnedDriftRecord
 	for _, c := range drift.Releases(keys...)(baseline, live) {
-		if stoppedSwap(c, recorded[c.Component], charts) {
+		if stoppedSwap(c, recorded[c.Component], catalog) {
 			logx.As().Debug().Str("component", c.Component).Str("chart", recorded[c.Component].ChartName).
 				Msg("Release recorded under a chart the catalog no longer installs is gone; not reported, as a stopped chart swap leaves this")
 			continue
@@ -252,59 +254,63 @@ func checkReleases(ctx context.Context, sm state.Manager, keys []string) release
 	return releaseCheck{lines: lines, records: records, baseline: baseline, unread: cs.Unobserved}
 }
 
-// catalogCharts maps each catalog key to the chart it installs. It is empty when
+// catalogReleases maps each catalog key to its managed release. It is empty when
 // the catalog cannot be read, so no removal is taken for a stopped swap.
-func catalogCharts() map[string]string {
+func catalogReleases() map[string]reality.ManagedRelease {
 	managed, err := reality.ManagedReleases()
 	if err != nil {
 		logx.As().Debug().Err(err).Msg("Could not read the catalog; every removed release is reported")
 		return nil
 	}
-	charts := make(map[string]string, len(managed))
+	catalog := make(map[string]reality.ManagedRelease, len(managed))
 	for _, m := range managed {
-		charts[m.Key] = m.Chart
+		catalog[m.Key] = m
 	}
-	return charts
+	return catalog
 }
 
-// stoppedSwap says whether c is the removal of rec, a node-exporter recorded
-// under a chart other than the one charts names for it. A kube cluster upgrade
-// that stopped between the node-exporter swap's uninstall and install keeps
-// such a record, and the next upgrade finishes the swap. A hand removal of the
-// old chart leaves the same record. No other release is swapped for another
-// chart.
-func stoppedSwap(c drift.Change, rec state.HelmReleaseInfo, charts map[string]string) bool {
-	return c.Removed && swapRecord(c.Component, rec, charts)
+// stoppedSwap says whether c is the removal of rec, the record of a stopped
+// chart swap. A kube cluster upgrade that stopped between a swap's uninstall
+// and install keeps such a record, and the next upgrade finishes the swap. A
+// hand removal of the old chart leaves the same record.
+func stoppedSwap(c drift.Change, rec state.HelmReleaseInfo, catalog map[string]reality.ManagedRelease) bool {
+	return c.Removed && swapRecord(c.Component, rec, catalog)
 }
 
-// swapRecord says whether rec, recorded under key, is a node-exporter recorded
-// under a chart other than the one charts names for it.
-func swapRecord(key string, rec state.HelmReleaseInfo, charts map[string]string) bool {
-	chart, ok := charts[key]
-	return key == software.NodeExporterComponentName && ok && rec.ChartName != "" && rec.ChartName != chart
+// swapRecord says whether rec, recorded under key, is a record the next kube
+// cluster upgrade finishes a stopped swap from (clusterupgrade.ResumesSwap).
+func swapRecord(key string, rec state.HelmReleaseInfo, catalog map[string]reality.ManagedRelease) bool {
+	m, ok := catalog[key]
+	if !ok || rec.Absent() {
+		return false
+	}
+	identity, _ := rsl.IdentityOf(m, rec)
+	return clusterupgrade.ResumesSwap(key, identity)
 }
 
-// keepStoppedSwap puts back into cs each release recorded in recorded that is
+// keepSwapRecords puts back into cs each release recorded in recorded that is
 // a stopped swap's record and none live, so the next kube cluster upgrade
 // still finishes the swap. It drops one that drops includes once grafana-alloy
-// is gone from cs: only alloy cluster uninstall passes node-exporter, and it
-// removes Alloy before node-exporter, so a run that failed while Alloy still
-// runs keeps it. An install keeps it when it leaves no node-exporter live,
-// which only a failed run does. It copies cs.Releases before it changes it,
-// which the checker may share.
-func keepStoppedSwap(cs *state.ClusterState, recorded map[string]state.HelmReleaseInfo, drops []string) {
-	var charts map[string]string
+// is gone from cs: only alloy cluster uninstall passes the key of a swapped
+// chart (node-exporter), and it removes Alloy before it, so a run that failed
+// while Alloy still runs keeps the record. A swapped chart another command
+// owned would need its own rule; TestSwappedChartsAreOwnedByAlloy guards
+// that. An install keeps the record when it leaves the chart not live, which
+// only a failed run does. It copies cs.Releases before it changes it, which
+// the checker may share.
+func keepSwapRecords(cs *state.ClusterState, recorded map[string]state.HelmReleaseInfo, drops []string) {
+	var catalog map[string]reality.ManagedRelease
 	copied := false
 	for key, rec := range recorded {
 		if !cs.Releases[key].Absent() || (slices.Contains(drops, key) && cs.Releases[alloyKey].Absent()) {
 			continue
 		}
-		if charts == nil {
-			if charts = catalogCharts(); charts == nil {
+		if catalog == nil {
+			if catalog = catalogReleases(); catalog == nil {
 				return
 			}
 		}
-		if swapRecord(key, rec, charts) {
+		if swapRecord(key, rec, catalog) {
 			if !copied {
 				cs.Releases, copied = maps.Clone(cs.Releases), true
 				if cs.Releases == nil {
@@ -313,7 +319,7 @@ func keepStoppedSwap(cs *state.ClusterState, recorded map[string]state.HelmRelea
 			}
 			cs.Releases[key] = rec
 			logx.As().Info().Str("component", key).Str("chart", rec.ChartName).
-				Msg("Kept the record of the old node-exporter chart, which is gone; the next kube cluster upgrade installs the catalog chart")
+				Msg("Kept the record of an old chart, which is gone; the next kube cluster upgrade installs the catalog chart")
 		}
 	}
 }
@@ -332,7 +338,7 @@ func logSavedUnchecked(baseline, recorded state.State, keys []string) {
 // logOtherReleases logs a change to a release recorded or found that is not
 // among owned, which the run saves without reporting it. The record of a
 // stopped swap, which the run keeps, is logged at DEBUG only.
-func logOtherReleases(baseline, live state.State, owned []string, charts map[string]string) {
+func logOtherReleases(baseline, live state.State, owned []string, catalog map[string]reality.ManagedRelease) {
 	seen := maps.Clone(baseline.ClusterState.Releases)
 	if seen == nil {
 		seen = map[string]state.HelmReleaseInfo{}
@@ -343,9 +349,9 @@ func logOtherReleases(baseline, live state.State, owned []string, charts map[str
 		if c.Unobserved {
 			continue
 		}
-		if rec := baseline.ClusterState.Releases[c.Component]; stoppedSwap(c, rec, charts) {
+		if rec := baseline.ClusterState.Releases[c.Component]; stoppedSwap(c, rec, catalog) {
 			logx.As().Debug().Str("component", c.Component).Str("chart", rec.ChartName).
-				Msg("Old node-exporter chart recorded and gone; the run keeps its record")
+				Msg("Old chart recorded and gone; the run keeps its record")
 			continue
 		}
 		logx.As().Info().Str("component", c.Component).Str("field", c.Field).Str("persisted", c.Persisted).

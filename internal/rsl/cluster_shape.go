@@ -129,12 +129,12 @@ func ResolveClusterShape(live state.State, recorded *state.State, managed []real
 
 		chart := ChartShape{Recorded: recRel.ChartVersion, Changed: changed, Missing: !inLive, Status: cs.Releases[m.Key].Status}
 		if inRec {
-			chart.RecordedIdentity, _ = identityOf(m, recRel)
+			chart.RecordedIdentity, _ = IdentityOf(m, recRel)
 		}
 		if inLive {
 			chart.Live = liveRel.ChartVersion
 			chart.ChartName = liveRel.ChartName
-			chart.Identity, chart.Reason = identityOf(m, liveRel)
+			chart.Identity, chart.Reason = IdentityOf(m, liveRel)
 		}
 		shape.Charts[m.Key] = chart
 	}
@@ -151,8 +151,9 @@ func present(releases map[string]state.HelmReleaseInfo, key string) (state.HelmR
 	return rel, true
 }
 
-// identityOf says whether rel runs the chart m manages.
-func identityOf(m reality.ManagedRelease, rel state.HelmReleaseInfo) (Identity, string) {
+// IdentityOf says whether rel runs the chart m manages, and why not when it
+// does not.
+func IdentityOf(m reality.ManagedRelease, rel state.HelmReleaseInfo) (Identity, string) {
 	if rel.ChartName == "" {
 		return IdentityUnknown, "the release has no chart metadata"
 	}

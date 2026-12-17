@@ -288,7 +288,7 @@ func readShape(shape rsl.ClusterShape, c compiled) (installed, []Blocker) {
 		if ch.Missing {
 			// A chart swap that stopped after its uninstall leaves no release,
 			// while the record still names the legacy chart: finish the swap.
-			if replaces(name) && ch.RecordedIdentity == rsl.IdentityLegacy && hasChart(c, name) {
+			if ResumesSwap(name, ch.RecordedIdentity) && hasChart(c, name) {
 				in.legacy[name] = ch.Recorded
 			}
 			continue
@@ -329,6 +329,13 @@ func resumable(k, cp version) bool {
 	}
 	km, cm := k.minorOf(), cp.minorOf()
 	return km == cm || km.next() == cm
+}
+
+// ResumesSwap says whether the next upgrade finishes a swap of chart that
+// stopped after its uninstall, from a record of identity recorded. Code that
+// writes the cluster record keeps such a record, or the swap is never finished.
+func ResumesSwap(chart string, recorded rsl.Identity) bool {
+	return replaces(chart) && recorded == rsl.IdentityLegacy
 }
 
 // replaces reports whether chart's migration replaces the release, so a

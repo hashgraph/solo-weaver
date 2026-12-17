@@ -496,15 +496,21 @@ func TestResolve_EveryWalkStaysSupported(t *testing.T) {
 	assert.Greater(t, walked, 20)
 }
 
-// cmd/cli/commands/common's swapRecord and keepStoppedSwap know node-exporter
-// as the only chart a hop replaces. A second replace step needs them too, or an
-// eso or alloy run erases its stopped swap's record.
-func TestStructuralSteps_NodeExporterIsTheOnlyReplacedChart(t *testing.T) {
-	var replaced []string
-	for _, s := range structuralSteps {
-		if s.step == StepReplace {
-			replaced = append(replaced, s.chart)
-		}
+// The next upgrade finishes a stopped swap only from a record of the legacy
+// chart, and only for a chart a hop replaces.
+func TestResumesSwap(t *testing.T) {
+	for _, tc := range []struct {
+		chart    string
+		recorded rsl.Identity
+		want     bool
+	}{
+		{software.NodeExporterComponentName, rsl.IdentityLegacy, true},
+		{software.NodeExporterComponentName, rsl.IdentityCurrent, false},
+		{software.NodeExporterComponentName, rsl.IdentityUnknown, false},
+		{software.NodeExporterComponentName, "", false},
+		{software.ExternalSecretsComponentName, rsl.IdentityLegacy, false}, // migrated in place, not swapped
+		{"metallb", rsl.IdentityLegacy, false},
+	} {
+		assert.Equal(t, tc.want, ResumesSwap(tc.chart, tc.recorded), "%s recorded %q", tc.chart, tc.recorded)
 	}
-	assert.Equal(t, []string{software.NodeExporterComponentName}, replaced)
 }
