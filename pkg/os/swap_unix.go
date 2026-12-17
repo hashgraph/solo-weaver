@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -19,6 +20,8 @@ import (
 	"github.com/coreos/go-systemd/v22/dbus"
 	"github.com/joomcode/errorx"
 	"golang.org/x/sys/unix"
+
+	"github.com/hashgraph/solo-weaver/pkg/fsx"
 )
 
 // SwapOff exit code: https://github.com/util-linux/util-linux/blob/master/sys-utils/swapoff.c#L43-L49
@@ -38,6 +41,11 @@ const (
 	DISK_BY_UUID_LOCATION  = "/dev/disk/by-uuid"
 	DISK_BY_LABEL_LOCATION = "/dev/disk/by-label"
 
+	// swapon(2) flags to set a priority: SWAP_FLAG_PREFER plus the priority in
+	// the low bits. Not in golang.org/x/sys/unix.
+	swapFlagPrefer   = 0x8000
+	swapFlagPrioMask = 0x7fff
+
 	SwapCommentPrefix  = "#" // prefix used when commenting out swap lines in fstab
 	swapEntryMinFields = 4
 	swapEntryTypeIndex = 2
@@ -50,11 +58,25 @@ var (
 	swapsFile      = PROC_SWAPS_LOCATION
 	uuidLookupDir  = DISK_BY_UUID_LOCATION
 	labelLookupDir = DISK_BY_LABEL_LOCATION
+	systemdUnitDir = "/etc/systemd/system"
 )
 
-// swapOn calls the swapon syscall on the given path with the given flags.
+// The kernel and systemd calls DisableSwap and RestoreSwap make, in variables so
+// unit tests can fake the host.
+var (
+	swapOnFn          = sysSwapOn
+	swapOffFn         = sysSwapOff
+	activeSwapUnitsFn = getActiveSwapUnits
+	daemonReloadFn    = DaemonReload
+	unitLinkFn        = unitFileLink
+	maskUnitFn        = MaskUnit
+	unmaskUnitFn      = UnmaskUnit
+	atomicWriteFileFn = fsx.AtomicWriteFile
+	symlinkFn         = os.Symlink
+)
+
+// sysSwapOn calls the swapon syscall on the given path with the given flags.
 // The return error is the errno from the syscall, or nil on success.
-// This is set as a variable for easier testing/mocking.
 // It assumes path is resolved/normalized (no UUID= or LABEL=)
 func sysSwapOn(path string, flags uintptr) error {
 	bp, err := unix.BytePtrFromString(path)
@@ -71,7 +93,6 @@ func sysSwapOn(path string, flags uintptr) error {
 
 // sysSwapOff calls the swapoff syscall on the given path.
 // The return error is the errno from the syscall, or nil on success.
-// This is set as a variable for easier testing/mocking.
 // It assumes path is resolved/normalized (no UUID= or LABEL=)
 func sysSwapOff(path string) error {
 	bp, err := unix.BytePtrFromString(path)
@@ -126,13 +147,27 @@ func resolveSpec(spec string) (string, error) {
 
 // parseProcSwaps parses /proc/swaps and returns slice of normalized swap source strings.
 func parseProcSwaps() ([]string, error) {
+	entries, err := parseProcSwapEntries()
+	if err != nil {
+		return nil, err
+	}
+	var swaps []string
+	for _, e := range entries {
+		swaps = append(swaps, e.Path)
+	}
+	return swaps, nil
+}
+
+// parseProcSwapEntries parses /proc/swaps and returns each swap with its
+// normalized path and its priority.
+func parseProcSwapEntries() ([]ActiveSwap, error) {
 	f, err := os.Open(swapsFile)
 	if err != nil {
 		return nil, ErrFileInaccessible.Wrap(err, "failed to open %s", swapsFile)
 	}
 	defer f.Close()
 
-	var swaps []string
+	var swaps []ActiveSwap
 	scanner := bufio.NewScanner(f)
 	if !scanner.Scan() {
 		return swaps, nil // empty file or missing header line; first line (header) is always skipped if present
@@ -148,7 +183,15 @@ func parseProcSwaps() ([]string, error) {
 		if real, err := filepath.EvalSymlinks(dev); err == nil {
 			dev = real
 		}
-		swaps = append(swaps, dev)
+		// Columns: Filename Type Size Used Priority. A missing or unreadable
+		// priority counts as automatic (negative).
+		priority := -1
+		if len(fields) >= 5 {
+			if p, err := strconv.Atoi(fields[4]); err == nil {
+				priority = p
+			}
+		}
+		swaps = append(swaps, ActiveSwap{Path: dev, Priority: priority})
 	}
 
 	if err = scanner.Err(); err != nil {
@@ -262,26 +305,34 @@ func handleSyscallErr(err error, path string, operationName string) error {
 // On success, it returns SWAP_EX_OK and nil error.
 // On error, it returns a non-zero status code and a wrapped errorx error with details.
 func SwapOff(path string) error {
-	err := sysSwapOff(path)
+	err := swapOffFn(path)
 	return handleSyscallErr(err, path, "swapoff")
 }
 
 // SwapOffAll attempts to disable all swap devices/files on the system based on /proc/swaps and /etc/fstab.
 func SwapOffAll() error {
+	return swapOffAll(&SwapChanges{})
+}
+
+// swapOffAll is SwapOffAll recording in changes each swap it turned off.
+func swapOffAll(changes *SwapChanges) error {
 	// 1) swapOff everything listed in /proc/swaps (quiet, but track status)
-	activeSwaps, err := parseProcSwaps()
+	activeSwaps, err := parseProcSwapEntries()
 	if err != nil {
 		return err
 	}
 
+	activePaths := make([]string, 0, len(activeSwaps))
 	for _, src := range activeSwaps {
-		err = SwapOff(src)
-		if err != nil {
+		activePaths = append(activePaths, src.Path)
+		if err = SwapOff(src.Path); err != nil {
 			return err // fail first
 		}
+		changes.SwapsOff = append(changes.SwapsOff, src)
 	}
 
 	// 2) also check /etc/fstab for swap entries and call swapoff on them if not active.
+	// These were off already, so they are not recorded.
 	fstabSwaps, err := parseFstabSwaps()
 	if err != nil {
 		return err
@@ -289,7 +340,7 @@ func SwapOffAll() error {
 
 	for _, spec := range fstabSwaps {
 		// If spec is currently active swap, we already attempted swapOff earlier, so a nop.
-		if isActiveSwap(spec, activeSwaps) {
+		if isActiveSwap(spec, activePaths) {
 			continue
 		}
 
@@ -307,87 +358,110 @@ func SwapOffAll() error {
 	return nil
 }
 
+// swapOnFlags returns the swapon(2) flags that give a swap back the priority
+// /proc/swaps listed for it. A negative priority was assigned by the kernel, so
+// it is left for the kernel to assign again.
+func swapOnFlags(priority int) int {
+	if priority < 0 {
+		return 0
+	}
+	return swapFlagPrefer | (priority & swapFlagPrioMask)
+}
+
 func SwapOn(path string, flags int) error {
-	err := sysSwapOn(path, uintptr(flags))
+	err := swapOnFn(path, uintptr(flags))
 	return handleSyscallErr(err, path, "swapon")
 }
 
-func SwapOnAll() error {
-	fstabSwaps, err := parseFstabSwaps()
+// rewriteFstab reads /etc/fstab, passes its lines to transform and writes the
+// result back when it differs. Lines are split on "\n" only, so every byte of a
+// line transform leaves alone is kept. The write replaces the file whole, so a
+// failed write leaves it as it was, except when only the directory sync failed:
+// then the file was replaced, and rewriteFstab reports it written along with
+// the error. A symlinked fstab is written at its target. A missing fstab has no
+// lines and is not created. It reports whether the file was written.
+func rewriteFstab(transform func(lines []string) []string) (bool, error) {
+	path, err := filepath.EvalSymlinks(fstabFile)
+	if errors.Is(err, os.ErrNotExist) {
+		transform([]string{""}) // no lines, but transform still learns what it didn't find
+		return false, nil
+	}
 	if err != nil {
-		return err
+		return false, ErrFileInaccessible.Wrap(err, "failed to resolve fstab file: %s", fstabFile)
 	}
 
-	if len(fstabSwaps) == 0 {
-		return nil
+	input, err := os.ReadFile(path)
+	if err != nil {
+		return false, ErrFileInaccessible.Wrap(err, "failed to read fstab file: %s", path)
 	}
 
-	for _, spec := range fstabSwaps {
-		err = SwapOn(spec, 0)
-		if err != nil {
-			return err // fail first
-		}
+	info, err := os.Stat(path)
+	if err != nil {
+		return false, ErrFileInaccessible.Wrap(err, "failed to stat fstab file: %s", path)
 	}
 
-	return nil
+	original := string(input)
+	output := strings.Join(transform(strings.Split(original, "\n")), "\n")
+	if output == original {
+		return false, nil
+	}
+
+	if err = atomicWriteFileFn(path, []byte(output), info.Mode().Perm()); err != nil {
+		return errorx.IsOfType(err, fsx.FileSyncError), ErrFileWrite.Wrap(err, "failed to write fstab file: %s", path)
+	}
+	return true, nil
 }
 
-func updateFstabFile(modifier func(line string) string) error {
-	if modifier == nil {
-		return errorx.IllegalArgument.New("line modifier function cannot be nil")
-	}
-
-	// Read original file
-	input, err := os.ReadFile(fstabFile)
-	if err != nil {
-		return ErrFileInaccessible.Wrap(err, "failed to read fstab file: %s", fstabFile)
-	}
-
-	info, err := os.Stat(fstabFile)
-	if err != nil {
-		return ErrFileInaccessible.Wrap(err, "failed to stat fstab file: %s", fstabFile)
-	}
-
-	// Process lines
-	var output []string
-	scanner := bufio.NewScanner(strings.NewReader(string(input)))
-	for scanner.Scan() {
-		line := scanner.Text()
-		// Only comment if the line is a valid swap entry (at least 4 fields and type is "swap")
-		if isSwapEntry(line) {
-			line = modifier(line)
+// commentOutSwapLines comments out every uncommented swap entry in lines and
+// returns the new lines with a record of each line it changed. A line whose
+// first non-blank character is "#" is a comment and is left alone.
+func commentOutSwapLines(lines []string) ([]string, []FstabLine) {
+	out := make([]string, len(lines))
+	var changed []FstabLine
+	seen := map[string]int{} // commented text, without "\r" -> how many lines so far
+	for i, line := range lines {
+		out[i] = line
+		if isSwapEntry(line) && !strings.HasPrefix(strings.TrimLeft(line, " \t"), SwapCommentPrefix) {
+			out[i] = SwapCommentPrefix + line
 		}
-		output = append(output, line)
-	}
-
-	if err = scanner.Err(); err != nil {
-		return ErrFileRead.Wrap(err, "failed to scan fstab file: %s", fstabFile)
-	}
-
-	// Write modified file
-	err = os.WriteFile(fstabFile, []byte(strings.Join(output, "\n")+"\n"), info.Mode())
-	if err != nil {
-		return ErrFileWrite.Wrap(err, "failed to write fstab file: %s", fstabFile)
-	}
-
-	return nil
-}
-
-func commentOutSwapLine(line string) string {
-	if isSwapEntry(line) && !strings.HasPrefix(line, SwapCommentPrefix) {
-		return SwapCommentPrefix + line
-	}
-	return line
-}
-
-func uncommentSwapLine(line string) string {
-	if strings.HasPrefix(line, SwapCommentPrefix) {
-		uncommented := strings.TrimSpace(strings.TrimLeft(line, SwapCommentPrefix))
-		if isSwapEntry(uncommented) {
-			return uncommented
+		key := strings.TrimSuffix(out[i], "\r")
+		seen[key]++
+		if out[i] != line {
+			changed = append(changed, FstabLine{Original: line, Occurrence: seen[key]})
 		}
 	}
-	return line
+	return out, changed
+}
+
+// uncommentFstabLines puts back the original text of each recorded line, found
+// as the Occurrence-th line reading "#" + Original, and returns the recorded
+// lines it could not find. A trailing "\r" is ignored
+// when matching and kept as the line has it now, since another writer of
+// /etc/fstab may have dropped it in between.
+func uncommentFstabLines(lines []string, recorded []FstabLine) (out []string, missing []FstabLine) {
+	out = append([]string(nil), lines...)
+	for _, rec := range recorded {
+		found := false
+		original := strings.TrimSuffix(rec.Original, "\r")
+		want := SwapCommentPrefix + original
+		n := 0
+		for i, line := range lines {
+			bare := strings.TrimSuffix(line, "\r")
+			if bare != want {
+				continue
+			}
+			n++
+			if n == rec.Occurrence {
+				out[i] = original + line[len(bare):]
+				found = true
+				break
+			}
+		}
+		if !found {
+			missing = append(missing, rec)
+		}
+	}
+	return out, missing
 }
 
 // getActiveSwapUnits queries systemd for all active swap units and returns their names.
@@ -415,24 +489,33 @@ func getActiveSwapUnits(ctx context.Context) ([]string, error) {
 
 // maskSystemdSwapUnits masks all active systemd swap units to prevent auto-activation.
 // This is necessary because systemd can auto-generate swap units for partitions with
-// swap signatures, even if they're not listed in /etc/fstab.
-func maskSystemdSwapUnits(ctx context.Context) error {
+// swap signatures, even if they're not listed in /etc/fstab. It returns the units
+// it masked, and the link each mask replaced; units that were masked already are
+// left out, also on error.
+func maskSystemdSwapUnits(ctx context.Context) ([]string, map[string]string, error) {
 	// Get all active swap units from systemd
-	swapUnits, err := getActiveSwapUnits(ctx)
+	swapUnits, err := activeSwapUnitsFn(ctx)
 	if err != nil {
-		return err
+		return nil, nil, err
 	}
 
-	if len(swapUnits) == 0 {
-		return nil
-	}
-
+	var masked []string
+	var replaced map[string]string
 	// Collect errors that occur during masking
 	var maskErrors []string
 
 	// Mask each swap unit
 	for _, unitName := range swapUnits {
-		err = MaskUnit(ctx, unitName)
+		link, err := unitLinkFn(unitName)
+		if err != nil {
+			maskErrors = append(maskErrors, fmt.Sprintf("%s: %v", unitName, err))
+			continue
+		}
+		if link == os.DevNull {
+			continue // masked already
+		}
+
+		err = maskUnitFn(ctx, unitName)
 		if err != nil {
 			// Check if this is a genuine error or just "already masked"
 			// systemd returns "Unit file is masked" error when trying to mask an already masked unit
@@ -444,100 +527,156 @@ func maskSystemdSwapUnits(ctx context.Context) error {
 			// This is a real error (permission issue, systemd connection failure, etc.)
 			// Collect it but continue trying to mask other units
 			maskErrors = append(maskErrors, fmt.Sprintf("%s: %v", unitName, err))
+			continue
+		}
+		masked = append(masked, unitName)
+		if link != "" {
+			// MaskUnit forces, so it replaced a link an admin made to a unit file.
+			if replaced == nil {
+				replaced = map[string]string{}
+			}
+			replaced[unitName] = link
 		}
 	}
 
 	// If we encountered any serious errors, return them
 	if len(maskErrors) > 0 {
-		return ErrSystemdOperation.New("failed to mask some swap units: %s", strings.Join(maskErrors, "; "))
+		return masked, replaced, ErrSystemdOperation.New("failed to mask some swap units: %s", strings.Join(maskErrors, "; "))
 	}
 
-	return nil
+	return masked, replaced, nil
 }
 
-// unmaskSystemdSwapUnits unmasks systemd swap units for devices listed in /etc/fstab.
-// This allows systemd to manage these swap units normally after EnableSwap is called.
-func unmaskSystemdSwapUnits(ctx context.Context) error {
-	// Get all swap units (both active and inactive) from systemd
-	conn, err := dbus.NewSystemConnectionContext(ctx)
+// unitFileLink returns where name in systemdUnitDir links to, or "" when it is
+// not a link or not there. MaskUnit masks by linking it to /dev/null.
+func unitFileLink(name string) (string, error) {
+	target, err := os.Readlink(filepath.Join(systemdUnitDir, name))
 	if err != nil {
-		return ErrSystemdOperation.Wrap(err, "failed to connect to systemd")
-	}
-	defer conn.Close()
-
-	// List all swap units, not just active ones
-	units, err := conn.ListUnitsByPatternsContext(ctx, []string{}, []string{"*.swap"})
-	if err != nil {
-		return ErrSystemdOperation.Wrap(err, "failed to list swap units")
-	}
-
-	if len(units) == 0 {
-		return nil
-	}
-
-	// Collect errors that occur during unmasking
-	var unmaskErrors []string
-
-	// Unmask each swap unit
-	for _, unit := range units {
-		err = UnmaskUnit(ctx, unit.Name)
-		if err != nil {
-			// Check if this is a genuine error or just "not masked"
-			// systemd returns error when trying to unmask a unit that isn't masked
-			if strings.Contains(err.Error(), "not masked") || strings.Contains(err.Error(), "No such file") {
-				// Unit is not masked, safe to ignore
-				continue
-			}
-
-			// This is a real error (permission issue, systemd connection failure, etc.)
-			// Collect it but continue trying to unmask other units
-			unmaskErrors = append(unmaskErrors, fmt.Sprintf("%s: %v", unit.Name, err))
+		if errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.EINVAL) {
+			return "", nil // no such file, or not a link
 		}
+		return "", ErrFileInaccessible.Wrap(err, "failed to read %s", filepath.Join(systemdUnitDir, name))
 	}
-
-	// If we encountered any serious errors, return them
-	if len(unmaskErrors) > 0 {
-		return ErrSystemdOperation.New("failed to unmask some swap units: %s", strings.Join(unmaskErrors, "; "))
-	}
-
-	return nil
+	return target, nil
 }
 
-// DisableSwap disables swap completely on the system.
-// It performs the following steps:
+// DisableSwap disables swap completely on the system and returns what it
+// changed. It performs the following steps:
 // 1. Masks systemd swap units to prevent auto-activation
 // 2. Turns off all active swap (swapoff -a)
 // 3. Comments out swap entries in /etc/fstab to prevent reactivation on boot
 // 4. Reloads systemd daemon
 //
 // This ensures swap stays disabled even on systemd-based systems that auto-detect
-// swap partitions by their filesystem signature.
-func DisableSwap() error {
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+// swap partitions by their filesystem signature. On error, the returned
+// SwapChanges holds what was changed before the failure, so RestoreSwap can
+// still undo it.
+func DisableSwap(ctx context.Context) (SwapChanges, error) {
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
+
+	var changes SwapChanges
 
 	// Step 1: Mask systemd swap units to prevent auto-activation
 	// This prevents systemd from reactivating swap partitions it detects
-	if err := maskSystemdSwapUnits(ctx); err != nil {
-		return ErrSystemdOperation.Wrap(err, "failed to mask systemd swap units")
+	masked, replaced, err := maskSystemdSwapUnits(ctx)
+	changes.MaskedUnits, changes.ReplacedLinks = masked, replaced
+	if err != nil {
+		return changes, ErrSystemdOperation.Wrap(err, "failed to mask systemd swap units")
 	}
 
 	// Step 2: Turn off all active swap
-	if err := SwapOffAll(); err != nil {
-		return err
+	if err := swapOffAll(&changes); err != nil {
+		return changes, err
 	}
 
 	// Step 3: Comment out swap entries in /etc/fstab
-	if err := updateFstabFile(commentOutSwapLine); err != nil {
-		return err
+	if written, err := rewriteFstab(func(lines []string) []string {
+		var commented []FstabLine
+		lines, commented = commentOutSwapLines(lines)
+		changes.FstabLines = commented
+		return lines
+	}); err != nil {
+		if !written {
+			changes.FstabLines = nil
+		}
+		return changes, err
 	}
 
 	// Step 4: Reload systemd to pick up changes
-	if err := DaemonReload(ctx); err != nil {
-		return ErrSystemdOperation.Wrap(err, "failed to reload systemd daemon")
+	if err := daemonReloadFn(ctx); err != nil {
+		return changes, ErrSystemdOperation.Wrap(err, "failed to reload systemd daemon")
 	}
 
-	return nil
+	return changes, nil
+}
+
+// RestoreSwap undoes what DisableSwap recorded in changes: it uncomments the
+// fstab lines it commented out, unmasks the units it masked (putting back any
+// link a mask replaced), reloads systemd and turns back on the swaps it turned
+// off, with their priority. Swap sources DisableSwap didn't change are left as
+// they are.
+//
+// An item that can't be restored doesn't stop the others. The returned error
+// joins one error per item left unrestored; a swap whose device is gone is
+// ErrSwapDeviceNotFound.
+func RestoreSwap(ctx context.Context, changes SwapChanges) error {
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+
+	var errs []error
+	var missing []FstabLine
+	written, err := rewriteFstab(func(lines []string) []string {
+		var out []string
+		out, missing = uncommentFstabLines(lines, changes.FstabLines)
+		return out
+	})
+	if err != nil {
+		errs = append(errs, err)
+	}
+	for _, line := range missing {
+		errs = append(errs, errorx.IllegalState.New("%s no longer has the line this run commented out: %q", fstabFile, line.Original))
+	}
+
+	unmasked := false
+	for _, unit := range changes.MaskedUnits {
+		if err := unmaskUnitFn(ctx, unit); err != nil {
+			errs = append(errs, ErrSystemdOperation.Wrap(err, "failed to unmask %s", unit))
+			continue
+		}
+		unmasked = true
+		if target, ok := changes.ReplacedLinks[unit]; ok {
+			link := filepath.Join(systemdUnitDir, unit)
+			if err := symlinkFn(target, link); err != nil {
+				errs = append(errs, ErrSystemdOperation.Wrap(err, "failed to put back the link %s -> %s", link, target))
+			}
+		}
+	}
+
+	if written || unmasked {
+		if err := daemonReloadFn(ctx); err != nil {
+			errs = append(errs, ErrSystemdOperation.Wrap(err, "failed to reload systemd daemon"))
+		}
+	}
+
+	for _, swap := range changes.SwapsOff {
+		if err := swapOnRecorded(swap); err != nil {
+			errs = append(errs, err)
+		}
+	}
+
+	return errors.Join(errs...)
+}
+
+// swapOnRecorded turns a recorded swap back on with its priority. A device that
+// is gone (ENOENT) is ErrSwapDeviceNotFound.
+func swapOnRecorded(swap ActiveSwap) error {
+	err := swapOnFn(swap.Path, uintptr(swapOnFlags(swap.Priority)))
+	if errors.Is(err, syscall.ENOENT) {
+		return ErrSwapDeviceNotFound.Wrap(err, "%s: swapon failed, no such file", swap.Path).
+			WithProperty(PathProperty, swap.Path)
+	}
+	return handleSyscallErr(err, swap.Path, "swapon")
 }
 
 // SwapInUse reports whether DisableSwap would change anything on this host: an
@@ -562,42 +701,9 @@ func SwapInUse() (bool, error) {
 
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	units, err := getActiveSwapUnits(ctx)
+	units, err := activeSwapUnitsFn(ctx)
 	if err != nil {
 		return false, err
 	}
 	return len(units) > 0, nil
-}
-
-// EnableSwap re-enables swap on the system.
-// It performs the following steps:
-// 1. Uncomments swap entries in /etc/fstab
-// 2. Unmasks systemd swap units to allow auto-activation
-// 3. Reloads systemd daemon
-// 4. Activates all swap entries from /etc/fstab (swapon -a)
-func EnableSwap() error {
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
-
-	// Step 1: Uncomment swap entries in /etc/fstab
-	if err := updateFstabFile(uncommentSwapLine); err != nil {
-		return err
-	}
-
-	// Step 2: Unmask systemd swap units
-	if err := unmaskSystemdSwapUnits(ctx); err != nil {
-		return ErrSystemdOperation.Wrap(err, "failed to unmask systemd swap units")
-	}
-
-	// Step 3: Reload systemd to pick up changes
-	if err := DaemonReload(ctx); err != nil {
-		return ErrSystemdOperation.Wrap(err, "failed to reload systemd daemon")
-	}
-
-	// Step 4: Activate all swap from /etc/fstab
-	if err := SwapOnAll(); err != nil {
-		return err
-	}
-
-	return nil
 }
