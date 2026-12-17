@@ -36,6 +36,9 @@ var deleteCmd = &cobra.Command{
 		if err != nil {
 			return err
 		}
+		if err := common.RefuseUnconfirmedJSON(force); err != nil {
+			return err
+		}
 		// No flag at all means --all: that is the behaviour this verb shipped with,
 		// and the callers relying on it are non-interactive, where ShouldPrompt is
 		// false and nothing changes for them.

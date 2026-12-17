@@ -5,11 +5,16 @@
 package node
 
 import (
+	"context"
 	"testing"
 
 	"github.com/automa-saga/errx"
+	"github.com/hashgraph/solo-weaver/cmd/cli/commands/common"
+	"github.com/hashgraph/solo-weaver/internal/ui"
+	"github.com/hashgraph/solo-weaver/internal/ui/prompt"
 	"github.com/hashgraph/solo-weaver/pkg/models"
 	"github.com/hashgraph/solo-weaver/pkg/reasons"
+	"github.com/spf13/pflag"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -78,4 +83,31 @@ func TestNodeFlags_InstallOnlyFlagsScopedToInstall(t *testing.T) {
 		assert.NotNil(t, installCmd.Flag(name), "--%s must be on install", name)
 		assert.Nil(t, uninstallCmd.Flag(name), "--%s must not be on uninstall", name)
 	}
+}
+
+// Only the refusal is run here: past the question the command talks to the
+// cluster. The cases that go on are covered by common.RefuseUnconfirmedJSON's tests.
+func TestUninstallCmd_JSONOnATerminalWithoutForceIsRefused(t *testing.T) {
+	if nodeCmd.PersistentFlags().Lookup(common.FlagForce().Name) == nil {
+		var force bool
+		common.FlagForce().SetVarP(nodeCmd, &force, true)
+	}
+	origOutput, origNI, origTerm := common.OutputFormat, ui.NonInteractive, prompt.StdinIsTerminal
+	origNamespace, origNodeId := flagNamespace, flagNodeId
+	t.Cleanup(func() {
+		common.OutputFormat, ui.NonInteractive, prompt.StdinIsTerminal = origOutput, origNI, origTerm
+		flagNamespace, flagNodeId = origNamespace, origNodeId
+		uninstallCmd.Flags().VisitAll(func(f *pflag.Flag) { f.Changed = false })
+	})
+	t.Cleanup(models.SetPaths(t.TempDir()))
+	common.OutputFormat, ui.NonInteractive = "json", true
+	prompt.StdinIsTerminal = func() bool { return true }
+
+	// A namespace that cannot exist, so a broken guard has nothing to delete.
+	require.NoError(t, uninstallCmd.ParseFlags([]string{"--node-id", "0", "--namespace", "refused-run-absent-ns"}))
+	uninstallCmd.SetContext(context.Background())
+	err := uninstallCmd.RunE(uninstallCmd, nil)
+
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "a run with --output json cannot ask for confirmation")
 }

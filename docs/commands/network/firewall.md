@@ -375,7 +375,7 @@ order — what the host actually has, not the order you typed.
 
 `--all` is the default when `--name` is omitted. It removes the table and both on-disk files,
 leaving the host with no weaver-managed firewall — **including no management allowlist**. It
-asks for confirmation in an interactive session; `--force` skips the prompt.
+asks for confirmation in an interactive session; `--force` skips the prompt. With `--output json`, a run whose stdin is a terminal is refused without `--force`.
 
 It does not disable `solo-provisioner-network-nft.service`, which is shared with the workload
 policy plane. Disable that by hand if you need it off.

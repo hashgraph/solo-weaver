@@ -36,6 +36,9 @@ var uninstallCmd = &cobra.Command{
 				reasons.Internal)
 		}
 
+		if err := common.RefuseUnconfirmedJSON(force); err != nil {
+			return err
+		}
 		// Deleting the capsule stops the node; confirm unless --force or non-interactive.
 		if prompt.ShouldPrompt(force) {
 			ok, err := prompt.RunConfirm(

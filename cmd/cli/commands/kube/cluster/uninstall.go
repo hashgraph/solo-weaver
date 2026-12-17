@@ -28,6 +28,9 @@ var uninstallCmd = &cobra.Command{
 		if err != nil {
 			return err
 		}
+		if err := common.RefuseUnconfirmedJSON(force); err != nil {
+			return err
+		}
 		if prompt.ShouldPrompt(force) {
 			ok, err := prompt.RunConfirm(
 				"Uninstall the Kubernetes cluster?",
