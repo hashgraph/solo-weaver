@@ -6,6 +6,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -68,6 +69,8 @@ type ciliumHopHarness struct {
 	health   []ciliumHealth // returned in turn; the last one repeats
 	charts   []string
 	scripts  []string
+	outputs  []string // the files the scripts' output went to
+	runErr   error    // returned by the next script run
 	verified []string // the artifacts whose installed versions were read
 	cliAt    []string // the versions the installed cilium CLI matches
 	config   string
@@ -78,10 +81,10 @@ func newCiliumHopHarness(t *testing.T, health ...ciliumHealth) *ciliumHopHarness
 	t.Helper()
 	h := &ciliumHopHarness{health: health, cliAt: []string{hopCLI}, helm: helm.NewMockManager(gomock.NewController(t))}
 	origHealth, origFetch, origRender, origHelm, origRun, origIdentify, origPoll :=
-		readCiliumHealth, fetchCiliumChart, rerenderCiliumConfig, newCiliumHopHelm, runHopScript, identifyInstalledVersions, ciliumPollInterval
+		readCiliumHealth, fetchCiliumChart, rerenderCiliumConfig, newCiliumHopHelm, runHopCommand, identifyInstalledVersions, ciliumPollInterval
 	origProc := procDir
 	t.Cleanup(func() {
-		readCiliumHealth, fetchCiliumChart, rerenderCiliumConfig, newCiliumHopHelm, runHopScript, identifyInstalledVersions, ciliumPollInterval =
+		readCiliumHealth, fetchCiliumChart, rerenderCiliumConfig, newCiliumHopHelm, runHopCommand, identifyInstalledVersions, ciliumPollInterval =
 			origHealth, origFetch, origRender, origHelm, origRun, origIdentify, origPoll
 		procDir = origProc
 	})
@@ -101,9 +104,14 @@ func newCiliumHopHarness(t *testing.T, health ...ciliumHealth) *ciliumHopHarness
 	rerenderCiliumConfig = func() (string, error) { return h.config, nil }
 	newCiliumHopHelm = func() (helm.Manager, error) { return h.helm, nil }
 	procDir = t.TempDir()
-	runHopScript = func(scripts []string, _ string) (string, error) {
-		h.scripts = append(h.scripts, scripts...)
-		return "", nil
+	runHopCommand = func(script, output string) error {
+		h.scripts, h.outputs = append(h.scripts, script), append(h.outputs, output)
+		err := h.runErr
+		h.runErr = nil
+		if err != nil {
+			return automa.StepExecutionError.Wrap(err, "command failed")
+		}
+		return nil
 	}
 	identifyInstalledVersions = func(name string) ([]string, error) {
 		h.verified = append(h.verified, name)
@@ -175,6 +183,7 @@ func TestCiliumHop_UpgradesThroughPreflight(t *testing.T) {
 	assert.Equal(t, []string{"cilium"}, h.verified)
 	require.Len(t, h.scripts, 1)
 	assert.Contains(t, h.scripts[0], `cilium upgrade --version "1.19.10" --chart-directory`)
+	assert.Equal(t, []string{hopOutputPath(ciliumUpgradeOutput)}, h.outputs)
 }
 
 func writeCiliumConfig(t *testing.T, content string) string {
@@ -263,6 +272,22 @@ func TestCiliumHop_FailedPreflightIsRemovedAndCiliumUntouched(t *testing.T) {
 	assert.Equal(t, automa.StatusFailed, reports[2].Status)
 	assert.Contains(t, reports[2].Error.Error(), "pre-flight check for 1.19.10 did not become ready")
 	assert.Empty(t, h.scripts, "cilium upgrade must not run after a failed pre-flight")
+}
+
+func TestCiliumHop_FailedUpgradeNamesItsOutput(t *testing.T) {
+	h := newCiliumHopHarness(t, healthyCilium("1.18.16"))
+	h.helm.EXPECT().IsInstalled(gomock.Any(), gomock.Any()).Return(false, nil).AnyTimes()
+	h.helm.EXPECT().InstallChart(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Return(&release.Release{}, nil)
+	h.runErr = assert.AnError
+
+	reports := runSteps(t, hopSteps("1.18.16", "1.19.10"))
+
+	last := reports[len(reports)-1]
+	assert.Equal(t, "upgrade-cilium-cni", last.Id)
+	assert.Equal(t, automa.StatusFailed, last.Status)
+	assert.ErrorContains(t, last.Error, "'cilium upgrade' to 1.19.10 failed")
+	hints, _ := errx.Hints(last.Error)
+	assert.Contains(t, strings.Join(hints, "\n"), hopOutputPath(ciliumUpgradeOutput))
 }
 
 func TestCiliumHop_HealthGateTimesOut(t *testing.T) {

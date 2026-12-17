@@ -300,6 +300,11 @@ Kubernetes step`). When cri-o or the kubelet is not running, the plan is blocked
 start them. While a `kubeadm upgrade` or `cilium upgrade` left by a stopped run still runs, the next
 Kubernetes or Cilium step refuses to start and names the process; run the command again once it ends.
 
+When `kubeadm upgrade apply` or `cilium upgrade` fails, the error shows the last lines of its output.
+All of it is in `/opt/solo/weaver/logs/kubeadm-upgrade-apply.log` or
+`/opt/solo/weaver/logs/cilium-upgrade.log`; each run overwrites the file. Follow one that a stopped run
+left running with `sudo tail -f <file>`.
+
 Each step is one workflow and one `upgrade` / `cluster` entry in the action history. A step ends
 by checking the node, waiting until the whole cluster can be read, and recording it. A record that
 cannot be written is a warning, not a failure. When the cluster reaches or is at the target, the run

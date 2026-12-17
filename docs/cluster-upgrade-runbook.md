@@ -72,6 +72,10 @@ The whole walk from v0.35.0 to Kubernetes 1.36.5 took about 45 minutes of steps.
 The run stops at the failed step. Steps already done stay done, and nothing is rolled back. Read the
 error and its **Resolution** lines, fix the cause, and run the same command again.
 
+When `kubeadm upgrade apply` or `cilium upgrade` fails, the error quotes the last lines of its output. All
+of it is in `/opt/solo/weaver/logs/kubeadm-upgrade-apply.log` or `/opt/solo/weaver/logs/cilium-upgrade.log`
+(root only). Each run overwrites the file.
+
 - **`Cilium ... is not healthy before the upgrade`, right after a Kubernetes step or a rollback.** Cilium is
   still restarting. Wait until it is ready, then run again:
 
@@ -130,7 +134,8 @@ cluster first and skips what is done, and the next run cleans up after the stopp
   ```
 
 - **A `kubeadm upgrade` or `cilium upgrade` from the stopped run still runs.** The step refuses to start
-  and names its pid. Wait until it ends (`ps -p <pid>` shows nothing), then run again.
+  and names its pid and the file it writes; follow it with `sudo tail -f <file>`. Wait until it ends
+  (`ps -p <pid>` shows nothing), then run again.
 
 ## After the upgrade
 

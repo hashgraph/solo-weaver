@@ -319,10 +319,15 @@ func (h *ciliumHop) upgrade() automa.Builder {
 			}
 			cmd := ciliumHopUpgradeCommand(h.to, h.chartDir, h.config)
 			logx.As().Info().Str("from", h.from).Str("to", h.to).Msg("Upgrading Cilium")
-			if _, err := runHopScript([]string{cmd}, ""); err != nil {
+			output := hopOutputPath(ciliumUpgradeOutput)
+			if err := runHopCommand(cmd, output); err != nil {
+				if notStarted := hopCommandNotStarted(err, output); notStarted != nil {
+					return automa.FailureReport(stp, automa.WithError(notStarted))
+				}
 				return automa.FailureReport(stp, automa.WithError(errx.Decorate(
 					errorx.ExternalError.Wrap(err, "'cilium upgrade' to %s failed", h.to),
 					ReasonHostCommandFailed,
+					fmt.Sprintf("Read the cilium CLI's output: its last lines are above, all of it is in %s", output),
 					"Check the agents: sudo kubectl --kubeconfig /etc/kubernetes/admin.conf -n kube-system get pods -l k8s-app=cilium",
 					fmt.Sprintf("To go back to %s, run: sudo %s/cilium upgrade --version %q --values %s --wait", h.from, models.Paths().SandboxBinDir, h.from, shellQuote(h.config)))))
 			}

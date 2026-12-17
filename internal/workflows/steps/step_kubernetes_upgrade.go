@@ -683,12 +683,16 @@ func (h *kubeHop) apply() automa.Builder {
 					fmt.Sprintf("Check %s/kubeadm; re-run the upgrade to install kubeadm %s again", models.Paths().SandboxBinDir, h.to))))
 			}
 			cmd := kubeadmUpgradeApplyCommand(h.to)
-			if _, err := runHopScript([]string{cmd}, ""); err != nil {
+			output := hopOutputPath(kubeadmUpgradeOutput)
+			if err := runHopCommand(cmd, output); err != nil {
+				if notStarted := hopCommandNotStarted(err, output); notStarted != nil {
+					return automa.FailureReport(stp, automa.WithError(notStarted))
+				}
 				return automa.FailureReport(stp, automa.WithError(errx.Decorate(
 					errorx.ExternalError.Wrap(err, "kubeadm upgrade apply %s failed; kubeadm rolls back its own failed apply", h.to),
 					ReasonHostCommandFailed,
 					"Check the control plane: sudo kubectl --kubeconfig /etc/kubernetes/admin.conf -n kube-system get pods -l tier=control-plane",
-					"Check kubeadm's output above, fix the cause, then re-run the upgrade")))
+					fmt.Sprintf("Read kubeadm's output (its last lines are above, all of it is in %s), fix the cause, then re-run the upgrade", output))))
 			}
 			return automa.SuccessReport(stp, automa.WithDetail("the control plane runs "+h.to))
 		})

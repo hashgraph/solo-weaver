@@ -6,11 +6,13 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"os/exec"
 	"path"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -18,47 +20,166 @@ import (
 
 	"github.com/automa-saga/automa"
 	"github.com/automa-saga/errx"
+	"github.com/automa-saga/logx"
 	"github.com/joomcode/errorx"
 
+	"github.com/hashgraph/solo-weaver/pkg/models"
 	"github.com/hashgraph/solo-weaver/pkg/reasons"
 )
 
-// runHopScript runs a hop's external command, such as kubeadm upgrade apply.
-var runHopScript = runInOwnSession
+// runHopCommand runs a hop's external command, such as kubeadm upgrade apply.
+var runHopCommand = runInOwnSession
 
 // procDir is where running processes are read from.
 var procDir = "/proc"
 
-// runInOwnSession runs each script with bash in a session of its own and
-// returns their combined output. A Ctrl-C on the terminal signals the whole
-// foreground process group, so a command in the CLI's group dies before the
-// CLI can let it finish; in its own session only the CLI gets the signal.
-// Nothing stops such a command when the CLI dies, so a hop first checks with
-// stillRunning that none is left.
-func runInOwnSession(scripts []string, workDir string) (string, error) {
-	if len(scripts) == 0 {
-		return "", automa.StepExecutionError.New("no scripts provided")
+// The files in the logs dir that keep each hop command's output. Each run
+// overwrites its file; the /proc guard keeps a second run off a file that a
+// command left by a stopped run still writes.
+const (
+	kubeadmUpgradeOutput = "kubeadm-upgrade-apply.log"
+	ciliumUpgradeOutput  = "cilium-upgrade.log"
+)
+
+// The output quoted in an error is bounded: the action history keeps it.
+const (
+	outputTailLines = 20
+	outputTailBytes = 4 << 10
+)
+
+// Each output file must be the one its hop passes to runHopCommand, so a
+// refusal names the file the running command writes.
+var hopCommands = []struct{ binary, subcommand, output string }{
+	{"kubeadm", "upgrade", kubeadmUpgradeOutput},
+	{"cilium", "upgrade", ciliumUpgradeOutput},
+}
+
+func hopOutputPath(name string) string {
+	return path.Join(models.Paths().LogsDir, name)
+}
+
+// runInOwnSession runs script with bash in a session of its own, its output
+// going to outputFile. A Ctrl-C on the terminal signals the whole foreground
+// process group, so a command in the CLI's group dies before the CLI can let
+// it finish; in its own session only the CLI gets the signal. The output goes
+// to a file, not a pipe: a pipe breaks when the CLI dies, and the command
+// dies at its next write. Nothing else stops it then, so a hop first checks
+// with stillRunning that none is left.
+func runInOwnSession(script, outputFile string) error {
+	if strings.TrimSpace(script) == "" {
+		return errorx.IllegalArgument.New("a script is required")
 	}
-	var outputs bytes.Buffer
-	for _, script := range scripts {
-		c := exec.Command("bash", "-c", script)
-		c.Dir = workDir
-		c.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
-		var out bytes.Buffer
-		c.Stdout, c.Stderr = &out, &out
-		if err := c.Run(); err != nil {
-			return outputs.String(), automa.StepExecutionError.New("command failed: %s\nerror: %v", script, err)
+	if outputFile == "" {
+		return errorx.IllegalArgument.New("a file for the command's output is required")
+	}
+	if err := os.MkdirAll(filepath.Dir(outputFile), 0o755); err != nil {
+		return errorx.ExternalError.Wrap(err, "could not create the directory for %s", outputFile)
+	}
+	f, err := os.OpenFile(outputFile, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
+	if err != nil {
+		return errorx.ExternalError.Wrap(err, "could not open %s for the command's output", outputFile)
+	}
+	defer func() { _ = f.Close() }()
+	// O_TRUNC keeps the mode of a file that already exists.
+	if err := f.Chmod(0o600); err != nil {
+		return errorx.ExternalError.Wrap(err, "could not make %s readable by root only", outputFile)
+	}
+
+	logx.As().Info().Str("output", outputFile).Msg("Running a hop command; its output goes to the file")
+	c := exec.Command("bash", "-c", script)
+	c.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
+	c.Stdout, c.Stderr = f, f
+	runErr := c.Run()
+	if runErr == nil {
+		return nil
+	}
+	tail, err := readTail(outputFile, outputTailLines, outputTailBytes)
+	if err != nil {
+		return automa.StepExecutionError.New("command failed: %s\nerror: %v\nits output is in %s, which could not be read: %v",
+			script, runErr, outputFile, err)
+	}
+	if tail == "" {
+		tail = "(none)"
+	}
+	return automa.StepExecutionError.New("command failed: %s\nerror: %v\nlast lines of its output (all of it is in %s):\n%s",
+		script, runErr, outputFile, redactSecrets(tail))
+}
+
+// readTail returns up to the last lines of file, from no more than its last
+// maxBytes.
+func readTail(file string, lines, maxBytes int) (string, error) {
+	if lines <= 0 || maxBytes <= 0 {
+		return "", errorx.IllegalArgument.New("lines and maxBytes must be positive, got %d and %d", lines, maxBytes)
+	}
+	f, err := os.Open(file)
+	if err != nil {
+		return "", err
+	}
+	defer func() { _ = f.Close() }()
+	info, err := f.Stat()
+	if err != nil {
+		return "", err
+	}
+	start := info.Size() - int64(maxBytes)
+	if start < 0 {
+		start = 0
+	}
+	buf := make([]byte, info.Size()-start)
+	if _, err := f.ReadAt(buf, start); err != nil && !errors.Is(err, io.EOF) {
+		return "", err
+	}
+	buf = bytes.TrimRight(buf, "\n")
+	if start > 0 {
+		// The first line read is likely cut; a single line keeps its end.
+		if i := bytes.IndexByte(buf, '\n'); i >= 0 {
+			buf = buf[i+1:]
 		}
-		outputs.Write(out.Bytes())
 	}
-	return outputs.String(), nil
+	if len(buf) == 0 {
+		return "", nil
+	}
+	all := strings.Split(string(buf), "\n")
+	if len(all) > lines {
+		all = all[len(all)-lines:]
+	}
+	return strings.Join(all, "\n"), nil
+}
+
+var (
+	pemBlock = regexp.MustCompile(`(?s)-----BEGIN [A-Z0-9 ]+-----.*?(-----END [A-Z0-9 ]+-----|\z)`)
+	// The tail can start inside a block, after its BEGIN line.
+	pemBlockEnd    = regexp.MustCompile(`(?s)\A.*?-----END [A-Z0-9 ]+-----`)
+	bootstrapToken = regexp.MustCompile(`\b[a-z0-9]{6}\.[a-z0-9]{16}\b`)
+	certificateKey = regexp.MustCompile(`(?i)(certificate[- ]key:?\s*)[0-9a-f]{64}\b`)
+)
+
+// redactSecrets masks the secrets kubeadm can print, should one appear in
+// output quoted into an error: PEM blocks, bootstrap tokens and certificate
+// keys.
+func redactSecrets(s string) string {
+	s = pemBlock.ReplaceAllString(s, "[redacted PEM block]")
+	s = pemBlockEnd.ReplaceAllString(s, "[redacted PEM block]")
+	s = bootstrapToken.ReplaceAllString(s, "[redacted token]")
+	return certificateKey.ReplaceAllString(s, "${1}[redacted key]")
+}
+
+// hopCommandNotStarted fails a hop whose command did not run because its
+// output file could not be set up. runInOwnSession reports a command that ran
+// and failed as a StepExecutionError, and anything else before it starts.
+func hopCommandNotStarted(err error, output string) error {
+	if errorx.IsOfType(err, automa.StepExecutionError) {
+		return nil
+	}
+	return errx.Decorate(err, reasons.PreconditionNotMet,
+		fmt.Sprintf("The command did not run. Make %s a directory root can write to, then re-run the upgrade", path.Dir(output)))
 }
 
 // stillRunning fails when `binary subcommand` runs on the host, as one left by
-// a stopped run can: a second one on top of it is not safe.
-func stillRunning(binary, subcommand string) error {
-	if binary == "" || subcommand == "" {
-		return errorx.IllegalArgument.New("a binary and a subcommand are required")
+// a stopped run can: a second one on top of it is not safe. Its output goes to
+// outputFile.
+func stillRunning(binary, subcommand, outputFile string) error {
+	if binary == "" || subcommand == "" || outputFile == "" {
+		return errorx.IllegalArgument.New("a binary, a subcommand and an output file are required")
 	}
 	pid, err := findProcess(binary, subcommand)
 	if err != nil {
@@ -71,13 +192,14 @@ func stillRunning(binary, subcommand string) error {
 	return errx.Decorate(
 		errorx.IllegalState.New("'%s %s' is still running as pid %d, most likely from a run that was stopped", binary, subcommand, pid),
 		reasons.PreconditionNotMet,
+		fmt.Sprintf("If a stopped run started it, follow its output: sudo tail -f %s", outputFile),
 		fmt.Sprintf("Wait until it ends ('ps -p %d' shows no process), then run the command again", pid))
 }
 
 // noHopCommandRunning fails while a hop's external command still runs.
 func noHopCommandRunning() error {
-	for _, c := range [][2]string{{"kubeadm", "upgrade"}, {"cilium", "upgrade"}} {
-		if err := stillRunning(c[0], c[1]); err != nil {
+	for _, c := range hopCommands {
+		if err := stillRunning(c.binary, c.subcommand, hopOutputPath(c.output)); err != nil {
 			return err
 		}
 	}

@@ -4,11 +4,13 @@ package steps
 
 import (
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
 	"syscall"
 	"testing"
+	"time"
 
 	"github.com/automa-saga/errx"
 	"github.com/stretchr/testify/assert"
@@ -16,36 +18,173 @@ import (
 )
 
 func TestRunInOwnSession_RunsOutsideTheCLIsProcessGroup(t *testing.T) {
-	out, err := runInOwnSession([]string{"echo $$; ps -o pgid= -p $$"}, "")
-	require.NoError(t, err)
+	out := filepath.Join(t.TempDir(), "out.log")
+	require.NoError(t, runInOwnSession("echo $$; ps -o pgid= -p $$", out))
 
-	ids := strings.Fields(out)
+	ids := strings.Fields(readFile(t, out))
 	require.Len(t, ids, 2)
 	assert.Equal(t, ids[0], ids[1], "the script leads a process group of its own")
 	assert.NotEqual(t, strconv.Itoa(syscall.Getpgrp()), ids[1], "a terminal's Ctrl-C does not reach it")
 }
 
-func TestRunInOwnSession_ReportsTheFailingScript(t *testing.T) {
-	out, err := runInOwnSession([]string{"echo first", "exit 3", "echo never"}, "")
-	require.Error(t, err)
-	assert.Contains(t, err.Error(), "command failed: exit 3")
-	assert.Equal(t, "first\n", out)
-}
+func TestRunInOwnSession_KeepsTheOutputInTheFile(t *testing.T) {
+	out := filepath.Join(t.TempDir(), "logs", "out.log")
+	require.NoError(t, os.MkdirAll(filepath.Dir(out), 0o755))
+	require.NoError(t, os.WriteFile(out, []byte("an earlier run\n"), 0o644))
 
-func TestRunInOwnSession_UsesTheWorkDir(t *testing.T) {
-	dir := t.TempDir()
-	out, err := runInOwnSession([]string{"pwd -P"}, dir)
+	require.NoError(t, runInOwnSession("echo to stdout; echo to stderr >&2", out))
+
+	assert.Equal(t, "to stdout\nto stderr\n", readFile(t, out), "each run overwrites the file")
+	info, err := os.Stat(out)
 	require.NoError(t, err)
-	want, err := os.Readlink(dir)
-	if err != nil {
-		want = dir
-	}
-	assert.Contains(t, strings.TrimSpace(out), strings.TrimPrefix(want, "/private"))
+	assert.Equal(t, os.FileMode(0o600), info.Mode().Perm())
 }
 
-func TestRunInOwnSession_NeedsAScript(t *testing.T) {
-	_, err := runInOwnSession(nil, "")
+func TestRunInOwnSession_CreatesTheDirectory(t *testing.T) {
+	out := filepath.Join(t.TempDir(), "logs", "out.log")
+	require.NoError(t, runInOwnSession("echo hi", out))
+	assert.Equal(t, "hi\n", readFile(t, out))
+}
+
+func TestRunInOwnSession_AFailureQuotesTheLastLines(t *testing.T) {
+	out := filepath.Join(t.TempDir(), "out.log")
+	err := runInOwnSession("for i in $(seq 1 30); do echo line $i; done; echo 'bad version' >&2; exit 3", out)
 	require.Error(t, err)
+
+	msg := err.Error()
+	assert.Contains(t, msg, "command failed: for i in")
+	assert.Contains(t, msg, "exit status 3")
+	assert.Contains(t, msg, "all of it is in "+out)
+	assert.Contains(t, msg, "line 30\nbad version")
+	assert.Contains(t, msg, "line 12\n")
+	assert.NotContains(t, msg, "line 11\n", "only the last lines are quoted")
+	assert.Contains(t, readFile(t, out), "line 1\n", "the file keeps all of it")
+}
+
+func TestRunInOwnSession_AFailureWithNoOutput(t *testing.T) {
+	err := runInOwnSession("exit 1", filepath.Join(t.TempDir(), "out.log"))
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "(none)")
+}
+
+func TestRunInOwnSession_AFailureMasksSecrets(t *testing.T) {
+	err := runInOwnSession("printf 'token %s.%s\\n' abcdef 0123456789abcdef; exit 1", filepath.Join(t.TempDir(), "out.log"))
+	require.Error(t, err)
+	assert.NotContains(t, err.Error(), "abcdef.0123456789abcdef")
+	assert.Contains(t, err.Error(), "token [redacted token]")
+}
+
+func TestRunInOwnSession_NoFileNoRun(t *testing.T) {
+	dir := t.TempDir()
+	blocker := filepath.Join(dir, "not-a-dir")
+	require.NoError(t, os.WriteFile(blocker, nil, 0o644))
+	marker := filepath.Join(dir, "ran")
+
+	err := runInOwnSession("touch "+marker, filepath.Join(blocker, "out.log"))
+
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "could not create the directory")
+	assert.NoFileExists(t, marker, "the command must not run without its output file")
+}
+
+func TestRunInOwnSession_RejectsEmptyInputs(t *testing.T) {
+	out := filepath.Join(t.TempDir(), "out.log")
+	assert.ErrorContains(t, runInOwnSession("", out), "a script is required")
+	assert.ErrorContains(t, runInOwnSession("  ", out), "a script is required")
+	assert.ErrorContains(t, runInOwnSession("true", ""), "a file for the command's output is required")
+	assert.NoFileExists(t, out)
+}
+
+// outliveEnv makes the test binary act as a CLI that starts a hop command and
+// dies while the command still writes.
+const outliveEnv = "SOLO_WEAVER_TEST_OUTLIVE_DIR"
+
+func TestRunInOwnSession_TheCommandOutlivesTheCLI(t *testing.T) {
+	if dir := os.Getenv(outliveEnv); dir != "" {
+		script := "for i in $(seq 1 40); do echo line $i; echo err $i >&2; sleep 0.05; done; echo done > " + filepath.Join(dir, "marker")
+		go func() { _ = runInOwnSession(script, filepath.Join(dir, "out.log")) }()
+		time.Sleep(300 * time.Millisecond)
+		os.Exit(0)
+	}
+
+	dir := t.TempDir()
+	cli := exec.Command(os.Args[0], "-test.run=^TestRunInOwnSession_TheCommandOutlivesTheCLI$")
+	cli.Env = append(os.Environ(), outliveEnv+"="+dir)
+	require.NoError(t, cli.Run())
+
+	require.Eventually(t, func() bool {
+		_, err := os.Stat(filepath.Join(dir, "marker"))
+		return err == nil
+	}, 10*time.Second, 50*time.Millisecond, "the command died with the CLI")
+	assert.Contains(t, readFile(t, filepath.Join(dir, "out.log")), "err 40\n")
+}
+
+func TestReadTail(t *testing.T) {
+	file := filepath.Join(t.TempDir(), "out.log")
+	write := func(s string) { require.NoError(t, os.WriteFile(file, []byte(s), 0o600)) }
+
+	write("a\nb\nc\n")
+	got, err := readTail(file, 2, 1024)
+	require.NoError(t, err)
+	assert.Equal(t, "b\nc", got)
+
+	write("")
+	got, err = readTail(file, 2, 1024)
+	require.NoError(t, err)
+	assert.Empty(t, got)
+
+	write(strings.Repeat("x", 100) + "\nshort\n")
+	got, err = readTail(file, 5, 20)
+	require.NoError(t, err)
+	assert.Equal(t, "short", got, "a line cut by the byte bound is dropped")
+
+	write(strings.Repeat("y", 100))
+	got, err = readTail(file, 5, 20)
+	require.NoError(t, err)
+	assert.Equal(t, strings.Repeat("y", 20), got, "a single line longer than the bound keeps its end")
+
+	write(strings.Repeat("z", 100) + "\n")
+	got, err = readTail(file, 5, 20)
+	require.NoError(t, err)
+	assert.Equal(t, strings.Repeat("z", 19), got, "so does one that ends the file with a newline")
+
+	write("\n\n\n")
+	got, err = readTail(file, 5, 20)
+	require.NoError(t, err)
+	assert.Empty(t, got)
+
+	_, err = readTail(filepath.Join(t.TempDir(), "missing"), 2, 1024)
+	assert.Error(t, err)
+	_, err = readTail(file, 0, 1024)
+	assert.Error(t, err)
+	_, err = readTail(file, 2, -1)
+	assert.Error(t, err)
+}
+
+func TestRedactSecrets(t *testing.T) {
+	key := strings.Repeat("0123456789abcdef", 4)
+	for _, tc := range []struct{ name, in, want string }{
+		{"bootstrap token", "token: abcdef.0123456789abcdef", "token: [redacted token]"},
+		{"certificate key", "--certificate-key " + key, "--certificate-key [redacted key]"},
+		{"certificate key alone on a line", "[upload-certs] Using certificate key:\n" + key, "[upload-certs] Using certificate key:\n[redacted key]"},
+		{"image digest kept", "image@sha256:" + key, "image@sha256:" + key},
+		{"container id kept", "cri-o://" + key, "cri-o://" + key},
+		{"PEM block", "a\n-----BEGIN RSA PRIVATE KEY-----\nMIIE\n-----END RSA PRIVATE KEY-----\nb", "a\n[redacted PEM block]\nb"},
+		{"PEM block cut by the tail", "a\n-----BEGIN CERTIFICATE-----\nMIIE", "a\n[redacted PEM block]"},
+		{"PEM block whose BEGIN is before the tail", "MIIE\nAbCd\n-----END PRIVATE KEY-----\nb", "[redacted PEM block]\nb"},
+		{"plain kubeadm output", "[upgrade/version] You have chosen to change the cluster version to \"v1.34.13\"", "[upgrade/version] You have chosen to change the cluster version to \"v1.34.13\""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			assert.Equal(t, tc.want, redactSecrets(tc.in))
+		})
+	}
+}
+
+func readFile(t *testing.T, file string) string {
+	t.Helper()
+	b, err := os.ReadFile(file)
+	require.NoError(t, err)
+	return string(b)
 }
 
 // fakeProc points procDir at a directory with one cmdline per pid.
@@ -81,7 +220,7 @@ func TestStillRunning(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			fakeProc(t, tc.procs)
-			err := stillRunning("kubeadm", "upgrade")
+			err := stillRunning("kubeadm", "upgrade", "/logs/kubeadm-upgrade-apply.log")
 			if tc.wantPid == 0 {
 				require.NoError(t, err)
 				return
@@ -90,6 +229,7 @@ func TestStillRunning(t *testing.T) {
 			assert.Contains(t, err.Error(), "'kubeadm upgrade' is still running as pid "+strconv.Itoa(tc.wantPid))
 			hints, _ := errx.Hints(err)
 			assert.Contains(t, strings.Join(hints, "\n"), "ps -p "+strconv.Itoa(tc.wantPid))
+			assert.Contains(t, strings.Join(hints, "\n"), "If a stopped run started it, follow its output: sudo tail -f /logs/kubeadm-upgrade-apply.log")
 		})
 	}
 
@@ -97,10 +237,11 @@ func TestStillRunning(t *testing.T) {
 		orig := procDir
 		procDir = filepath.Join(t.TempDir(), "missing")
 		t.Cleanup(func() { procDir = orig })
-		require.NoError(t, stillRunning("kubeadm", "upgrade"))
+		require.NoError(t, stillRunning("kubeadm", "upgrade", "/logs/out.log"))
 	})
-	t.Run("needs a binary and a subcommand", func(t *testing.T) {
-		require.Error(t, stillRunning("", "upgrade"))
-		require.Error(t, stillRunning("kubeadm", ""))
+	t.Run("needs a binary, a subcommand and an output file", func(t *testing.T) {
+		require.Error(t, stillRunning("", "upgrade", "/logs/out.log"))
+		require.Error(t, stillRunning("kubeadm", "", "/logs/out.log"))
+		require.Error(t, stillRunning("kubeadm", "upgrade", ""))
 	})
 }
