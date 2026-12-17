@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/automa-saga/automa"
 	"github.com/automa-saga/errx"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -102,15 +103,21 @@ const outliveEnv = "SOLO_WEAVER_TEST_OUTLIVE_DIR"
 func TestRunInOwnSession_TheCommandOutlivesTheCLI(t *testing.T) {
 	if dir := os.Getenv(outliveEnv); dir != "" {
 		script := "for i in $(seq 1 40); do echo line $i; echo err $i >&2; sleep 0.05; done; echo done > " + filepath.Join(dir, "marker")
-		go func() { _ = runInOwnSession(script, filepath.Join(dir, "out.log")) }()
-		time.Sleep(300 * time.Millisecond)
-		os.Exit(0)
+		out := filepath.Join(dir, "out.log")
+		go func() { _ = runInOwnSession(script, out) }()
+		// Die once the command writes, so it is mid-run.
+		for deadline := time.Now().Add(10 * time.Second); time.Now().Before(deadline); time.Sleep(10 * time.Millisecond) {
+			if info, err := os.Stat(out); err == nil && info.Size() > 0 {
+				os.Exit(0)
+			}
+		}
+		os.Exit(3)
 	}
 
 	dir := t.TempDir()
 	cli := exec.Command(os.Args[0], "-test.run=^TestRunInOwnSession_TheCommandOutlivesTheCLI$")
 	cli.Env = append(os.Environ(), outliveEnv+"="+dir)
-	require.NoError(t, cli.Run())
+	require.NoError(t, cli.Run(), "the command wrote nothing within 10 s")
 
 	require.Eventually(t, func() bool {
 		_, err := os.Stat(filepath.Join(dir, "marker"))
@@ -119,45 +126,119 @@ func TestRunInOwnSession_TheCommandOutlivesTheCLI(t *testing.T) {
 	assert.Contains(t, readFile(t, filepath.Join(dir, "out.log")), "err 40\n")
 }
 
+func TestRunInOwnSession_DoesNotFollowWhatIsAtThePath(t *testing.T) {
+	dir := t.TempDir()
+	victim := filepath.Join(dir, "victim")
+	require.NoError(t, os.WriteFile(victim, []byte("keep\n"), 0o644))
+	for _, link := range []func(string, string) error{os.Symlink, os.Link} {
+		out := filepath.Join(dir, "out.log")
+		require.NoError(t, link(victim, out))
+
+		require.NoError(t, runInOwnSession("echo hi", out))
+
+		assert.Equal(t, "keep\n", readFile(t, victim), "the file the link names is untouched")
+		assert.Equal(t, "hi\n", readFile(t, out))
+		info, err := os.Lstat(out)
+		require.NoError(t, err)
+		assert.True(t, info.Mode().IsRegular())
+		assert.Equal(t, os.FileMode(0o600), info.Mode().Perm())
+		require.NoError(t, os.Remove(out))
+	}
+}
+
+func TestRunInOwnSession_QuotesTheFileTheCommandWrote(t *testing.T) {
+	out := filepath.Join(t.TempDir(), "out.log")
+	script := "echo written; rm " + out + "; echo decoy > " + out + "; exit 1"
+
+	err := runInOwnSession(script, out)
+
+	require.Error(t, err)
+	msg := err.Error()
+	assert.True(t, strings.HasSuffix(msg, ":\nwritten"), msg)
+}
+
+func TestRunInOwnSession_AFailureMasksAKeyWhoseLabelIsCutOff(t *testing.T) {
+	out := filepath.Join(t.TempDir(), "out.log")
+	h := "0123456789abcdef"
+	script := "echo 'Using certificate key:'; printf '%s%s%s%s\\n' " + strings.Repeat(h+" ", 4) + "; for i in $(seq 1 19); do echo line $i; done; exit 1"
+
+	err := runInOwnSession(script, out)
+
+	require.Error(t, err)
+	assert.NotContains(t, err.Error(), strings.Repeat(h, 4))
+	assert.Contains(t, err.Error(), "[redacted key]\nline 1\n")
+}
+
+func TestRunInOwnSession_BashThatDoesNotStartIsNotAFailedCommand(t *testing.T) {
+	t.Setenv("PATH", t.TempDir())
+	out := filepath.Join(t.TempDir(), "out.log")
+
+	err := runInOwnSession("true", out)
+
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "could not start the command")
+	notStarted := hopCommandNotStarted(err, out)
+	require.Error(t, notStarted)
+	hints, _ := errx.Hints(notStarted)
+	assert.Contains(t, strings.Join(hints, "\n"), "The command did not run")
+	assert.Nil(t, hopCommandNotStarted(automa.StepExecutionError.New("command failed"), out))
+}
+
 func TestReadTail(t *testing.T) {
 	file := filepath.Join(t.TempDir(), "out.log")
 	write := func(s string) { require.NoError(t, os.WriteFile(file, []byte(s), 0o600)) }
+	tail := func(_ string, lines, maxBytes int) (string, error) {
+		f, err := os.Open(file)
+		require.NoError(t, err)
+		defer func() { _ = f.Close() }()
+		return readTail(f, lines, maxBytes)
+	}
 
 	write("a\nb\nc\n")
-	got, err := readTail(file, 2, 1024)
+	got, err := tail(file, 2, 1024)
 	require.NoError(t, err)
 	assert.Equal(t, "b\nc", got)
 
 	write("")
-	got, err = readTail(file, 2, 1024)
+	got, err = tail(file, 2, 1024)
 	require.NoError(t, err)
 	assert.Empty(t, got)
 
 	write(strings.Repeat("x", 100) + "\nshort\n")
-	got, err = readTail(file, 5, 20)
+	got, err = tail(file, 5, 20)
 	require.NoError(t, err)
 	assert.Equal(t, "short", got, "a line cut by the byte bound is dropped")
 
 	write(strings.Repeat("y", 100))
-	got, err = readTail(file, 5, 20)
+	got, err = tail(file, 5, 20)
 	require.NoError(t, err)
 	assert.Equal(t, strings.Repeat("y", 20), got, "a single line longer than the bound keeps its end")
 
 	write(strings.Repeat("z", 100) + "\n")
-	got, err = readTail(file, 5, 20)
+	got, err = tail(file, 5, 20)
 	require.NoError(t, err)
 	assert.Equal(t, strings.Repeat("z", 19), got, "so does one that ends the file with a newline")
 
 	write("\n\n\n")
-	got, err = readTail(file, 5, 20)
+	got, err = tail(file, 5, 20)
 	require.NoError(t, err)
 	assert.Empty(t, got)
 
-	_, err = readTail(filepath.Join(t.TempDir(), "missing"), 2, 1024)
+	write("a\nbcd\n")
+	got, err = tail(file, 5, 4)
+	require.NoError(t, err)
+	assert.Equal(t, "bcd", got, "a window that starts on a line boundary keeps its first line")
+
+	write("x\n" + strings.Repeat("0123456789abcdef", 4) + "\n")
+	got, err = tail(file, 5, 1024)
+	require.NoError(t, err)
+	assert.Equal(t, "x\n[redacted key]", got, "the tail is masked")
+
+	_, err = readTail(nil, 2, 1024)
 	assert.Error(t, err)
-	_, err = readTail(file, 0, 1024)
+	_, err = tail(file, 0, 1024)
 	assert.Error(t, err)
-	_, err = readTail(file, 2, -1)
+	_, err = tail(file, 2, -1)
 	assert.Error(t, err)
 }
 
@@ -167,6 +248,8 @@ func TestRedactSecrets(t *testing.T) {
 		{"bootstrap token", "token: abcdef.0123456789abcdef", "token: [redacted token]"},
 		{"certificate key", "--certificate-key " + key, "--certificate-key [redacted key]"},
 		{"certificate key alone on a line", "[upload-certs] Using certificate key:\n" + key, "[upload-certs] Using certificate key:\n[redacted key]"},
+		{"certificate key whose label is cut off", "  " + key + "\nnext", "  [redacted key]\nnext"},
+		{"64 hex chars inside a line kept", "container " + key + " exited", "container " + key + " exited"},
 		{"image digest kept", "image@sha256:" + key, "image@sha256:" + key},
 		{"container id kept", "cri-o://" + key, "cri-o://" + key},
 		{"PEM block", "a\n-----BEGIN RSA PRIVATE KEY-----\nMIIE\n-----END RSA PRIVATE KEY-----\nb", "a\n[redacted PEM block]\nb"},

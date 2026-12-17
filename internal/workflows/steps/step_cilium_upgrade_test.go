@@ -70,7 +70,8 @@ type ciliumHopHarness struct {
 	charts   []string
 	scripts  []string
 	outputs  []string // the files the scripts' output went to
-	runErr   error    // returned by the next script run
+	runErr   error    // returned by the next script run, as a command that failed
+	startErr error    // returned by the next script run, as a command that did not start
 	verified []string // the artifacts whose installed versions were read
 	cliAt    []string // the versions the installed cilium CLI matches
 	config   string
@@ -106,8 +107,11 @@ func newCiliumHopHarness(t *testing.T, health ...ciliumHealth) *ciliumHopHarness
 	procDir = t.TempDir()
 	runHopCommand = func(script, output string) error {
 		h.scripts, h.outputs = append(h.scripts, script), append(h.outputs, output)
-		err := h.runErr
-		h.runErr = nil
+		err, startErr := h.runErr, h.startErr
+		h.runErr, h.startErr = nil, nil
+		if startErr != nil {
+			return startErr
+		}
 		if err != nil {
 			return automa.StepExecutionError.Wrap(err, "command failed")
 		}
@@ -288,6 +292,22 @@ func TestCiliumHop_FailedUpgradeNamesItsOutput(t *testing.T) {
 	assert.ErrorContains(t, last.Error, "'cilium upgrade' to 1.19.10 failed")
 	hints, _ := errx.Hints(last.Error)
 	assert.Contains(t, strings.Join(hints, "\n"), hopOutputPath(ciliumUpgradeOutput))
+}
+
+func TestCiliumHop_UpgradeThatDidNotStartIsNotAFailedUpgrade(t *testing.T) {
+	h := newCiliumHopHarness(t, healthyCilium("1.18.16"))
+	h.helm.EXPECT().IsInstalled(gomock.Any(), gomock.Any()).Return(false, nil).AnyTimes()
+	h.helm.EXPECT().InstallChart(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Return(&release.Release{}, nil)
+	h.startErr = errorx.ExternalError.New("could not create the directory for the output")
+
+	reports := runSteps(t, hopSteps("1.18.16", "1.19.10"))
+
+	last := reports[len(reports)-1]
+	assert.Equal(t, "upgrade-cilium-cni", last.Id)
+	assert.Equal(t, automa.StatusFailed, last.Status)
+	assert.NotContains(t, last.Error.Error(), "'cilium upgrade' to 1.19.10 failed")
+	hints, _ := errx.Hints(last.Error)
+	assert.Contains(t, strings.Join(hints, "\n"), "The command did not run")
 }
 
 func TestCiliumHop_HealthGateTimesOut(t *testing.T) {

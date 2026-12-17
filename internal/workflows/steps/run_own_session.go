@@ -72,28 +72,25 @@ func runInOwnSession(script, outputFile string) error {
 	if outputFile == "" {
 		return errorx.IllegalArgument.New("a file for the command's output is required")
 	}
-	if err := os.MkdirAll(filepath.Dir(outputFile), 0o755); err != nil {
-		return errorx.ExternalError.Wrap(err, "could not create the directory for %s", outputFile)
-	}
-	f, err := os.OpenFile(outputFile, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
+	f, err := createOutputFile(outputFile)
 	if err != nil {
-		return errorx.ExternalError.Wrap(err, "could not open %s for the command's output", outputFile)
+		return err
 	}
 	defer func() { _ = f.Close() }()
-	// O_TRUNC keeps the mode of a file that already exists.
-	if err := f.Chmod(0o600); err != nil {
-		return errorx.ExternalError.Wrap(err, "could not make %s readable by root only", outputFile)
-	}
 
 	logx.As().Info().Str("output", outputFile).Msg("Running a hop command; its output goes to the file")
 	c := exec.Command("bash", "-c", script)
 	c.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
 	c.Stdout, c.Stderr = f, f
-	runErr := c.Run()
+	if err := c.Start(); err != nil {
+		return errorx.ExternalError.Wrap(err, "could not start the command")
+	}
+	runErr := c.Wait()
 	if runErr == nil {
 		return nil
 	}
-	tail, err := readTail(outputFile, outputTailLines, outputTailBytes)
+	// The tail is read through f: the path can name another file by now.
+	tail, err := readTail(f, outputTailLines, outputTailBytes)
 	if err != nil {
 		return automa.StepExecutionError.New("command failed: %s\nerror: %v\nits output is in %s, which could not be read: %v",
 			script, runErr, outputFile, err)
@@ -102,35 +99,52 @@ func runInOwnSession(script, outputFile string) error {
 		tail = "(none)"
 	}
 	return automa.StepExecutionError.New("command failed: %s\nerror: %v\nlast lines of its output (all of it is in %s):\n%s",
-		script, runErr, outputFile, redactSecrets(tail))
+		script, runErr, outputFile, tail)
 }
 
-// readTail returns up to the last lines of file, from no more than its last
-// maxBytes.
-func readTail(file string, lines, maxBytes int) (string, error) {
-	if lines <= 0 || maxBytes <= 0 {
-		return "", errorx.IllegalArgument.New("lines and maxBytes must be positive, got %d and %d", lines, maxBytes)
+// createOutputFile creates file for root alone. The logs dir is writable by
+// the weaver group, so whatever has that name is removed first, and the file
+// is created exclusively: O_EXCL also refuses a symlink put there in between.
+func createOutputFile(file string) (*os.File, error) {
+	if err := os.MkdirAll(filepath.Dir(file), 0o755); err != nil {
+		return nil, errorx.ExternalError.Wrap(err, "could not create the directory for %s", file)
 	}
-	f, err := os.Open(file)
+	if err := os.Remove(file); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return nil, errorx.ExternalError.Wrap(err, "could not remove the previous %s", file)
+	}
+	f, err := os.OpenFile(file, os.O_CREATE|os.O_EXCL|os.O_RDWR, 0o600)
 	if err != nil {
-		return "", err
+		return nil, errorx.ExternalError.Wrap(err, "could not create %s for the command's output", file)
 	}
-	defer func() { _ = f.Close() }()
+	return f, nil
+}
+
+// readTail returns up to the last lines of f, from no more than its last
+// maxBytes, with secrets masked. Masking runs before the lines are cut, so a
+// secret keeps the line that gives its context.
+func readTail(f *os.File, lines, maxBytes int) (string, error) {
+	if f == nil || lines <= 0 || maxBytes <= 0 {
+		return "", errorx.IllegalArgument.New("a file and positive lines and maxBytes are required, got %d and %d", lines, maxBytes)
+	}
 	info, err := f.Stat()
 	if err != nil {
 		return "", err
 	}
-	start := info.Size() - int64(maxBytes)
-	if start < 0 {
-		start = 0
-	}
-	buf := make([]byte, info.Size()-start)
-	if _, err := f.ReadAt(buf, start); err != nil && !errors.Is(err, io.EOF) {
+	start := max(info.Size()-int64(maxBytes), 0)
+	// One byte more tells whether the window starts on a line boundary.
+	from := max(start-1, 0)
+	buf := make([]byte, info.Size()-from)
+	if _, err := f.ReadAt(buf, from); err != nil && !errors.Is(err, io.EOF) {
 		return "", err
 	}
-	buf = bytes.TrimRight(buf, "\n")
+	cut := false
 	if start > 0 {
-		// The first line read is likely cut; a single line keeps its end.
+		cut = buf[0] != '\n'
+		buf = buf[1:]
+	}
+	buf = bytes.TrimRight(buf, "\n")
+	if cut {
+		// A single line keeps its end.
 		if i := bytes.IndexByte(buf, '\n'); i >= 0 {
 			buf = buf[i+1:]
 		}
@@ -138,7 +152,7 @@ func readTail(file string, lines, maxBytes int) (string, error) {
 	if len(buf) == 0 {
 		return "", nil
 	}
-	all := strings.Split(string(buf), "\n")
+	all := strings.Split(redactSecrets(string(buf)), "\n")
 	if len(all) > lines {
 		all = all[len(all)-lines:]
 	}
@@ -151,6 +165,9 @@ var (
 	pemBlockEnd    = regexp.MustCompile(`(?s)\A.*?-----END [A-Z0-9 ]+-----`)
 	bootstrapToken = regexp.MustCompile(`\b[a-z0-9]{6}\.[a-z0-9]{16}\b`)
 	certificateKey = regexp.MustCompile(`(?i)(certificate[- ]key:?\s*)[0-9a-f]{64}\b`)
+	// kubeadm prints a certificate key alone on the line after its label,
+	// which the byte bound can cut off.
+	keyAloneOnALine = regexp.MustCompile(`(?m)^([ \t]*)[0-9a-f]{64}[ \t]*$`)
 )
 
 // redactSecrets masks the secrets kubeadm can print, should one appear in
@@ -160,18 +177,19 @@ func redactSecrets(s string) string {
 	s = pemBlock.ReplaceAllString(s, "[redacted PEM block]")
 	s = pemBlockEnd.ReplaceAllString(s, "[redacted PEM block]")
 	s = bootstrapToken.ReplaceAllString(s, "[redacted token]")
-	return certificateKey.ReplaceAllString(s, "${1}[redacted key]")
+	s = certificateKey.ReplaceAllString(s, "${1}[redacted key]")
+	return keyAloneOnALine.ReplaceAllString(s, "${1}[redacted key]")
 }
 
-// hopCommandNotStarted fails a hop whose command did not run because its
-// output file could not be set up. runInOwnSession reports a command that ran
-// and failed as a StepExecutionError, and anything else before it starts.
+// hopCommandNotStarted fails a hop whose command did not run: its output file
+// could not be set up, or bash did not start. runInOwnSession reports a
+// command that ran and failed as a StepExecutionError.
 func hopCommandNotStarted(err error, output string) error {
 	if errorx.IsOfType(err, automa.StepExecutionError) {
 		return nil
 	}
 	return errx.Decorate(err, reasons.PreconditionNotMet,
-		fmt.Sprintf("The command did not run. Make %s a directory root can write to, then re-run the upgrade", path.Dir(output)))
+		fmt.Sprintf("The command did not run. Fix the cause above (root must be able to create files in %s), then re-run the upgrade", path.Dir(output)))
 }
 
 // stillRunning fails when `binary subcommand` runs on the host, as one left by
