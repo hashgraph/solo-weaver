@@ -50,17 +50,20 @@ task catalog:check -- -charts
 ```
 
 For each `kubernetes:` minor, it takes the newest catalog `kubelet` of that
-minor and each chart version at or above the minor's minimum. It pulls the
+minor and each chart version at or above the minor's minimum. A version whose
+catalog `kubernetes:` range leaves out the minor is skipped. It pulls the
 chart, checks its digest, and fails on:
 
 - a `kubeVersion` in `Chart.yaml` that excludes any catalog `kubelet` version
   of the minor;
-- a chart that does not render with the values a charts hop gives it;
+- a chart that does not render as an upgrade with the values a charts hop
+  gives it, or that is missing a subchart it depends on;
 - a rendered object whose built-in API the newest `kubelet` of the minor does
   not serve by default. The served APIs come from
   `api/openapi-spec/swagger.json` at the Kubernetes release tag, without alpha
   and beta versions, which a default API server turns off. Templates see that
-  list as `.Capabilities.APIVersions`.
+  list as `.Capabilities.APIVersions`. The items of a `List` are checked one
+  by one.
 
 The output adds a `note:` line for each chart the check covers only in part:
 

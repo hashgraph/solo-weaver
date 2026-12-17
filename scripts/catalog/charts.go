@@ -138,26 +138,43 @@ func checkChartOn(meta software.ChartMetadata, version, path string, kubelets []
 	return slices.Compact(msgs)
 }
 
-// allowedVersions are the chart versions at or above minor k's minimum, in
-// ascending order. A chart k does not name is allowed at every version.
+// allowedVersions are the chart versions at or above minor k's minimum whose
+// own Kubernetes range, where the catalog records one, includes k; ascending.
+// A chart k does not name has no minimum.
 func allowedVersions(meta *software.ChartMetadata, k software.KubernetesMinor) []string {
-	all := sortedVersions(meta.Versions)
-	minimum, ok := k.Charts[meta.Name]
-	if !ok {
-		return all
-	}
-	floor, err := semver.NewSemver(string(minimum))
-	if err != nil {
-		return all // the loader rejects a bad minimum
-	}
-	var out []string
-	for _, v := range all {
-		sv, err := semver.NewSemver(v)
-		if err == nil && sv.GreaterOrEqual(floor) {
-			out = append(out, v)
+	var floor *semver.Semver
+	if minimum, ok := k.Charts[meta.Name]; ok {
+		f, err := semver.NewSemver(string(minimum))
+		if err == nil { // the loader rejects a bad minimum
+			floor = &f
 		}
 	}
+	var out []string
+	for _, v := range sortedVersions(meta.Versions) {
+		if floor != nil {
+			sv, err := semver.NewSemver(v)
+			if err != nil || !sv.GreaterOrEqual(*floor) {
+				continue
+			}
+		}
+		if r := meta.Versions[software.Version(v)].Kubernetes; r != nil && !minorWithin(k.Minor, r.Min, r.Max) {
+			continue
+		}
+		out = append(out, v)
+	}
 	return out
+}
+
+// minorWithin reports whether minor is in the inclusive range lo to hi. The
+// loader rejects malformed minors, so a parse error means no.
+func minorWithin(minor, lo, hi string) bool {
+	m, errM := semver.NewSemver(minor + ".0")
+	l, errL := semver.NewSemver(lo + ".0")
+	h, errH := semver.NewSemver(hi + ".0")
+	if errM != nil || errL != nil || errH != nil {
+		return false
+	}
+	return m.GreaterOrEqual(l) && m.LessOrEqual(h)
 }
 
 // kubeletsOf returns the catalog kubelet versions of minor, ascending.

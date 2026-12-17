@@ -21,6 +21,11 @@ import (
 	"helm.sh/helm/v3/pkg/storage/driver"
 )
 
+// removedGroups are built-in groups that Kubernetes removed outright, so no
+// swagger.json the catalog can name lists them. Without them, a dotted group
+// missing from swagger.json would pass as a CRD group.
+var removedGroups = []string{"auditregistration.k8s.io", "settings.k8s.io"}
+
 // servedAPIs is what one Kubernetes release serves, read from its swagger.json.
 type servedAPIs struct {
 	kinds  map[string]bool // "group/version/Kind"; core is "v1/Kind"
@@ -48,6 +53,9 @@ func parseServedAPIs(raw []byte) (servedAPIs, error) {
 		return servedAPIs{}, errorx.IllegalFormat.Wrap(err, "parse swagger.json")
 	}
 	apis := servedAPIs{kinds: map[string]bool{}, groups: map[string]bool{}}
+	for _, g := range removedGroups {
+		apis.groups[g] = true
+	}
 	gvs := map[string]bool{}
 	for name, def := range doc.Definitions {
 		if strings.HasPrefix(name, "io.k8s.apimachinery.pkg.apis.meta.") {
@@ -101,10 +109,16 @@ type object struct {
 	apiVersion, kind string
 }
 
-// renderChart renders ch the way `helm template` does, with the given
-// Kubernetes version and API list in place of the client's defaults, and
+// renderChart renders ch the way `helm template --is-upgrade` does, with the
+// given Kubernetes version and API list in place of the client's defaults, and
 // returns every object it renders, hooks and CRDs included.
 func renderChart(ch *chart.Chart, opts *values.Options, namespace, release, kubeVersion string, apis chartutil.VersionSet) ([]object, error) {
+	// Install.Run renders without a missing subchart; the charts hop refuses one.
+	if deps := ch.Metadata.Dependencies; deps != nil {
+		if err := action.CheckDependencies(ch, deps); err != nil {
+			return nil, errorx.IllegalState.Wrap(err, "chart dependencies")
+		}
+	}
 	vals, err := opts.MergeValues(getter.All(cli.New()))
 	if err != nil {
 		return nil, errorx.IllegalArgument.Wrap(err, "merge values")
@@ -133,6 +147,7 @@ func renderChart(ch *chart.Chart, opts *values.Options, namespace, release, kube
 	install.DryRunOption = "client"
 	install.Replace = true
 	install.IncludeCRDs = true
+	install.IsUpgrade = true // the charts hop upgrades
 	install.ReleaseName = release
 	install.Namespace = namespace
 
@@ -148,21 +163,37 @@ func renderChart(ch *chart.Chart, opts *values.Options, namespace, release, kube
 	for _, m := range manifests {
 		dec := yaml.NewDecoder(strings.NewReader(m))
 		for {
-			var o struct {
-				APIVersion string `yaml:"apiVersion"`
-				Kind       string `yaml:"kind"`
-			}
-			err := dec.Decode(&o)
+			var doc manifestObject
+			err := dec.Decode(&doc)
 			if err == io.EOF {
 				break
 			}
 			if err != nil {
 				return nil, errorx.IllegalFormat.Wrap(err, "parse rendered manifest")
 			}
-			if o.Kind != "" {
-				objects = append(objects, object{o.APIVersion, o.Kind})
-			}
+			objects = doc.flatten(objects)
 		}
 	}
 	return objects, nil
+}
+
+type manifestObject struct {
+	APIVersion string           `yaml:"apiVersion"`
+	Kind       string           `yaml:"kind"`
+	Items      []manifestObject `yaml:"items"`
+}
+
+// flatten appends o to out, or its items when o is a list: Helm applies a
+// list's items, not the list.
+func (o manifestObject) flatten(out []object) []object {
+	if o.Kind == "" {
+		return out
+	}
+	if strings.HasSuffix(o.Kind, "List") && o.Items != nil {
+		for _, item := range o.Items {
+			out = item.flatten(out)
+		}
+		return out
+	}
+	return append(out, object{o.APIVersion, o.Kind})
 }

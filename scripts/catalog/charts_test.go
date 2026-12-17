@@ -179,6 +179,29 @@ func TestCheckCharts_Findings(t *testing.T) {
 			},
 		},
 		{
+			name: "a version is skipped on minors outside its Kubernetes range",
+			edits: []edit{{"cilium.yaml",
+				"      kubernetes: {min: '1.33', max: '1.36'}\n",
+				"      kubernetes: {min: '1.33', max: '1.36'}\n    1.19.0:\n      algorithm: 'sha256'\n      checksum: 'c0'\n      kubernetes: {min: '1.31', max: '1.34'}\n"}},
+			setup: func(_ *testing.T, f *fakeSource) { f.charts["cilium 1.19.0"] = "old-kube" },
+		},
+		{
+			name:  "templates render in an upgrade",
+			setup: func(_ *testing.T, f *fakeSource) { f.charts["metallb 0.16.1"] = "upgrade-only" },
+			want: []string{
+				"chart: metallb 0.16.1 on 1.34.2: renders extensions/v1beta1 Ingress, which Kubernetes 1.34.2 does not serve",
+				"chart: metallb 0.16.1 on 1.35.1: renders extensions/v1beta1 Ingress, which Kubernetes 1.35.1 does not serve",
+			},
+		},
+		{
+			name:  "the items of a list are checked, not the list",
+			setup: func(_ *testing.T, f *fakeSource) { f.charts["metallb 0.16.1"] = "list" },
+			want: []string{
+				"chart: metallb 0.16.1 on 1.34.2: renders extensions/v1beta1 Ingress, which Kubernetes 1.34.2 does not serve",
+				"chart: metallb 0.16.1 on 1.35.1: renders extensions/v1beta1 Ingress, which Kubernetes 1.35.1 does not serve",
+			},
+		},
+		{
 			name:  "pull failure",
 			setup: func(_ *testing.T, f *fakeSource) { delete(f.charts, "metallb 0.15.2") },
 			want:  []string{"chart: metallb 0.15.2: pull: common.external_error: not found"},
@@ -243,6 +266,25 @@ func TestCheckCharts_RenderFailure(t *testing.T) {
 	}
 }
 
+func TestCheckCharts_MissingSubchart(t *testing.T) {
+	f := newFakeSource()
+	f.charts["metallb 0.16.1"] = "missing-dep"
+	findings, _ := chartCheck(t, fixtureWith(t), f)
+	require.Len(t, findings, 2)
+	for _, s := range findings {
+		assert.Contains(t, s, "render: ")
+		assert.Contains(t, s, "missing in charts/ directory: sub")
+	}
+}
+
+func TestMinorWithin(t *testing.T) {
+	assert.True(t, minorWithin("1.33", "1.33", "1.36"))
+	assert.True(t, minorWithin("1.36", "1.33", "1.36"))
+	assert.False(t, minorWithin("1.32", "1.33", "1.36"))
+	assert.False(t, minorWithin("1.37", "1.33", "1.36"))
+	assert.False(t, minorWithin("bad", "1.33", "1.36"))
+}
+
 func TestCheckCharts_IsDeterministic(t *testing.T) {
 	f := newFakeSource()
 	f.charts["metallb 0.15.2"] = "removed-api"
@@ -288,8 +330,9 @@ func TestServedAPIs_Serves(t *testing.T) {
 		{"apps/v1", "Deployment", true},
 		{"apps/v1beta2", "Deployment", false},
 		{"policy/v1beta1", "PodDisruptionBudget", false},
-		{"extensions/v1beta1", "Ingress", false}, // removed group, no dot
-		{"example.com/v1", "Widget", true},       // CRD group
+		{"extensions/v1beta1", "Ingress", false},         // removed group, no dot
+		{"example.com/v1", "Widget", true},               // CRD group
+		{"settings.k8s.io/v1alpha1", "PodPreset", false}, // removed group with a dot
 		{"apiextensions.k8s.io/v1beta1", "CustomResourceDefinition", false},
 	}
 	for _, tt := range tests {
