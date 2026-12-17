@@ -42,7 +42,40 @@ It reads the files on disk and changes nothing. It fails on:
 - an upgrade step between two catalog minors that no Cilium version covers,
   including steps above the default minor.
 
-PR Checks runs it when `pkg/software/`, the upgrade planner or the tool changes.
+Add `-charts` to also check every chart version on every Kubernetes minor
+that allows it. This needs the network and takes about a minute:
+
+```bash
+task catalog:check -- -charts
+```
+
+For each `kubernetes:` minor, it takes the newest catalog `kubelet` of that
+minor and each chart version at or above the minor's minimum. It pulls the
+chart, checks its digest, and fails on:
+
+- a `kubeVersion` in `Chart.yaml` that excludes any catalog `kubelet` version
+  of the minor;
+- a chart that does not render with the values a charts hop gives it;
+- a rendered object whose built-in API the newest `kubelet` of the minor does
+  not serve by default. The served APIs come from
+  `api/openapi-spec/swagger.json` at the Kubernetes release tag, without alpha
+  and beta versions, which a default API server turns off. Templates see that
+  list as `.Capabilities.APIVersions`.
+
+The output adds a `note:` line for each chart the check covers only in part:
+
+- a chart with no values recipe in
+  `internal/workflows/steps/step_chart_hop.go` (`cilium`,
+  `teleport-cluster-agent`, `solo-operator`) gets the `kubeVersion` check only;
+- `alloy` is rendered with its version's values only, because an upgrade keeps
+  the values the release was installed with, which are not saved anywhere.
+
+Rendering does not catch what only the API server rejects, such as a CRD whose
+validation fails on a newer minor: a real-cluster install still has to. A
+private OCI chart needs `task registry:login:ghcr` first.
+
+PR Checks runs `task catalog:check -- -charts` when `pkg/software/`, `pkg/helm/`,
+the upgrade planner, the charts hop, Alloy's values or the tool changes.
 
 ## Finding a minor's chart minimums
 
