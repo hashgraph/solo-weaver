@@ -310,6 +310,23 @@ func TestJudge_AnUnreadableLaneTreeKeepsTheLastSample(t *testing.T) {
 	assert.Equal(t, laneWorking, laneStatus(t, j, "partner").Status, "compared with the sample before the read error")
 }
 
+// TestJudge_LanesThatAreNeverReadableSayWhy: no reading is kept as a base, so
+// "first reading" would repeat every tick and hide the cause.
+func TestJudge_LanesThatAreNeverReadableSayWhy(t *testing.T) {
+	unread := baseline().build()
+	unread.Devices[1].Error = `common.external_error: tc class 1:30 on dev lxc1 has no counters line; next line: "Sent 100 bytes 2 pkts"`
+	j := newJudge()
+
+	for i := range 3 {
+		j.observe(okChecks(unread), t0.Add(time.Duration(i)*time.Minute))
+	}
+
+	assert.Equal(t, LaneState{Category: "*", Status: laneNotVerified,
+		Detail: "the lane counters on lxc1 could not be read: " +
+			`common.external_error: tc class 1:30 on dev lxc1 has no counters line; next line: "Sent 100 bytes 2 pkts"`},
+		laneStatus(t, j, "*"))
+}
+
 // TestJudge_OlderFormatNeverJudgesLanes is the upgrade guard: a table without
 // counters would otherwise read as "every busy lane is suspicious".
 func TestJudge_OlderFormatNeverJudgesLanes(t *testing.T) {
