@@ -13,6 +13,7 @@ import (
 	"github.com/automa-saga/automa"
 	"github.com/automa-saga/errx"
 	"github.com/golang/mock/gomock"
+	"github.com/joomcode/errorx"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -826,6 +827,26 @@ func TestKubernetesHop_StopStartsNoOtherStep(t *testing.T) {
 		assert.NotContains(t, f.events, "uncordon node1")
 		assert.False(t, f.health.Unschedulable, "the hop never cordoned the node")
 	})
+}
+
+// The first Ctrl-C ends the pre-check's wait: the hop has changed nothing yet.
+func TestKubernetesHop_StopRequestWhileWaitingToStart(t *testing.T) {
+	f := newFakeNode(t, "1.33.13", "1.33.13", "1.34.13")
+	f.apiDown = 1 << 20
+	kubeStartTimeout = time.Hour
+	details := captureStepDetails(t)
+	asked := 0 // the stop arrives after the first wait
+	ctx := WithStopRequest(context.Background(), func() bool { asked++; return asked > 1 })
+
+	report := kubeHopWorkflowRun(t, ctx, "1.33.13", "1.34.13", "1.34.15")
+
+	require.Equal(t, automa.StatusFailed, report.Status)
+	assert.Empty(t, f.events, "nothing changed")
+	failed := lastStep(t, report)
+	assert.Equal(t, "check-kubernetes-healthy", failed.Id)
+	assert.True(t, errorx.IsOfType(failed.Error, ErrStoppedBeforeChange), "%v", failed.Error)
+	assert.ErrorContains(t, failed.Error, "Kubernetes was not changed")
+	assert.Contains(t, strings.Join(*details, "\n"), "waiting for the cluster to be ready: ")
 }
 
 // A command left by a stopped run keeps running in its own session; the hop

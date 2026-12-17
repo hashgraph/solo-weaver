@@ -20,6 +20,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 
+	"github.com/hashgraph/solo-weaver/internal/doctor"
 	"github.com/hashgraph/solo-weaver/internal/kube"
 	"github.com/hashgraph/solo-weaver/internal/proxy"
 	"github.com/hashgraph/solo-weaver/internal/workflows/notify"
@@ -578,31 +579,38 @@ func (h *kubeHop) checkHealthyBefore() automa.Builder {
 			if h.done(ctx, k) {
 				return automa.SkippedReport(stp, automa.WithDetail("Kubernetes already runs "+h.to))
 			}
-			deadline := time.Now().Add(kubeStartTimeout)
-			var err error
-			for {
-				var health kubeHealth
-				health, err = readKubeHealth(ctx, k)
-				if err == nil {
-					p := health.startProblems(h.from, h.to)
-					if len(p) == 0 {
-						return automa.SuccessReport(stp)
-					}
-					err = errorx.IllegalState.New("the cluster cannot start the %s -> %s upgrade: %s", h.from, h.to, strings.Join(p, "; "))
+			var last error
+			outcome, err := waitUntil(ctx, stp, waitSpec{
+				what: "the cluster to be ready", timeout: kubeStartTimeout, interval: kubePollInterval, beforeChange: true,
+			}, func() (string, error) {
+				health, err := readKubeHealth(ctx, k)
+				if err != nil {
+					last = err
+					return doctor.OperatorMessage(err), nil
 				}
-				if time.Now().After(deadline) {
-					break
+				p := health.startProblems(h.from, h.to)
+				if len(p) == 0 {
+					return "", nil
 				}
-				select {
-				case <-ctx.Done():
-					return automa.FailureReport(stp, automa.WithError(errx.Decorate(
-						errorx.IllegalState.Wrap(ctx.Err(), "stopped waiting for the cluster"), reasons.PreconditionNotMet,
-						"Check the node: sudo kubectl --kubeconfig /etc/kubernetes/admin.conf get nodes,pods -n kube-system -o wide",
-						"Run the upgrade again; it continues from where the node is")))
-				case <-time.After(kubePollInterval):
-				}
+				last = errorx.IllegalState.New("the cluster cannot start the %s -> %s upgrade: %s", h.from, h.to, strings.Join(p, "; "))
+				return strings.Join(p, "; "), nil
+			})
+			switch outcome {
+			case waitReady:
+				return automa.SuccessReport(stp)
+			case waitFailed:
+				return automa.FailureReport(stp, automa.WithError(err))
+			case waitStopRequested:
+				return automa.FailureReport(stp, automa.WithError(errx.Decorate(
+					ErrStoppedBeforeChange.New("stopped on request while waiting for the cluster; Kubernetes was not changed"),
+					reasons.PreconditionNotMet, "Run the command again to continue the upgrade")))
+			case waitCancelled:
+				return automa.FailureReport(stp, automa.WithError(errx.Decorate(
+					errorx.IllegalState.Wrap(ctx.Err(), "stopped waiting for the cluster"), reasons.PreconditionNotMet,
+					"Check the node: sudo kubectl --kubeconfig /etc/kubernetes/admin.conf get nodes,pods -n kube-system -o wide",
+					"Run the upgrade again; it continues from where the node is")))
 			}
-			return automa.FailureReport(stp, automa.WithError(errx.Decorate(err, reasons.PreconditionNotMet,
+			return automa.FailureReport(stp, automa.WithError(errx.Decorate(last, reasons.PreconditionNotMet,
 				"Check the node and the control plane: sudo kubectl --kubeconfig /etc/kubernetes/admin.conf get nodes,pods -n kube-system -o wide",
 				"Fix the cluster before upgrading it")))
 		})

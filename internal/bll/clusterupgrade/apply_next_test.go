@@ -27,6 +27,7 @@ type scriptedApply struct {
 	planned int
 	hops    []Hop
 	onHop   func(i int) // called as hop i runs
+	hopCtx  context.Context
 }
 
 func scriptApply(t *testing.T, plans ...Plan) *scriptedApply {
@@ -44,7 +45,8 @@ func scriptApply(t *testing.T, plans ...Plan) *scriptedApply {
 		require.Less(t, i, len(s.plans), "more plans read than scripted")
 		return s.plans[i], nil
 	}
-	applyOneHop = func(_ context.Context, _ LiveSources, _ *state.HeldLocks, _ WorkflowRunner, hop Hop) error {
+	applyOneHop = func(ctx context.Context, _ LiveSources, _ *state.HeldLocks, _ WorkflowRunner, hop Hop) error {
+		s.hopCtx = ctx
 		i := len(s.hops)
 		s.hops = append(s.hops, hop)
 		if s.onHop != nil {
@@ -207,6 +209,54 @@ func TestApply_StopFinishesTheRunningHop(t *testing.T) {
 		assert.Equal(t, []Hop{hopA}, res.Applied)
 		assert.Contains(t, res.Cause, "on request")
 	})
+}
+
+// The hop's steps see the run's stop request, so a step that has changed
+// nothing yet can end on it.
+func TestApply_HopStepsSeeTheStopRequest(t *testing.T) {
+	s := scriptApply(t, planABC, planBC)
+	stopping := false
+
+	_, err, _ := applyWith(t, ApplyOptions{Stopping: func() bool { return stopping }})
+
+	require.NoError(t, err)
+	require.NotNil(t, s.hopCtx)
+	assert.False(t, steps.StopRequested(s.hopCtx))
+	stopping = true
+	assert.True(t, steps.StopRequested(s.hopCtx))
+}
+
+// A hop that ended on the stop request before it changed anything leaves the
+// run interrupted with that hop still to apply.
+func TestApply_StopBeforeTheHopChangedAnything(t *testing.T) {
+	s := scriptApply(t, planABC)
+	stopping := false
+	s.onHop = func(int) { stopping = true }
+	s.hopErr[0] = errx.Decorate(steps.ErrStoppedBeforeChange.New("stopped on request while waiting for Cilium"),
+		reasons.PreconditionNotMet)
+
+	res, err, _ := applyWith(t, ApplyOptions{All: true, Stopping: func() bool { return stopping }})
+
+	require.Error(t, err)
+	assert.Equal(t, OutcomeInterrupted, res.Outcome)
+	assert.Empty(t, res.Applied)
+	assert.Equal(t, planABC.Hops, res.Remaining)
+	assert.Contains(t, res.Cause, "on request before "+hopA.Describe()+" changed the cluster")
+	assert.Len(t, s.hops, 1, "no other hop starts")
+}
+
+// A hop that fails for another reason after a stop request is a failure.
+func TestApply_HopFailureAfterAStopRequestIsAFailure(t *testing.T) {
+	s := scriptApply(t, planABC)
+	stopping := false
+	s.onHop = func(int) { stopping = true }
+	s.hopErr[0] = errx.Decorate(errorx.ExternalError.New("'cilium upgrade' to 1.18.16 failed"), reasons.PreconditionNotMet)
+
+	res, err, _ := applyWith(t, ApplyOptions{All: true, Stopping: func() bool { return stopping }})
+
+	require.Error(t, err)
+	assert.Equal(t, OutcomeFailed, res.Outcome)
+	assert.Contains(t, res.Cause, "'cilium upgrade' to 1.18.16 failed")
 }
 
 // A stop asked for while the question was open applies nothing.

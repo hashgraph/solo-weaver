@@ -251,7 +251,9 @@ the target runs on this Kubernetes.
 **Steps:**
 
 1. Put the cilium CLI on the catalog default (a v0.35 host has 0.18.7). Skipped when it is already there.
-2. Check Cilium is healthy at the start version.
+2. Check Cilium is healthy at the start version. A Cilium still rolling out, as right after a Kubernetes
+   minor hop or a `helm rollback cilium`, is waited for up to 5 minutes; a wrong version or setting refuses
+   at once.
 3. Fetch the target chart with its checksum verified, and re-render `cilium-config`.
 4. Run Cilium's pre-flight DaemonSet so the node pulls the new images, then remove it. It gets Cilium's
    documented pre-flight values plus our API server address, not our full values: those would put Hubble
@@ -435,7 +437,7 @@ A run that applies hops handles Ctrl-C and signals itself. `--plan` and `--dry-r
 
 | Press or signal | What happens |
 |---|---|
-| First Ctrl-C, or SIGHUP | The running hop finishes and is recorded. No other hop starts. A SIGHUP never goes further than this, so a dropped session does not cut a hop short |
+| First Ctrl-C, or SIGHUP | The running hop finishes and is recorded. No other hop starts. A hop still waiting in its first check ends there instead, before it changes the cluster, and the run ends `interrupted`. A SIGHUP never goes further than this, so a dropped session does not cut a hop short |
 | Second Ctrl-C, or SIGTERM | The run's context is cancelled. A wait in the running step ends; a binary swap, `kubeadm upgrade apply`, `cilium upgrade` or a chart's Helm install or upgrade finishes. The next step refuses to start, and the hop fails. The Kubernetes hop's failure handler then starts cri-o and the kubelet and lifts the cordon, which can take minutes |
 | Any Ctrl-C or SIGTERM after that | The terminal is restored and the CLI exits 130 at once. Any start the handler queued goes on in systemd. The next run finishes the hop |
 

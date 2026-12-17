@@ -182,6 +182,7 @@ func Apply(ctx context.Context, src LiveSources, locks *state.HeldLocks, run Wor
 	if ctx, err = withKubeClient(ctx); err != nil {
 		return res, err
 	}
+	ctx = steps.WithStopRequest(ctx, opts.Stopping)
 	if len(plan.Hops) == 0 {
 		logx.As().Info().Str("kubernetes", plan.Target.Kubernetes).Msg("The cluster is at the target; recording it")
 		if err := recordAtTarget(ctx, src, run); err != nil {
@@ -234,8 +235,12 @@ func Apply(ctx context.Context, src LiveSources, locks *state.HeldLocks, run Wor
 		if err := applyOneHop(ctx, src, locks, run, hop); err != nil {
 			res.Remaining = plan.Hops
 			logx.As().Warn().Err(err).Str("kind", string(hop.Kind)).Msg("The cluster upgrade hop failed")
-			if ctx.Err() != nil {
+			switch {
+			case ctx.Err() != nil:
 				res.Cause = "on request during " + hop.Describe() + ": " + doctor.OperatorMessage(err)
+			case errorx.IsOfType(err, steps.ErrStoppedBeforeChange):
+				res.Outcome = OutcomeInterrupted
+				res.Cause = "on request before " + hop.Describe() + " changed the cluster; run the command again to continue"
 			}
 			return res, err
 		}

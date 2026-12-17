@@ -1,0 +1,87 @@
+// SPDX-License-Identifier: Apache-2.0
+
+package steps
+
+import (
+	"context"
+	"fmt"
+	"time"
+
+	"github.com/automa-saga/automa"
+	"github.com/automa-saga/errx"
+	"github.com/automa-saga/logx"
+	"github.com/joomcode/errorx"
+
+	"github.com/hashgraph/solo-weaver/internal/workflows/notify"
+	"github.com/hashgraph/solo-weaver/pkg/reasons"
+)
+
+// waitOutcome is how a waitUntil ended.
+type waitOutcome int
+
+const (
+	// waitReady: the check passed.
+	waitReady waitOutcome = iota
+	// waitTimedOut: the check still failed when the time ran out.
+	waitTimedOut
+	// waitCancelled: ctx was cancelled (Ctrl-C level 2).
+	waitCancelled
+	// waitStopRequested: the operator asked the run to stop (Ctrl-C level 1)
+	// and the step had changed nothing yet.
+	waitStopRequested
+	// waitFailed: the check returned an error, or the spec is invalid.
+	waitFailed
+)
+
+// waitLogInterval is how often a wait writes its progress to the log.
+var waitLogInterval = 30 * time.Second
+
+// waitSpec says what a step waits for and for how long.
+type waitSpec struct {
+	what     string // shown as "waiting for <what>: <why not yet>"
+	timeout  time.Duration
+	interval time.Duration
+	// beforeChange: the step has changed nothing yet, so a stop request ends
+	// the wait.
+	beforeChange bool
+}
+
+// waitUntil calls check every interval until it returns "", for up to
+// timeout. check returns why it is not ready yet, or an error that ends the
+// wait at once and is returned as it is. While it waits, the reason and the
+// time waited show on the step's TUI line.
+func waitUntil(ctx context.Context, stp automa.Step, spec waitSpec, check func() (string, error)) (waitOutcome, error) {
+	if spec.what == "" || spec.timeout <= 0 || spec.interval <= 0 || check == nil {
+		return waitFailed, errx.Decorate(
+			errorx.IllegalArgument.New("a wait needs a subject, a positive timeout and interval, and a check"), reasons.Internal)
+	}
+	start := time.Now()
+	lastLog := start
+	for {
+		why, err := check()
+		if err != nil {
+			return waitFailed, err
+		}
+		if why == "" {
+			return waitReady, nil
+		}
+		waited := time.Since(start)
+		if waited >= spec.timeout {
+			return waitTimedOut, nil
+		}
+		if spec.beforeChange && StopRequested(ctx) {
+			return waitStopRequested, nil
+		}
+		msg := fmt.Sprintf("waiting for %s: %s (%s of %s)", spec.what, why, waited.Round(time.Second), spec.timeout)
+		notify.As().StepDetail(ctx, stp, "%s", msg)
+		if time.Since(lastLog) >= waitLogInterval {
+			lastLog = time.Now()
+			logx.As().Info().Str("step_id", stp.Id()).Msg("Still " + msg)
+		}
+		select {
+		case <-ctx.Done():
+			return waitCancelled, nil
+		case <-time.After(spec.interval):
+		}
+	}
+}
