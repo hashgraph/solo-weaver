@@ -214,19 +214,19 @@ func TestCheckCatalog_IsDeterministic(t *testing.T) {
 
 func TestRun_Check(t *testing.T) {
 	var out bytes.Buffer
-	require.NoError(t, run([]string{"check", "-dir", fixtureWith(t)}, &out))
+	require.NoError(t, run([]string{"check", "-dir", fixtureWith(t)}, &out, noCharts))
 	assert.Contains(t, out.String(), "ok: no catalog problems in ")
 
 	out.Reset()
 	dir := fixtureWith(t, edit{"host-k8s-1.35.yaml", "checksum: 'kubectl-1.35.1'", "checksum: ''"})
-	err := run([]string{"check", "-dir", dir}, &out)
+	err := run([]string{"check", "-dir", dir}, &out, noCharts)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "1 catalog problem(s)")
 	assert.Contains(t, out.String(), "host-checksum: kubectl 1.35.1")
 }
 
 func TestRun_HelpIsNotAnError(t *testing.T) {
-	assert.NoError(t, run([]string{"check", "-h"}, &bytes.Buffer{}))
+	assert.NoError(t, run([]string{"check", "-h"}, &bytes.Buffer{}, noCharts))
 }
 
 func TestRun_RejectsBadArguments(t *testing.T) {
@@ -247,7 +247,7 @@ func TestRun_RejectsBadArguments(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			err := run(tt.args, &bytes.Buffer{})
+			err := run(tt.args, &bytes.Buffer{}, noCharts)
 			require.Error(t, err)
 			assert.Contains(t, err.Error(), tt.want)
 		})

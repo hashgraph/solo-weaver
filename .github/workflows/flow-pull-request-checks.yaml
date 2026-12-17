@@ -53,6 +53,9 @@ jobs:
             catalog:
               - 'pkg/software/**'
               - 'internal/bll/clusterupgrade/**'
+              - 'internal/workflows/steps/**'
+              - 'internal/alloy/**'
+              - 'pkg/helm/**'
               - 'scripts/catalog/**'
               - '.github/workflows/flow-pull-request-checks.yaml'
 
@@ -86,8 +89,8 @@ jobs:
           go env -w GOPRIVATE=github.com/hashgraph/*
           git config --global url."https://${{ secrets.GH_ACCESS_TOKEN }}@github.com/".insteadOf "https://github.com/"
 
-      - name: Check the catalog
-        run: task catalog:check
+      - name: Check the catalog and its charts
+        run: task catalog:check -- -charts
 
   build:
     name: Build
