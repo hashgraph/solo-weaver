@@ -146,6 +146,23 @@ func TestRunInOwnSession_DoesNotFollowWhatIsAtThePath(t *testing.T) {
 	}
 }
 
+func TestRunInOwnSession_RefusesALogsDirThatIsASymlink(t *testing.T) {
+	dir := t.TempDir()
+	real := filepath.Join(dir, "elsewhere")
+	require.NoError(t, os.Mkdir(real, 0o755))
+	logs := filepath.Join(dir, "logs")
+	require.NoError(t, os.Symlink(real, logs))
+	marker := filepath.Join(dir, "ran")
+
+	err := runInOwnSession("touch "+marker, filepath.Join(logs, "out.log"))
+
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "not a symlink")
+	assert.NotNil(t, hopCommandNotStarted(err, filepath.Join(logs, "out.log")))
+	assert.NoFileExists(t, marker)
+	assert.NoFileExists(t, filepath.Join(real, "out.log"))
+}
+
 func TestRunInOwnSession_QuotesTheFileTheCommandWrote(t *testing.T) {
 	out := filepath.Join(t.TempDir(), "out.log")
 	script := "echo written; rm " + out + "; echo decoy > " + out + "; exit 1"
@@ -209,15 +226,25 @@ func TestReadTail(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, "short", got, "a line cut by the byte bound is dropped")
 
-	write(strings.Repeat("y", 100))
+	write(strings.Repeat("y", 90) + " tail end")
 	got, err = tail(file, 5, 20)
 	require.NoError(t, err)
-	assert.Equal(t, strings.Repeat("y", 20), got, "a single line longer than the bound keeps its end")
+	assert.Equal(t, "...tail end", got, "a single line longer than the bound keeps its end, without the cut word")
 
-	write(strings.Repeat("z", 100) + "\n")
+	write(strings.Repeat("y", 90) + " tail end\n")
 	got, err = tail(file, 5, 20)
 	require.NoError(t, err)
-	assert.Equal(t, strings.Repeat("z", 19), got, "so does one that ends the file with a newline")
+	assert.Equal(t, "...tail end", got, "so does one that ends the file with a newline")
+
+	write(strings.Repeat("z", 100))
+	got, err = tail(file, 5, 20)
+	require.NoError(t, err)
+	assert.Equal(t, "...", got, "a cut line with no space keeps nothing")
+
+	write("token abcdef.0123456789abcdef end")
+	got, err = tail(file, 5, 18)
+	require.NoError(t, err)
+	assert.Equal(t, "...end", got, "a token cut by the bound is not quoted")
 
 	write("\n\n\n")
 	got, err = tail(file, 5, 20)
@@ -248,6 +275,9 @@ func TestRedactSecrets(t *testing.T) {
 		{"bootstrap token", "token: abcdef.0123456789abcdef", "token: [redacted token]"},
 		{"certificate key", "--certificate-key " + key, "--certificate-key [redacted key]"},
 		{"certificate key alone on a line", "[upload-certs] Using certificate key:\n" + key, "[upload-certs] Using certificate key:\n[redacted key]"},
+		{"certificate key in YAML", "  certificateKey: " + key, "  certificateKey: [redacted key]"},
+		{"certificate key in JSON", `{"certificateKey":"` + key + `"}`, `{"certificateKey":"[redacted key]"}`},
+		{"certificate key flag with =", "--certificate-key=" + key, "--certificate-key=[redacted key]"},
 		{"certificate key whose label is cut off", "  " + key + "\nnext", "  [redacted key]\nnext"},
 		{"64 hex chars inside a line kept", "container " + key + " exited", "container " + key + " exited"},
 		{"image digest kept", "image@sha256:" + key, "image@sha256:" + key},

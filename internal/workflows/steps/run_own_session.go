@@ -22,6 +22,7 @@ import (
 	"github.com/automa-saga/errx"
 	"github.com/automa-saga/logx"
 	"github.com/joomcode/errorx"
+	"golang.org/x/sys/unix"
 
 	"github.com/hashgraph/solo-weaver/pkg/models"
 	"github.com/hashgraph/solo-weaver/pkg/reasons"
@@ -102,21 +103,36 @@ func runInOwnSession(script, outputFile string) error {
 		script, runErr, outputFile, tail)
 }
 
-// createOutputFile creates file for root alone. The logs dir is writable by
-// the weaver group, so whatever has that name is removed first, and the file
-// is created exclusively: O_EXCL also refuses a symlink put there in between.
+// createOutputFile creates file for root alone. The logs dir and its parent
+// are writable by the weaver group, so the file is made through a handle on
+// the dir, which must not be a symlink and must belong to the user that runs
+// the upgrade. Whatever has the file's name is removed first, and the file is
+// created exclusively: O_EXCL also refuses a symlink put there in between.
 func createOutputFile(file string) (*os.File, error) {
-	if err := os.MkdirAll(filepath.Dir(file), 0o755); err != nil {
+	dir, name := filepath.Dir(file), filepath.Base(file)
+	if err := os.MkdirAll(dir, models.DefaultDirOrExecPerm); err != nil {
 		return nil, errorx.ExternalError.Wrap(err, "could not create the directory for %s", file)
 	}
-	if err := os.Remove(file); err != nil && !errors.Is(err, fs.ErrNotExist) {
+	dfd, err := unix.Open(dir, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return nil, errorx.ExternalError.Wrap(err, "could not open %s as a directory that is not a symlink", dir)
+	}
+	defer func() { _ = unix.Close(dfd) }()
+	var st unix.Stat_t
+	if err := unix.Fstat(dfd, &st); err != nil {
+		return nil, errorx.ExternalError.Wrap(err, "could not read the owner of %s", dir)
+	}
+	if euid := os.Geteuid(); int(st.Uid) != euid {
+		return nil, errorx.ExternalError.New("%s belongs to uid %d, not to uid %d that runs the upgrade", dir, st.Uid, euid)
+	}
+	if err := unix.Unlinkat(dfd, name, 0); err != nil && !errors.Is(err, unix.ENOENT) {
 		return nil, errorx.ExternalError.Wrap(err, "could not remove the previous %s", file)
 	}
-	f, err := os.OpenFile(file, os.O_CREATE|os.O_EXCL|os.O_RDWR, 0o600)
+	fd, err := unix.Openat(dfd, name, unix.O_CREAT|unix.O_EXCL|unix.O_RDWR|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0o600)
 	if err != nil {
 		return nil, errorx.ExternalError.Wrap(err, "could not create %s for the command's output", file)
 	}
-	return f, nil
+	return os.NewFile(uintptr(fd), file), nil
 }
 
 // readTail returns up to the last lines of f, from no more than its last
@@ -144,9 +160,14 @@ func readTail(f *os.File, lines, maxBytes int) (string, error) {
 	}
 	buf = bytes.TrimRight(buf, "\n")
 	if cut {
-		// A single line keeps its end.
 		if i := bytes.IndexByte(buf, '\n'); i >= 0 {
 			buf = buf[i+1:]
+		} else if j := bytes.IndexAny(buf, " \t"); j >= 0 {
+			// A single line keeps its end, without the cut first word: part
+			// of a secret that masking would no longer recognize.
+			buf = append([]byte("..."), buf[j+1:]...)
+		} else {
+			buf = []byte("...")
 		}
 	}
 	if len(buf) == 0 {
@@ -164,7 +185,8 @@ var (
 	// The tail can start inside a block, after its BEGIN line.
 	pemBlockEnd    = regexp.MustCompile(`(?s)\A.*?-----END [A-Z0-9 ]+-----`)
 	bootstrapToken = regexp.MustCompile(`\b[a-z0-9]{6}\.[a-z0-9]{16}\b`)
-	certificateKey = regexp.MustCompile(`(?i)(certificate[- ]key:?\s*)[0-9a-f]{64}\b`)
+	// Flags, log lines, YAML (certificateKey: <key>) and JSON.
+	certificateKey = regexp.MustCompile(`(?i)(certificate[-_ ]?key["']?\s*[:=]?\s*["']?)[0-9a-f]{64}\b`)
 	// kubeadm prints a certificate key alone on the line after its label,
 	// which the byte bound can cut off.
 	keyAloneOnALine = regexp.MustCompile(`(?m)^([ \t]*)[0-9a-f]{64}[ \t]*$`)
