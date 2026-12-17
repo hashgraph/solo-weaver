@@ -6,6 +6,7 @@ import (
 	"context"
 	"reflect"
 	"strings"
+	"time"
 
 	"github.com/automa-saga/automa"
 	"github.com/automa-saga/errx"
@@ -72,6 +73,10 @@ type ApplyOptions struct {
 }
 
 func (o ApplyOptions) stopping() bool { return o.Stopping != nil && o.Stopping() }
+
+// hopRequestTimeout bounds each request of the hop client, discovery
+// included, which a context deadline does not reach.
+const hopRequestTimeout = 30 * time.Second
 
 // Seams so tests need no kubeconfig and can script the plans and the hops.
 var (
@@ -345,7 +350,7 @@ func withKubeClient(ctx context.Context) (context.Context, error) {
 	if _, err := kube.ClientFromContext(ctx); err == nil {
 		return ctx, nil
 	}
-	k, err := newKubeClient()
+	k, err := newKubeClient(kube.WithRequestTimeout(hopRequestTimeout))
 	if err != nil {
 		return ctx, errx.Decorate(errorx.ExternalError.Wrap(err, "failed to create the Kubernetes client"), reasons.K8sAPIFailed,
 			"Check that the admin kubeconfig works: sudo kubectl --kubeconfig /etc/kubernetes/admin.conf get nodes")

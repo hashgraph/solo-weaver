@@ -33,8 +33,13 @@ const (
 	waitFailed
 )
 
-// waitLogInterval is how often a wait writes its progress to the log.
-var waitLogInterval = 30 * time.Second
+var (
+	// waitLogInterval is how often a wait writes its progress to the log.
+	waitLogInterval = 30 * time.Second
+	// waitCheckTimeout bounds one check, so an API server that never answers
+	// cannot hold a wait past its timeout or a stop request.
+	waitCheckTimeout = 30 * time.Second
+)
 
 // waitSpec says what a step waits for and for how long.
 type waitSpec struct {
@@ -47,10 +52,11 @@ type waitSpec struct {
 }
 
 // waitUntil calls check every interval until it returns "", for up to
-// timeout. check returns why it is not ready yet, or an error that ends the
-// wait at once and is returned as it is. While it waits, the reason and the
-// time waited show on the step's TUI line.
-func waitUntil(ctx context.Context, stp automa.Step, spec waitSpec, check func() (string, error)) (waitOutcome, error) {
+// timeout. check gets a context bounded by waitCheckTimeout and returns why it
+// is not ready yet, or an error that ends the wait at once and is returned as
+// it is. While it waits, the reason and the time waited show on the step's
+// TUI line.
+func waitUntil(ctx context.Context, stp automa.Step, spec waitSpec, check func(context.Context) (string, error)) (waitOutcome, error) {
 	if spec.what == "" || spec.timeout <= 0 || spec.interval <= 0 || check == nil {
 		return waitFailed, errx.Decorate(
 			errorx.IllegalArgument.New("a wait needs a subject, a positive timeout and interval, and a check"), reasons.Internal)
@@ -58,7 +64,7 @@ func waitUntil(ctx context.Context, stp automa.Step, spec waitSpec, check func()
 	start := time.Now()
 	lastLog := start
 	for {
-		why, err := check()
+		why, err := boundedCheck(ctx, check)
 		if err != nil {
 			return waitFailed, err
 		}
@@ -83,5 +89,16 @@ func waitUntil(ctx context.Context, stp automa.Step, spec waitSpec, check func()
 			return waitCancelled, nil
 		case <-time.After(spec.interval):
 		}
+		// A stop that came during the sleep must end the wait before the next
+		// check finds the cluster ready and lets the step change it.
+		if spec.beforeChange && StopRequested(ctx) {
+			return waitStopRequested, nil
+		}
 	}
+}
+
+func boundedCheck[T any](ctx context.Context, check func(context.Context) (T, error)) (T, error) {
+	ctx, cancel := context.WithTimeout(ctx, waitCheckTimeout)
+	defer cancel()
+	return check(ctx)
 }

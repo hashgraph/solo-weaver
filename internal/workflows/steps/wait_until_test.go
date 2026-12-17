@@ -39,8 +39,8 @@ func waitTestStep(t *testing.T) automa.Step {
 }
 
 // notReadyFor returns a check that is not ready for n calls, then ready.
-func notReadyFor(n int, calls *int) func() (string, error) {
-	return func() (string, error) {
+func notReadyFor(n int, calls *int) func(context.Context) (string, error) {
+	return func(context.Context) (string, error) {
 		*calls++
 		if *calls <= n {
 			return "agents: 0 available", nil
@@ -50,12 +50,12 @@ func notReadyFor(n int, calls *int) func() (string, error) {
 }
 
 func TestWaitUntil_RejectsAnInvalidSpec(t *testing.T) {
-	ready := func() (string, error) { return "", nil }
+	ready := func(context.Context) (string, error) { return "", nil }
 	valid := waitSpec{what: "Cilium", timeout: time.Second, interval: time.Millisecond}
 	for _, tc := range []struct {
 		name  string
 		spec  func(waitSpec) waitSpec
-		check func() (string, error)
+		check func(context.Context) (string, error)
 	}{
 		{"no subject", func(s waitSpec) waitSpec { s.what = ""; return s }, ready},
 		{"zero timeout", func(s waitSpec) waitSpec { s.timeout = 0; return s }, ready},
@@ -107,7 +107,7 @@ func TestWaitUntil_ACheckErrorEndsTheWait(t *testing.T) {
 	calls := 0
 
 	outcome, err := waitUntil(context.Background(), waitTestStep(t),
-		waitSpec{what: "Cilium", timeout: time.Hour, interval: time.Millisecond}, func() (string, error) {
+		waitSpec{what: "Cilium", timeout: time.Hour, interval: time.Millisecond}, func(context.Context) (string, error) {
 			calls++
 			return "", assert.AnError
 		})
@@ -120,7 +120,7 @@ func TestWaitUntil_ACheckErrorEndsTheWait(t *testing.T) {
 func TestWaitUntil_TimesOut(t *testing.T) {
 	outcome, err := waitUntil(context.Background(), waitTestStep(t),
 		waitSpec{what: "Cilium", timeout: 5 * time.Millisecond, interval: time.Millisecond},
-		func() (string, error) { return "operator: 0 of 1 available", nil })
+		func(context.Context) (string, error) { return "operator: 0 of 1 available", nil })
 
 	require.NoError(t, err)
 	assert.Equal(t, waitTimedOut, outcome)
@@ -131,7 +131,7 @@ func TestWaitUntil_CancelledContextStopsTheWait(t *testing.T) {
 	calls := 0
 
 	outcome, err := waitUntil(ctx, waitTestStep(t),
-		waitSpec{what: "Cilium", timeout: time.Hour, interval: time.Hour}, func() (string, error) {
+		waitSpec{what: "Cilium", timeout: time.Hour, interval: time.Hour}, func(context.Context) (string, error) {
 			calls++
 			cancel()
 			return "agents: 0 available", nil
@@ -144,7 +144,7 @@ func TestWaitUntil_CancelledContextStopsTheWait(t *testing.T) {
 
 func TestWaitUntil_StopRequest(t *testing.T) {
 	stopped := WithStopRequest(context.Background(), func() bool { return true })
-	notReady := func() (string, error) { return "agents: 0 available", nil }
+	notReady := func(context.Context) (string, error) { return "agents: 0 available", nil }
 
 	t.Run("ends a wait before a change", func(t *testing.T) {
 		outcome, err := waitUntil(stopped, waitTestStep(t),
@@ -167,6 +167,55 @@ func TestWaitUntil_StopRequest(t *testing.T) {
 
 		require.NoError(t, err)
 		assert.Equal(t, waitReady, outcome)
+	})
+}
+
+func TestWaitUntil_AStopDuringTheSleepBeatsReadiness(t *testing.T) {
+	asked := 0
+	ctx := WithStopRequest(context.Background(), func() bool { asked++; return asked > 1 })
+	calls := 0
+
+	outcome, err := waitUntil(ctx, waitTestStep(t),
+		waitSpec{what: "Cilium", timeout: time.Hour, interval: time.Millisecond, beforeChange: true}, notReadyFor(1, &calls))
+
+	require.NoError(t, err)
+	assert.Equal(t, waitStopRequested, outcome)
+	assert.Equal(t, 1, calls, "the check that would find it ready does not run")
+}
+
+// hungCheck is a check whose API server never answers: it returns only when
+// its context ends.
+func hungCheck(calls *int) func(context.Context) (string, error) {
+	return func(ctx context.Context) (string, error) {
+		*calls++
+		<-ctx.Done()
+		return "the API server does not answer", nil
+	}
+}
+
+func TestWaitUntil_AHungCheckEndsAtItsOwnLimit(t *testing.T) {
+	orig := waitCheckTimeout
+	t.Cleanup(func() { waitCheckTimeout = orig })
+	waitCheckTimeout = 5 * time.Millisecond
+
+	t.Run("the wait still times out", func(t *testing.T) {
+		calls := 0
+		outcome, err := waitUntil(context.Background(), waitTestStep(t),
+			waitSpec{what: "Cilium", timeout: 20 * time.Millisecond, interval: time.Millisecond}, hungCheck(&calls))
+
+		require.NoError(t, err)
+		assert.Equal(t, waitTimedOut, outcome)
+		assert.GreaterOrEqual(t, calls, 2)
+	})
+	t.Run("a stop request still ends the wait", func(t *testing.T) {
+		calls := 0
+		stopped := WithStopRequest(context.Background(), func() bool { return true })
+		outcome, err := waitUntil(stopped, waitTestStep(t),
+			waitSpec{what: "Cilium", timeout: time.Hour, interval: time.Hour, beforeChange: true}, hungCheck(&calls))
+
+		require.NoError(t, err)
+		assert.Equal(t, waitStopRequested, outcome)
+		assert.Equal(t, 1, calls)
 	})
 }
 

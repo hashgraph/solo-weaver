@@ -189,14 +189,14 @@ func (h *ciliumHop) checkHealthyBefore() automa.Builder {
 			if rpt != nil {
 				return rpt
 			}
-			if h.done(ctx, k) {
+			if done, _ := boundedCheck(ctx, func(ctx context.Context) (bool, error) { return h.done(ctx, k), nil }); done {
 				return automa.SkippedReport(stp, automa.WithDetail("Cilium already runs "+h.to))
 			}
 			var lastErr error
 			var last []string
 			outcome, err := waitUntil(ctx, stp, waitSpec{
 				what: "Cilium " + h.from + " to roll out", timeout: ciliumStartTimeout, interval: ciliumPollInterval, beforeChange: true,
-			}, func() (string, error) {
+			}, func(ctx context.Context) (string, error) {
 				health, err := readCiliumHealth(ctx, k)
 				if err != nil {
 					lastErr = err
@@ -389,7 +389,7 @@ func (h *ciliumHop) waitHealthy() automa.Builder {
 			var last []string
 			outcome, err := waitUntil(ctx, stp, waitSpec{
 				what: "Cilium " + h.to + " to be healthy", timeout: ciliumHealthTimeout, interval: ciliumPollInterval,
-			}, func() (string, error) {
+			}, func(ctx context.Context) (string, error) {
 				health, err := readCiliumHealth(ctx, k)
 				if err != nil {
 					last = []string{doctor.OperatorMessage(err)}

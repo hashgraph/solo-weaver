@@ -304,6 +304,7 @@ warning: the new release's config files are installed and `Configure` applies on
 
 **On failure:** the workflow's failure handler puts back a configured pull-through cache's
 `registries.conf`, reloads systemd, has systemd start cri-o and the kubelet, and lifts the hop's cordon.
+It does nothing when the hop was stopped on request in its first check, since nothing changed.
 It runs on a context of its own, so it also runs after a Ctrl-C.
 
 - The starts are queued, not waited for. systemd finishes them even if the CLI exits. cri-o's unit
@@ -437,7 +438,7 @@ A run that applies hops handles Ctrl-C and signals itself. `--plan` and `--dry-r
 
 | Press or signal | What happens |
 |---|---|
-| First Ctrl-C, or SIGHUP | The running hop finishes and is recorded. No other hop starts. A hop still waiting in its first check ends there instead, before it changes the cluster, and the run ends `interrupted`. A SIGHUP never goes further than this, so a dropped session does not cut a hop short |
+| First Ctrl-C, or SIGHUP | The running hop finishes and is recorded. No other hop starts. A hop still waiting in its first check ends there instead, before it changes the cluster, and the run ends `interrupted`; each check in that wait is cut off after 30 seconds, so a hung API server does not hold it. A SIGHUP never goes further than this, so a dropped session does not cut a hop short |
 | Second Ctrl-C, or SIGTERM | The run's context is cancelled. A wait in the running step ends; a binary swap, `kubeadm upgrade apply`, `cilium upgrade` or a chart's Helm install or upgrade finishes. The next step refuses to start, and the hop fails. The Kubernetes hop's failure handler then starts cri-o and the kubelet and lifts the cordon, which can take minutes |
 | Any Ctrl-C or SIGTERM after that | The terminal is restored and the CLI exits 130 at once. Any start the handler queued goes on in systemd. The next run finishes the hop |
 

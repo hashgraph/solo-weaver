@@ -18,6 +18,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/hashgraph/solo-weaver/internal/kube"
+	"github.com/hashgraph/solo-weaver/pkg/reasons"
 	"github.com/hashgraph/solo-weaver/pkg/software"
 )
 
@@ -532,7 +533,8 @@ func TestRecoverKubernetesHop(t *testing.T) {
 	t.Run("a cri-o start slower than the handler still starts the kubelet", func(t *testing.T) {
 		f := newFakeNode(t, "1.33.13", "1.33.13", "1.34.13")
 		f.health.Unschedulable, f.health.OurCordon = true, true
-		f.apiDown = 10 // cri-o removes every pod; the API server is back only after it
+		f.apiDown = 10                         // cri-o removes every pod; the API server is back only after it
+		kubeRecoverCordonTimeout = time.Minute // the API server's return ends the wait, not the limit
 		queueStart = func(_ context.Context, svc string) error {
 			return f.event("queue " + svc) // returns at once, as systemd's queue does
 		}
@@ -543,12 +545,25 @@ func TestRecoverKubernetesHop(t *testing.T) {
 		assert.False(t, f.health.Unschedulable)
 		assert.Empty(t, hints)
 	})
+	t.Run("a hop stopped before it changed anything is left alone", func(t *testing.T) {
+		f := newFakeNode(t, "1.33.13", "1.33.13", "1.34.13")
+		f.health.Unschedulable, f.health.OurCordon = true, true // left by an earlier run
+		stopped := hopReport("check-kubernetes-healthy", automa.StatusFailed)
+		stopped.StepReports[0].Error = errx.Decorate(ErrStoppedBeforeChange.New("stopped on request"),
+			reasons.PreconditionNotMet, "Run the command again to continue the upgrade")
+
+		hints := RecoverKubernetesHop(context.Background(), client, stopped)
+
+		assert.Empty(t, f.events)
+		assert.Empty(t, hints)
+		assert.True(t, f.health.OurCordon)
+	})
 	t.Run("the cordon has a time limit of its own", func(t *testing.T) {
 		f := newFakeNode(t, "1.33.13", "1.33.13", "1.34.13")
 		f.health.Unschedulable, f.health.OurCordon = true, true
-		kubeRecoverCordonTimeout = 20 * time.Millisecond
+		kubeRecoverCordonTimeout = 200 * time.Millisecond
 		queueStart = func(_ context.Context, svc string) error {
-			time.Sleep(30 * time.Millisecond) // longer than the cordon's limit
+			time.Sleep(300 * time.Millisecond) // longer than the cordon's limit
 			return f.event("start " + svc)
 		}
 		f.apiDown = 3

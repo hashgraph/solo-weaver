@@ -167,8 +167,11 @@ func KubernetesHopSteps(from, to, crio string, newClient kube.ClientProviderFrom
 // changed, the cordon is lifted on a time limit of its own; otherwise one read
 // is enough. Each part is best effort and logged, and it runs even when the
 // hop's context was cancelled. It returns hints for what it could not finish,
-// or nil.
+// or nil. A hop stopped on request before it changed anything is left alone.
 func RecoverKubernetesHop(ctx context.Context, newClient kube.ClientProviderFromContext, report *automa.Report) []string {
+	if errorx.IsOfType(doctor.DeepestFailureError(report), ErrStoppedBeforeChange) {
+		return nil
+	}
 	ctx = context.WithoutCancel(ctx)
 	var hints []string
 	if reg := containerRegistryOf(); reg != "" {
@@ -576,13 +579,13 @@ func (h *kubeHop) checkHealthyBefore() automa.Builder {
 			if rpt != nil {
 				return rpt
 			}
-			if h.done(ctx, k) {
+			if done, _ := boundedCheck(ctx, func(ctx context.Context) (bool, error) { return h.done(ctx, k), nil }); done {
 				return automa.SkippedReport(stp, automa.WithDetail("Kubernetes already runs "+h.to))
 			}
 			var last error
 			outcome, err := waitUntil(ctx, stp, waitSpec{
 				what: "the cluster to be ready", timeout: kubeStartTimeout, interval: kubePollInterval, beforeChange: true,
-			}, func() (string, error) {
+			}, func(ctx context.Context) (string, error) {
 				health, err := readKubeHealth(ctx, k)
 				if err != nil {
 					last = err

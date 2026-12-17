@@ -492,3 +492,20 @@ func TestDryRun_ChecksTheNextHop(t *testing.T) {
 	assert.NotEmpty(t, res.Checks)
 	assert.Empty(t, stateFiles(t, dir), "a dry run changes nothing")
 }
+
+func TestWithKubeClient_BoundsEachRequest(t *testing.T) {
+	orig := newKubeClient
+	t.Cleanup(func() { newKubeClient = orig })
+	var got []kube.ClientOption
+	newKubeClient = func(opts ...kube.ClientOption) (*kube.Client, error) {
+		got = opts
+		return &kube.Client{}, nil
+	}
+
+	ctx, err := withKubeClient(context.Background())
+
+	require.NoError(t, err)
+	assert.Len(t, got, 1, "the hop client is created with a request timeout")
+	_, err = kube.ClientFromContext(ctx)
+	assert.NoError(t, err)
+}
