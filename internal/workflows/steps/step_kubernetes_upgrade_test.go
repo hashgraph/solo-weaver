@@ -4,6 +4,7 @@ package steps
 
 import (
 	"context"
+	"errors"
 	"maps"
 	"reflect"
 	"strings"
@@ -16,6 +17,8 @@ import (
 	"github.com/joomcode/errorx"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	kerrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 
 	"github.com/hashgraph/solo-weaver/internal/kube"
 	"github.com/hashgraph/solo-weaver/pkg/reasons"
@@ -845,6 +848,63 @@ func TestKubernetesHop_StopStartsNoOtherStep(t *testing.T) {
 }
 
 // The first Ctrl-C ends the pre-check's wait: the hop has changed nothing yet.
+// Only a 401 ends the wait at once: a control plane that has just started can
+// answer 403 or 404 for a while.
+func TestKubernetesHop_PreCheckReadErrors(t *testing.T) {
+	nodes := schema.GroupResource{Resource: "nodes"}
+	t.Run("unauthorized refuses at once", func(t *testing.T) {
+		f := newFakeNode(t, "1.33.13", "1.33.13", "1.34.13")
+		kubeStartTimeout = time.Hour
+		reads := 0
+		readKubeHealth = func(context.Context, *kube.Client) (kubeHealth, error) {
+			reads++
+			return kubeHealth{}, errorx.ExternalError.Wrap(kerrors.NewUnauthorized("the token has expired"), "failed to list nodes")
+		}
+
+		reports := kubeHopRun(t, "1.33.13", "1.34.13", "1.34.15")
+
+		require.Len(t, reports, 1)
+		assert.Equal(t, automa.StatusFailed, reports[0].Status)
+		assert.Equal(t, 2, reads, "no wait")
+		reason, _ := errx.ReasonOf(reports[0].Error)
+		assert.Equal(t, reasons.K8sAPIFailed, reason)
+		assert.Empty(t, f.events)
+	})
+	for _, tc := range []struct {
+		name string
+		err  error
+	}{
+		{"forbidden", kerrors.NewForbidden(nodes, "", errors.New("RBAC is not ready"))},
+		{"not found", kerrors.NewNotFound(nodes, "")},
+	} {
+		t.Run(tc.name+" waits", func(t *testing.T) {
+			newFakeNode(t, "1.33.13", "1.33.13", "1.34.13")
+			kubeStartTimeout = time.Minute
+			failures := 2 // the done check and the first wait
+			read := readKubeHealth
+			readKubeHealth = func(ctx context.Context, k *kube.Client) (kubeHealth, error) {
+				if failures > 0 {
+					failures--
+					return kubeHealth{}, errorx.ExternalError.Wrap(tc.err, "failed to list nodes")
+				}
+				return read(ctx, k)
+			}
+
+			requireAllSucceeded(t, kubeHopRun(t, "1.33.13", "1.34.13", "1.34.15"))
+		})
+	}
+	t.Run("an empty error is not ready", func(t *testing.T) {
+		f := newFakeNode(t, "1.33.13", "1.33.13", "1.34.13")
+		readKubeHealth = func(context.Context, *kube.Client) (kubeHealth, error) { return kubeHealth{}, errors.New("") }
+
+		reports := kubeHopRun(t, "1.33.13", "1.34.13", "1.34.15")
+
+		require.Len(t, reports, 1)
+		assert.Equal(t, automa.StatusFailed, reports[0].Status)
+		assert.Empty(t, f.events)
+	})
+}
+
 func TestKubernetesHop_StopRequestWhileWaitingToStart(t *testing.T) {
 	f := newFakeNode(t, "1.33.13", "1.33.13", "1.34.13")
 	f.apiDown = 1 << 20

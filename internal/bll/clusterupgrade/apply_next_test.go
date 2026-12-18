@@ -5,6 +5,7 @@ package clusterupgrade
 import (
 	"context"
 	"testing"
+	"time"
 
 	"github.com/automa-saga/automa"
 	"github.com/automa-saga/errx"
@@ -54,7 +55,7 @@ func scriptApply(t *testing.T, plans ...Plan) *scriptedApply {
 		}
 		return s.hopErr[i]
 	}
-	newKubeClient = func(...kube.ClientOption) (*kube.Client, error) { return &kube.Client{}, nil }
+	newKubeClient = func(time.Duration) (*kube.Client, error) { return &kube.Client{}, nil }
 	origIdentify, origAt := identifyHostVersions, hostBinaryAt
 	t.Cleanup(func() { identifyHostVersions, hostBinaryAt = origIdentify, origAt })
 	identifyHostVersions = func(string) ([]string, error) { return nil, nil }
@@ -496,16 +497,16 @@ func TestDryRun_ChecksTheNextHop(t *testing.T) {
 func TestWithKubeClient_BoundsEachRequest(t *testing.T) {
 	orig := newKubeClient
 	t.Cleanup(func() { newKubeClient = orig })
-	var got []kube.ClientOption
-	newKubeClient = func(opts ...kube.ClientOption) (*kube.Client, error) {
-		got = opts
+	var got time.Duration
+	newKubeClient = func(timeout time.Duration) (*kube.Client, error) {
+		got = timeout
 		return &kube.Client{}, nil
 	}
 
 	ctx, err := withKubeClient(context.Background())
 
 	require.NoError(t, err)
-	assert.Len(t, got, 1, "the hop client is created with a request timeout")
+	assert.Equal(t, hopRequestTimeout, got)
 	_, err = kube.ClientFromContext(ctx)
 	assert.NoError(t, err)
 }

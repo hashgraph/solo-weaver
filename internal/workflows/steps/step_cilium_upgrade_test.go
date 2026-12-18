@@ -4,8 +4,11 @@ package steps
 
 import (
 	"context"
+	"errors"
+	"net"
 	"os"
 	"path/filepath"
+	"syscall"
 	"testing"
 	"time"
 
@@ -16,6 +19,8 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"helm.sh/helm/v3/pkg/release"
+	kerrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 
 	"github.com/hashgraph/solo-weaver/internal/kube"
 	"github.com/hashgraph/solo-weaver/pkg/helm"
@@ -337,6 +342,117 @@ func TestCiliumHop_PreCheckRefusesAWrongSettingAtOnce(t *testing.T) {
 			assert.Empty(t, h.scripts)
 		})
 	}
+}
+
+// apiErr is err as a read of Cilium returns it: wrapped by errorx, which
+// errors.As cannot see through.
+func apiErr(err error) error {
+	return errorx.ExternalError.Wrap(err, "failed to read DaemonSet kube-system/cilium")
+}
+
+var ciliumGR = schema.GroupResource{Group: "apps", Resource: "daemonsets"}
+
+// A read error that waiting will not change refuses at once; one that a
+// restarting API server gives is waited on.
+func TestCiliumHop_PreCheckReadErrors(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		err  error
+	}{
+		{"not found", kerrors.NewNotFound(ciliumGR, "cilium")},
+		{"forbidden", kerrors.NewForbidden(ciliumGR, "cilium", errors.New("no access"))},
+		{"unauthorized", kerrors.NewUnauthorized("the token has expired")},
+	} {
+		t.Run(tc.name+" refuses at once", func(t *testing.T) {
+			h := newCiliumHopHarness(t, healthyCilium("1.18.16"))
+			setCiliumStartTimeout(t, time.Hour)
+			reads := 0
+			readCiliumHealth = func(context.Context, *kube.Client) (ciliumHealth, error) {
+				reads++
+				return ciliumHealth{}, apiErr(tc.err)
+			}
+
+			reports := runSteps(t, hopSteps("1.18.16", "1.19.10"))
+
+			require.Len(t, reports, 1)
+			assert.Equal(t, automa.StatusFailed, reports[0].Status)
+			assert.Equal(t, 2, reads, "no wait")
+			reason, _ := errx.ReasonOf(reports[0].Error)
+			assert.Equal(t, reasons.PreconditionNotMet, reason)
+			hints, _ := errx.Hints(reports[0].Error)
+			assert.Contains(t, hints, "Fix Cilium before upgrading it")
+			assert.Empty(t, h.charts)
+		})
+	}
+	for _, tc := range []struct {
+		name string
+		err  error
+	}{
+		{"connection refused", &net.OpError{Op: "dial", Net: "tcp", Err: syscall.ECONNREFUSED}},
+		{"too many requests", kerrors.NewTooManyRequests("slow down", 1)},
+		{"server error", kerrors.NewInternalError(errors.New("etcd is not ready"))},
+		{"timeout", context.DeadlineExceeded},
+	} {
+		t.Run(tc.name+" waits", func(t *testing.T) {
+			newCiliumHopHarness(t, healthyCilium("1.18.16"))
+			setCiliumStartTimeout(t, time.Minute)
+			failures := 2 // the done check and the first wait
+			read := readCiliumHealth
+			readCiliumHealth = func(ctx context.Context, k *kube.Client) (ciliumHealth, error) {
+				if failures > 0 {
+					failures--
+					return ciliumHealth{}, apiErr(tc.err)
+				}
+				return read(ctx, k)
+			}
+
+			reports := runSteps(t, hopSteps("1.18.16", "1.19.10")[:1])
+
+			assert.Equal(t, automa.StatusSuccess, reports[0].Status, "%v", reports[0].Error)
+		})
+	}
+}
+
+// An error with no message is still not ready.
+func TestCiliumHop_AnEmptyReadErrorIsNotReady(t *testing.T) {
+	t.Run("before the upgrade", func(t *testing.T) {
+		newCiliumHopHarness(t, healthyCilium("1.18.16"))
+		setCiliumStartTimeout(t, 10*time.Millisecond)
+		readCiliumHealth = func(context.Context, *kube.Client) (ciliumHealth, error) { return ciliumHealth{}, errors.New("") }
+
+		reports := runSteps(t, hopSteps("1.18.16", "1.19.10"))
+
+		require.Len(t, reports, 1)
+		assert.Equal(t, automa.StatusFailed, reports[0].Status)
+	})
+	t.Run("at the health gate", func(t *testing.T) {
+		h := newCiliumHopHarness(t, healthyCilium("1.18.16"), healthyCilium("1.18.16"), healthyCilium("1.18.16"))
+		h.helm.EXPECT().IsInstalled(gomock.Any(), gomock.Any()).Return(false, nil).AnyTimes()
+		h.helm.EXPECT().InstallChart(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Return(&release.Release{}, nil)
+		orig := ciliumHealthTimeout
+		ciliumHealthTimeout = 10 * time.Millisecond
+		t.Cleanup(func() { ciliumHealthTimeout = orig })
+		reads := 0
+		read := readCiliumHealth
+		readCiliumHealth = func(ctx context.Context, k *kube.Client) (ciliumHealth, error) {
+			if reads++; reads > 3 {
+				return ciliumHealth{}, errors.New("")
+			}
+			return read(ctx, k)
+		}
+
+		reports := runSteps(t, hopSteps("1.18.16", "1.19.10"))
+
+		last := reports[len(reports)-1]
+		assert.Equal(t, "wait-cilium-healthy", last.Id)
+		assert.Equal(t, automa.StatusFailed, last.Status)
+		assert.ErrorContains(t, last.Error, "the read failed")
+	})
+}
+
+func TestReadFailed(t *testing.T) {
+	assert.Equal(t, "the read failed", readFailed(errors.New("")))
+	assert.Equal(t, "connection refused", readFailed(errors.New("connection refused")))
 }
 
 func TestCiliumHop_PreCheckTimesOut(t *testing.T) {

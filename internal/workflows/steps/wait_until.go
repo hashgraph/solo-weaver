@@ -12,6 +12,7 @@ import (
 	"github.com/automa-saga/logx"
 	"github.com/joomcode/errorx"
 
+	"github.com/hashgraph/solo-weaver/internal/doctor"
 	"github.com/hashgraph/solo-weaver/internal/workflows/notify"
 	"github.com/hashgraph/solo-weaver/pkg/reasons"
 )
@@ -101,4 +102,13 @@ func boundedCheck[T any](ctx context.Context, check func(context.Context) (T, er
 	ctx, cancel := context.WithTimeout(ctx, waitCheckTimeout)
 	defer cancel()
 	return check(ctx)
+}
+
+// readFailed is the wait reason for a read that failed. It is never "",
+// which a wait takes for ready.
+func readFailed(err error) string {
+	if msg := doctor.OperatorMessage(err); msg != "" {
+		return msg
+	}
+	return "the read failed"
 }

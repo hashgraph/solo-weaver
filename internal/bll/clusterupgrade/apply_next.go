@@ -80,9 +80,11 @@ const hopRequestTimeout = 30 * time.Second
 
 // Seams so tests need no kubeconfig and can script the plans and the hops.
 var (
-	newKubeClient = kube.NewClient
-	livePlan      = PlanLive
-	applyOneHop   = ApplyHop
+	newKubeClient = func(timeout time.Duration) (*kube.Client, error) {
+		return kube.NewClient(kube.WithRequestTimeout(timeout))
+	}
+	livePlan    = PlanLive
+	applyOneHop = ApplyHop
 )
 
 // hopKinds maps each hop kind to its executor and its pre-hop checks, so a new
@@ -350,7 +352,7 @@ func withKubeClient(ctx context.Context) (context.Context, error) {
 	if _, err := kube.ClientFromContext(ctx); err == nil {
 		return ctx, nil
 	}
-	k, err := newKubeClient(kube.WithRequestTimeout(hopRequestTimeout))
+	k, err := newKubeClient(hopRequestTimeout)
 	if err != nil {
 		return ctx, errx.Decorate(errorx.ExternalError.Wrap(err, "failed to create the Kubernetes client"), reasons.K8sAPIFailed,
 			"Check that the admin kubeconfig works: sudo kubectl --kubeconfig /etc/kubernetes/admin.conf get nodes")

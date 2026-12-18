@@ -15,6 +15,7 @@ import (
 	"github.com/automa-saga/errx"
 	"github.com/automa-saga/logx"
 	"github.com/joomcode/errorx"
+	kerrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
@@ -588,8 +589,14 @@ func (h *kubeHop) checkHealthyBefore() automa.Builder {
 			}, func(ctx context.Context) (string, error) {
 				health, err := readKubeHealth(ctx, k)
 				if err != nil {
+					// Only a 401 ends the wait: a control plane that has just
+					// started can answer 403 or 404 until its caches fill.
+					if kube.InChain(err, kerrors.IsUnauthorized) {
+						return "", errx.Decorate(err, reasons.K8sAPIFailed,
+							"Check that the admin kubeconfig works: sudo kubectl --kubeconfig /etc/kubernetes/admin.conf get nodes")
+					}
 					last = err
-					return doctor.OperatorMessage(err), nil
+					return readFailed(err), nil
 				}
 				p := health.startProblems(h.from, h.to)
 				if len(p) == 0 {

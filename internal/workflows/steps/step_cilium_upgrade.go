@@ -15,9 +15,9 @@ import (
 	"github.com/joomcode/errorx"
 	"gopkg.in/yaml.v3"
 	"helm.sh/helm/v3/pkg/cli/values"
+	kerrors "k8s.io/apimachinery/pkg/api/errors"
 
 	"github.com/hashgraph/solo-weaver/internal/cilium"
-	"github.com/hashgraph/solo-weaver/internal/doctor"
 	"github.com/hashgraph/solo-weaver/internal/kube"
 	"github.com/hashgraph/solo-weaver/pkg/helm"
 	"github.com/hashgraph/solo-weaver/pkg/models"
@@ -199,8 +199,14 @@ func (h *ciliumHop) checkHealthyBefore() automa.Builder {
 			}, func(ctx context.Context) (string, error) {
 				health, err := readCiliumHealth(ctx, k)
 				if err != nil {
+					// An answer that waiting will not change.
+					if kube.InChain(err, kerrors.IsNotFound, kerrors.IsForbidden, kerrors.IsUnauthorized) {
+						return "", errx.Decorate(err, reasons.PreconditionNotMet,
+							"Check Cilium with: sudo kubectl --kubeconfig /etc/kubernetes/admin.conf -n kube-system get ds cilium deploy cilium-operator",
+							"Fix Cilium before upgrading it")
+					}
 					lastErr = err
-					return doctor.OperatorMessage(err), nil
+					return readFailed(err), nil
 				}
 				lastErr, last = nil, health.problems(h.from)
 				if len(health.settingProblems(h.from)) > 0 {
@@ -392,7 +398,7 @@ func (h *ciliumHop) waitHealthy() automa.Builder {
 			}, func(ctx context.Context) (string, error) {
 				health, err := readCiliumHealth(ctx, k)
 				if err != nil {
-					last = []string{doctor.OperatorMessage(err)}
+					last = []string{readFailed(err)}
 				} else {
 					last = health.problems(h.to)
 				}

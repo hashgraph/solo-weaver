@@ -253,7 +253,7 @@ the target runs on this Kubernetes.
 1. Put the cilium CLI on the catalog default (a v0.35 host has 0.18.7). Skipped when it is already there.
 2. Check Cilium is healthy at the start version. A Cilium still rolling out, as right after a Kubernetes
    minor hop or a `helm rollback cilium`, is waited for up to 5 minutes; a wrong version or setting refuses
-   at once.
+   at once, and so does a read the API server answers with 404, 403 or 401.
 3. Fetch the target chart with its checksum verified, and re-render `cilium-config`.
 4. Run Cilium's pre-flight DaemonSet so the node pulls the new images, then remove it. It gets Cilium's
    documented pre-flight values plus our API server address, not our full values: those would put Hubble
