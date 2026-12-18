@@ -96,3 +96,64 @@ func TestModel_FinishedPhaseStaysInTheFinalView(t *testing.T) {
 	assert.Contains(t, view, "(8m47s)")
 	assert.NotContains(t, view, "Recording state", "a finished phase folds its steps")
 }
+
+func TestModel_RunningPhaseWithoutStepEventsShowsNoBar(t *testing.T) {
+	orig := VerboseLevel
+	t.Cleanup(func() { VerboseLevel = orig })
+	VerboseLevel = 0
+
+	var m tea.Model = NewModel()
+	for _, msg := range []tea.Msg{
+		PhaseStartedMsg{ID: "kubernetes-hop", Name: "Upgrade kubernetes 1.33.13 -> 1.34.13 (minor)"},
+		StepDetailMsg{Detail: "Upgrading the control plane"},
+	} {
+		m, _ = m.Update(msg)
+	}
+
+	view := m.View()
+	assert.Contains(t, view, "Upgrade kubernetes 1.33.13 -> 1.34.13 (minor)")
+	assert.Contains(t, view, "Upgrading the control plane")
+	assert.NotContains(t, view, "%", "no progress bar before the first step event")
+	assert.Contains(t, view, "(0s)")
+}
+
+func TestModel_RunningPhaseShowsTheBarOnceAStepHasFinished(t *testing.T) {
+	orig := VerboseLevel
+	t.Cleanup(func() { VerboseLevel = orig })
+	VerboseLevel = 0
+
+	var m tea.Model = NewModel()
+	for _, msg := range []tea.Msg{
+		PhaseStartedMsg{ID: "kubernetes-hop", Name: "Upgrade kubernetes 1.33.13 -> 1.34.13 (minor)"},
+		StepStartedMsg{ID: "nodes-ready", Name: "Checking nodes are ready"},
+		StepDoneMsg{ID: "nodes-ready", Name: "Checking nodes are ready", Status: automa.StatusSuccess, Duration: time.Second},
+		StepStartedMsg{ID: "cluster-readable", Name: "Reading the cluster"},
+	} {
+		m, _ = m.Update(msg)
+	}
+
+	view := m.View()
+	assert.Contains(t, view, "3%")
+	assert.Contains(t, view, "Reading the cluster")
+}
+
+func TestModel_PhaseEndClearsTheLiveDetail(t *testing.T) {
+	orig := VerboseLevel
+	t.Cleanup(func() { VerboseLevel = orig })
+	VerboseLevel = 0
+
+	for _, end := range []tea.Msg{
+		PhaseDoneMsg{ID: "cilium-hop", Status: automa.StatusSuccess, Duration: time.Minute},
+		PhaseFailedMsg{ID: "cilium-hop", ErrMsg: "cilium did not become healthy"},
+	} {
+		var m tea.Model = NewModel()
+		for _, msg := range []tea.Msg{
+			PhaseStartedMsg{ID: "cilium-hop", Name: "Upgrade cilium 1.18.1 -> 1.18.16 (patch)"},
+			StepDetailMsg{Detail: "waiting for Cilium to be healthy (12s of 5m0s)"},
+			end,
+		} {
+			m, _ = m.Update(msg)
+		}
+		assert.NotContains(t, m.View(), "waiting for Cilium", "after %T", end)
+	}
+}

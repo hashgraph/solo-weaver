@@ -151,6 +151,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				}
 				m.phases[i].duration = msg.Duration
 				m.phases[i].completedAt = time.Now()
+				m.backgroundDetail = ""
 				return m, nil
 			}
 		}
@@ -161,6 +162,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			if m.phases[i].id == msg.ID {
 				m.phases[i].status = statusFailed
 				m.phases[i].errMsg = msg.ErrMsg
+				m.backgroundDetail = ""
 				if !m.phases[i].started.IsZero() {
 					m.phases[i].duration = time.Since(m.phases[i].started)
 				}

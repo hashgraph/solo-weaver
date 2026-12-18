@@ -132,6 +132,13 @@ func (m Model) renderPhaseCompact(ph phaseEntry) string {
 
 	case statusRunning:
 		elapsed := time.Since(ph.started)
+		// Some steps report only detail text, never a start or an end. A
+		// phase made of them would sit at 0% until it ends, so it shows no
+		// bar until its first step event.
+		if len(ph.steps) == 0 {
+			b.WriteString(fmt.Sprintf("  %s %s  %s\n", m.spinner.View(), name, durationStyle.Render("("+formatDurationShort(elapsed)+")")))
+			break
+		}
 		bar := renderStepProgressBar(ph.completedSteps, progressBarWidth, elapsed)
 
 		// Find current step name
