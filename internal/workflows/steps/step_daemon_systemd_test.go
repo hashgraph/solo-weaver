@@ -46,13 +46,6 @@ func rejectingSystemd(t *testing.T, errName string, members ...string) {
 	serveFakeSystemd(t, &activeBus{reject: reject})
 }
 
-// inactiveSystemd is activeSystemd, except that it reports every unit as
-// inactive.
-func inactiveSystemd(t *testing.T) {
-	t.Helper()
-	serveFakeSystemd(t, &activeBus{state: "inactive"})
-}
-
 func serveFakeSystemd(t *testing.T, bus *activeBus) {
 	t.Helper()
 
@@ -88,7 +81,6 @@ func serveFakeSystemd(t *testing.T, bus *activeBus) {
 type activeBus struct {
 	hangOn string
 	reject map[string]string // member -> D-Bus error name
-	state  string            // the ActiveState GetAll reports; empty means active
 	mu     sync.Mutex
 	conns  []*busConn
 }
@@ -157,11 +149,7 @@ func (b *activeBus) serveCalls(c *busConn, r *bufio.Reader) {
 		case "Hello":
 			body = []any{":1.42"}
 		case "GetAll":
-			state := b.state
-			if state == "" {
-				state = "active"
-			}
-			body = []any{map[string]dbus.Variant{"ActiveState": dbus.MakeVariant(state)}}
+			body = []any{map[string]dbus.Variant{"ActiveState": dbus.MakeVariant("active")}}
 		case "StartUnit", "StopUnit", "RestartUnit":
 			isJob = true
 			body = []any{jobPath}

@@ -258,7 +258,7 @@ func TestInstallDaemonBinaryStep_SyncFailureWarnsWithTheBinaryInPlace(t *testing
 	if os.Geteuid() != 0 {
 		t.Skip("the step chowns the bin directory to root")
 	}
-	inactiveSystemd(t) // the step refuses a running or unknown daemon
+	daemonQueryReturns(t, func(context.Context, string) (bool, error) { return false, nil })
 	dir := t.TempDir()
 	src := filepath.Join(dir, "daemon-new")
 	require.NoError(t, os.WriteFile(src, []byte("#!/bin/sh\necho '{\"version\":\"0.0.0\",\"commit\":\"uat\"}'\n"), 0o755))
