@@ -623,6 +623,20 @@ func IsKindNotServed(err error) bool {
 	return anyInChain(err, meta.IsNoMatchError)
 }
 
+// InChain reports whether any of matches is true for err or for one of its
+// causes. It walks errorx causes, which errors.Is and errors.As cannot see
+// through.
+func InChain(err error, matches ...func(error) bool) bool {
+	return anyInChain(err, func(e error) bool {
+		for _, m := range matches {
+			if m(e) {
+				return true
+			}
+		}
+		return false
+	})
+}
+
 // anyInChain reports whether match is true for err or for one of its causes.
 // It walks errorx causes, which errors.Is and errors.As cannot see through.
 func anyInChain(err error, match func(error) bool) bool {

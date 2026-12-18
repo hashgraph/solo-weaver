@@ -15,11 +15,13 @@ import (
 	"github.com/automa-saga/errx"
 	"github.com/automa-saga/logx"
 	"github.com/joomcode/errorx"
+	kerrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 
+	"github.com/hashgraph/solo-weaver/internal/doctor"
 	"github.com/hashgraph/solo-weaver/internal/kube"
 	"github.com/hashgraph/solo-weaver/internal/proxy"
 	"github.com/hashgraph/solo-weaver/internal/workflows/notify"
@@ -166,8 +168,11 @@ func KubernetesHopSteps(from, to, crio string, newClient kube.ClientProviderFrom
 // changed, the cordon is lifted on a time limit of its own; otherwise one read
 // is enough. Each part is best effort and logged, and it runs even when the
 // hop's context was cancelled. It returns hints for what it could not finish,
-// or nil.
+// or nil. A hop stopped on request before it changed anything is left alone.
 func RecoverKubernetesHop(ctx context.Context, newClient kube.ClientProviderFromContext, report *automa.Report) []string {
+	if errorx.IsOfType(doctor.DeepestFailureError(report), ErrStoppedBeforeChange) {
+		return nil
+	}
 	ctx = context.WithoutCancel(ctx)
 	var hints []string
 	if reg := containerRegistryOf(); reg != "" {
@@ -575,36 +580,47 @@ func (h *kubeHop) checkHealthyBefore() automa.Builder {
 			if rpt != nil {
 				return rpt
 			}
-			if h.done(ctx, k) {
+			if doneWithin(ctx, func(ctx context.Context) bool { return h.done(ctx, k) }) {
 				return automa.SkippedReport(stp, automa.WithDetail("Kubernetes already runs "+h.to))
 			}
-			deadline := time.Now().Add(kubeStartTimeout)
-			var err error
-			for {
-				var health kubeHealth
-				health, err = readKubeHealth(ctx, k)
-				if err == nil {
-					p := health.startProblems(h.from, h.to)
-					if len(p) == 0 {
-						return automa.SuccessReport(stp)
+			var last error
+			outcome, err := waitUntil(ctx, stp, waitSpec{
+				what: "the cluster to be ready", timeout: kubeStartTimeout, interval: kubePollInterval, beforeChange: true,
+			}, func(ctx context.Context) (string, error) {
+				health, err := readKubeHealth(ctx, k)
+				if err != nil {
+					// Only a 401 ends the wait: a control plane that has just
+					// started can answer 403 or 404 until its caches fill.
+					if kube.InChain(err, kerrors.IsUnauthorized) {
+						return "", errx.Decorate(err, reasons.K8sAPIFailed,
+							"Check that the admin kubeconfig works: sudo kubectl --kubeconfig /etc/kubernetes/admin.conf get nodes")
 					}
-					err = errorx.IllegalState.New("the cluster cannot start the %s -> %s upgrade: %s", h.from, h.to, strings.Join(p, "; "))
+					last = err
+					return readFailed(err), nil
 				}
-				if time.Now().After(deadline) {
-					break
+				p := health.startProblems(h.from, h.to)
+				if len(p) == 0 {
+					return "", nil
 				}
-				select {
-				case <-ctx.Done():
-					return automa.FailureReport(stp, automa.WithError(errx.Decorate(
-						errorx.IllegalState.Wrap(ctx.Err(), "stopped waiting for the cluster"), reasons.PreconditionNotMet,
-						"Check the node: sudo kubectl --kubeconfig /etc/kubernetes/admin.conf get nodes,pods -n kube-system -o wide",
-						"Run the upgrade again; it continues from where the node is")))
-				case <-time.After(kubePollInterval):
-				}
+				last = errorx.IllegalState.New("the cluster cannot start the %s -> %s upgrade: %s", h.from, h.to, strings.Join(p, "; "))
+				return strings.Join(p, "; "), nil
+			})
+			if outcome == waitReady {
+				return automa.SuccessReport(stp)
 			}
-			return automa.FailureReport(stp, automa.WithError(errx.Decorate(err, reasons.PreconditionNotMet,
-				"Check the node and the control plane: sudo kubectl --kubeconfig /etc/kubernetes/admin.conf get nodes,pods -n kube-system -o wide",
-				"Fix the cluster before upgrading it")))
+			return waitEnd{
+				stopped:   "stopped on request while waiting for the cluster; Kubernetes was not changed",
+				cancelled: "stopped waiting for the cluster",
+				cancelledHints: []string{
+					"Check the node: sudo kubectl --kubeconfig /etc/kubernetes/admin.conf get nodes,pods -n kube-system -o wide",
+					"Run the upgrade again; it continues from where the node is",
+				},
+				timedOut: last,
+				timedOutHints: []string{
+					"Check the node and the control plane: sudo kubectl --kubeconfig /etc/kubernetes/admin.conf get nodes,pods -n kube-system -o wide",
+					"Fix the cluster before upgrading it",
+				},
+			}.report(ctx, stp, outcome, err)
 		})
 }
 

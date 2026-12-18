@@ -4,8 +4,11 @@ package steps
 
 import (
 	"context"
+	"errors"
+	"net"
 	"os"
 	"path/filepath"
+	"syscall"
 	"testing"
 	"time"
 
@@ -16,6 +19,8 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"helm.sh/helm/v3/pkg/release"
+	kerrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 
 	"github.com/hashgraph/solo-weaver/internal/kube"
 	"github.com/hashgraph/solo-weaver/pkg/helm"
@@ -232,18 +237,308 @@ func TestCiliumHop_DoneHopSkipsEverything(t *testing.T) {
 	assert.Empty(t, h.scripts)
 }
 
-func TestCiliumHop_UnhealthyBeforeChangesNothing(t *testing.T) {
-	sick := healthyCilium("1.18.16")
-	sick.AgentsAvailable = 0
-	h := newCiliumHopHarness(t, sick)
+func setCiliumStartTimeout(t *testing.T, d time.Duration) {
+	t.Helper()
+	orig := ciliumStartTimeout
+	ciliumStartTimeout = d
+	t.Cleanup(func() { ciliumStartTimeout = orig })
+}
 
-	reports := runSteps(t, hopSteps("1.18.16", "1.19.10"))
+// countCiliumReads counts the harness's reads of Cilium's health.
+func countCiliumReads(t *testing.T) *int {
+	t.Helper()
+	reads := 0
+	read := readCiliumHealth
+	readCiliumHealth = func(ctx context.Context, k *kube.Client) (ciliumHealth, error) {
+		reads++
+		return read(ctx, k)
+	}
+	return &reads
+}
+
+func ciliumWith(version string, mutate func(*ciliumHealth)) ciliumHealth {
+	h := healthyCilium(version)
+	mutate(&h)
+	return h
+}
+
+// Right after a Kubernetes minor hop or a helm rollback, Cilium is still
+// rolling out: the check waits for it instead of refusing.
+func TestCiliumHop_PreCheckWaitsForARollout(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		mutate func(*ciliumHealth)
+		want   string
+	}{
+		{"agents restarting", func(h *ciliumHealth) { h.AgentsAvailable = 0 }, "agents: 1 desired, 1 updated, 0 available"},
+		{"rollout not observed", func(h *ciliumHealth) { h.AgentsRolledOut = false }, "agents: 1 desired"},
+		{"operator restarting", func(h *ciliumHealth) { h.OperatorAvailable = 0 }, "operator: 0 of 1 available"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sick := ciliumWith("1.18.16", tc.mutate)
+			h := newCiliumHopHarness(t, sick, sick, healthyCilium("1.18.16"))
+			reads := countCiliumReads(t)
+			details := captureStepDetails(t)
+			setCiliumStartTimeout(t, time.Minute)
+
+			reports := runSteps(t, hopSteps("1.18.16", "1.19.10")[:1])
+
+			require.Len(t, reports, 1)
+			assert.Equal(t, automa.StatusSuccess, reports[0].Status, "%v", reports[0].Error)
+			assert.Equal(t, 3, *reads, "the done check, one read while it rolls out, one when it is ready")
+			require.NotEmpty(t, *details)
+			assert.Contains(t, (*details)[0], "waiting for Cilium 1.18.16 to roll out: "+tc.want)
+			assert.Empty(t, h.charts)
+		})
+	}
+	t.Run("API server not answering yet", func(t *testing.T) {
+		newCiliumHopHarness(t, healthyCilium("1.18.16"))
+		setCiliumStartTimeout(t, time.Minute)
+		failures := 2 // the done check and the first wait
+		read := readCiliumHealth
+		readCiliumHealth = func(ctx context.Context, k *kube.Client) (ciliumHealth, error) {
+			if failures > 0 {
+				failures--
+				return ciliumHealth{}, assert.AnError
+			}
+			return read(ctx, k)
+		}
+
+		reports := runSteps(t, hopSteps("1.18.16", "1.19.10")[:1])
+
+		assert.Equal(t, automa.StatusSuccess, reports[0].Status, "%v", reports[0].Error)
+	})
+}
+
+// A wrong version or setting does not fix itself: the check refuses at once.
+func TestCiliumHop_PreCheckRefusesAWrongSettingAtOnce(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		mutate func(*ciliumHealth)
+		want   string
+	}{
+		{"agent on another version", func(h *ciliumHealth) { h.AgentVersion = "1.17.0" }, `the agent runs "1.17.0", not 1.18.16`},
+		{"host legacy routing lost", func(h *ciliumHealth) { h.HostLegacyRouting = "false" }, `enable-host-legacy-routing is "false"`},
+		{"acceleration on", func(h *ciliumHealth) { h.LBAcceleration = "best-effort" }, `bpf-lb-acceleration is "best-effort"`},
+		{"also rolling out", func(h *ciliumHealth) { h.LBAcceleration, h.AgentsAvailable = "best-effort", 0 }, "0 available"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newCiliumHopHarness(t, ciliumWith("1.18.16", tc.mutate))
+			reads := countCiliumReads(t)
+			setCiliumStartTimeout(t, time.Hour)
+
+			reports := runSteps(t, hopSteps("1.18.16", "1.19.10"))
+
+			require.Len(t, reports, 1)
+			assert.Equal(t, automa.StatusFailed, reports[0].Status)
+			assert.ErrorContains(t, reports[0].Error, "Cilium 1.18.16 is not healthy before the upgrade: ")
+			assert.ErrorContains(t, reports[0].Error, tc.want)
+			assert.Equal(t, 2, *reads, "no wait")
+			reason, _ := errx.ReasonOf(reports[0].Error)
+			assert.Equal(t, reasons.PreconditionNotMet, reason)
+			hints, _ := errx.Hints(reports[0].Error)
+			assert.Contains(t, hints, "Fix Cilium before upgrading it")
+			assert.Empty(t, h.charts)
+			assert.Empty(t, h.scripts)
+		})
+	}
+}
+
+// apiErr is err as a read of Cilium returns it: wrapped by errorx, which
+// errors.As cannot see through.
+func apiErr(err error) error {
+	return errorx.ExternalError.Wrap(err, "failed to read DaemonSet kube-system/cilium")
+}
+
+var ciliumGR = schema.GroupResource{Group: "apps", Resource: "daemonsets"}
+
+// A read error that waiting will not change refuses at once; one that a
+// restarting API server gives is waited on.
+func TestCiliumHop_PreCheckReadErrors(t *testing.T) {
+	authHint := "Check its access: sudo kubectl --kubeconfig /etc/kubernetes/admin.conf auth can-i get daemonsets -n kube-system"
+	for _, tc := range []struct {
+		name   string
+		err    error
+		reason errx.Reason
+		hint   string
+	}{
+		{"not found", kerrors.NewNotFound(ciliumGR, "cilium"), reasons.PreconditionNotMet, "Fix Cilium before upgrading it"},
+		{"forbidden", kerrors.NewForbidden(ciliumGR, "cilium", errors.New("no access")), reasons.K8sAPIFailed, authHint},
+		{"unauthorized", kerrors.NewUnauthorized("the token has expired"), reasons.K8sAPIFailed, authHint},
+	} {
+		t.Run(tc.name+" refuses at once", func(t *testing.T) {
+			h := newCiliumHopHarness(t, healthyCilium("1.18.16"))
+			setCiliumStartTimeout(t, time.Hour)
+			reads := 0
+			readCiliumHealth = func(context.Context, *kube.Client) (ciliumHealth, error) {
+				reads++
+				return ciliumHealth{}, apiErr(tc.err)
+			}
+
+			reports := runSteps(t, hopSteps("1.18.16", "1.19.10"))
+
+			require.Len(t, reports, 1)
+			assert.Equal(t, automa.StatusFailed, reports[0].Status)
+			assert.Equal(t, 2, reads, "no wait")
+			reason, _ := errx.ReasonOf(reports[0].Error)
+			assert.Equal(t, tc.reason, reason)
+			hints, _ := errx.Hints(reports[0].Error)
+			assert.Contains(t, hints, tc.hint)
+			assert.Empty(t, h.charts)
+		})
+	}
+	for _, tc := range []struct {
+		name string
+		err  error
+	}{
+		{"connection refused", &net.OpError{Op: "dial", Net: "tcp", Err: syscall.ECONNREFUSED}},
+		{"too many requests", kerrors.NewTooManyRequests("slow down", 1)},
+		{"server error", kerrors.NewInternalError(errors.New("etcd is not ready"))},
+		{"timeout", context.DeadlineExceeded},
+	} {
+		t.Run(tc.name+" waits", func(t *testing.T) {
+			newCiliumHopHarness(t, healthyCilium("1.18.16"))
+			setCiliumStartTimeout(t, time.Minute)
+			failures := 2 // the done check and the first wait
+			read := readCiliumHealth
+			readCiliumHealth = func(ctx context.Context, k *kube.Client) (ciliumHealth, error) {
+				if failures > 0 {
+					failures--
+					return ciliumHealth{}, apiErr(tc.err)
+				}
+				return read(ctx, k)
+			}
+
+			reports := runSteps(t, hopSteps("1.18.16", "1.19.10")[:1])
+
+			assert.Equal(t, automa.StatusSuccess, reports[0].Status, "%v", reports[0].Error)
+		})
+	}
+}
+
+// An error with no message is still not ready.
+func TestCiliumHop_AnEmptyReadErrorIsNotReady(t *testing.T) {
+	t.Run("before the upgrade", func(t *testing.T) {
+		newCiliumHopHarness(t, healthyCilium("1.18.16"))
+		setCiliumStartTimeout(t, 10*time.Millisecond)
+		readCiliumHealth = func(context.Context, *kube.Client) (ciliumHealth, error) { return ciliumHealth{}, errors.New("") }
+
+		reports := runSteps(t, hopSteps("1.18.16", "1.19.10"))
+
+		require.Len(t, reports, 1)
+		assert.Equal(t, automa.StatusFailed, reports[0].Status)
+	})
+	t.Run("at the health gate", func(t *testing.T) {
+		h := newCiliumHopHarness(t, healthyCilium("1.18.16"), healthyCilium("1.18.16"), healthyCilium("1.18.16"))
+		h.helm.EXPECT().IsInstalled(gomock.Any(), gomock.Any()).Return(false, nil).AnyTimes()
+		h.helm.EXPECT().InstallChart(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Return(&release.Release{}, nil)
+		orig := ciliumHealthTimeout
+		ciliumHealthTimeout = 10 * time.Millisecond
+		t.Cleanup(func() { ciliumHealthTimeout = orig })
+		reads := 0
+		read := readCiliumHealth
+		readCiliumHealth = func(ctx context.Context, k *kube.Client) (ciliumHealth, error) {
+			if reads++; reads > 3 {
+				return ciliumHealth{}, errors.New("")
+			}
+			return read(ctx, k)
+		}
+
+		reports := runSteps(t, hopSteps("1.18.16", "1.19.10"))
+
+		last := reports[len(reports)-1]
+		assert.Equal(t, "wait-cilium-healthy", last.Id)
+		assert.Equal(t, automa.StatusFailed, last.Status)
+		assert.ErrorContains(t, last.Error, "the read failed")
+	})
+}
+
+func TestReadFailed(t *testing.T) {
+	assert.Equal(t, "the read failed", readFailed(errors.New("")))
+	assert.Equal(t, "connection refused", readFailed(errors.New("connection refused")))
+}
+
+func TestCiliumHop_PreCheckTimesOut(t *testing.T) {
+	t.Run("still rolling out", func(t *testing.T) {
+		h := newCiliumHopHarness(t, ciliumWith("1.18.16", func(h *ciliumHealth) { h.AgentsAvailable = 0 }))
+		setCiliumStartTimeout(t, 10*time.Millisecond)
+
+		reports := runSteps(t, hopSteps("1.18.16", "1.19.10"))
+
+		require.Len(t, reports, 1)
+		assert.Equal(t, automa.StatusFailed, reports[0].Status)
+		assert.ErrorContains(t, reports[0].Error,
+			"Cilium 1.18.16 is not healthy before the upgrade after 10ms: agents: 1 desired, 1 updated, 0 available")
+		reason, _ := errx.ReasonOf(reports[0].Error)
+		assert.Equal(t, reasons.PreconditionNotMet, reason)
+		hints, _ := errx.Hints(reports[0].Error)
+		assert.Contains(t, hints, "Check the agents: sudo kubectl --kubeconfig /etc/kubernetes/admin.conf -n kube-system rollout status ds/cilium")
+		assert.Contains(t, hints, "Check the operator: sudo kubectl --kubeconfig /etc/kubernetes/admin.conf -n kube-system rollout status deploy/cilium-operator")
+		assert.Empty(t, h.charts)
+		assert.Empty(t, h.scripts)
+	})
+	t.Run("API server never answered", func(t *testing.T) {
+		newCiliumHopHarness(t, healthyCilium("1.18.16"))
+		setCiliumStartTimeout(t, 10*time.Millisecond)
+		readCiliumHealth = func(context.Context, *kube.Client) (ciliumHealth, error) { return ciliumHealth{}, assert.AnError }
+
+		reports := runSteps(t, hopSteps("1.18.16", "1.19.10"))
+
+		require.Len(t, reports, 1)
+		assert.Equal(t, automa.StatusFailed, reports[0].Status)
+		assert.ErrorContains(t, reports[0].Error, assert.AnError.Error())
+		hints, _ := errx.Hints(reports[0].Error)
+		assert.Contains(t, hints, "Run the command again once both have rolled out")
+	})
+}
+
+// The first Ctrl-C ends the wait: the hop has not changed Cilium yet.
+func TestCiliumHop_PreCheckStopRequest(t *testing.T) {
+	stopped := WithStopRequest(context.Background(), func() bool { return true })
+
+	t.Run("while Cilium rolls out", func(t *testing.T) {
+		h := newCiliumHopHarness(t, ciliumWith("1.18.16", func(h *ciliumHealth) { h.OperatorAvailable = 0 }))
+		setCiliumStartTimeout(t, time.Hour)
+
+		reports := runStepsCtx(t, stopped, hopSteps("1.18.16", "1.19.10"))
+
+		require.Len(t, reports, 1)
+		assert.Equal(t, automa.StatusFailed, reports[0].Status)
+		assert.True(t, errorx.IsOfType(reports[0].Error, ErrStoppedBeforeChange), "%v", reports[0].Error)
+		assert.ErrorContains(t, reports[0].Error, "Cilium was not changed")
+		assert.Empty(t, h.charts)
+		assert.Empty(t, h.scripts)
+	})
+	t.Run("Cilium is healthy", func(t *testing.T) {
+		newCiliumHopHarness(t, healthyCilium("1.18.16"))
+
+		reports := runStepsCtx(t, stopped, hopSteps("1.18.16", "1.19.10")[:1])
+
+		assert.Equal(t, automa.StatusSuccess, reports[0].Status, "the hop runs; the walk stops after it")
+	})
+}
+
+// The second Ctrl-C cancels the run's context, which ends the wait at once.
+func TestCiliumHop_PreCheckCancelled(t *testing.T) {
+	h := newCiliumHopHarness(t, ciliumWith("1.18.16", func(h *ciliumHealth) { h.AgentsAvailable = 0 }))
+	setCiliumStartTimeout(t, time.Hour)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	reads := 0
+	read := readCiliumHealth
+	readCiliumHealth = func(c context.Context, k *kube.Client) (ciliumHealth, error) {
+		if reads++; reads == 2 {
+			cancel()
+		}
+		return read(c, k)
+	}
+
+	reports := runStepsCtx(t, ctx, hopSteps("1.18.16", "1.19.10"))
 
 	require.Len(t, reports, 1)
 	assert.Equal(t, automa.StatusFailed, reports[0].Status)
-	assert.Contains(t, reports[0].Error.Error(), "Cilium 1.18.16 is not healthy before the upgrade")
+	assert.ErrorContains(t, reports[0].Error, "stopped waiting for Cilium 1.18.16 to roll out")
 	assert.Empty(t, h.charts)
-	assert.Empty(t, h.scripts)
 }
 
 func TestCiliumHop_FailedPreflightIsRemovedAndCiliumUntouched(t *testing.T) {

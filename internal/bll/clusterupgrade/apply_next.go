@@ -6,6 +6,7 @@ import (
 	"context"
 	"reflect"
 	"strings"
+	"time"
 
 	"github.com/automa-saga/automa"
 	"github.com/automa-saga/errx"
@@ -73,11 +74,17 @@ type ApplyOptions struct {
 
 func (o ApplyOptions) stopping() bool { return o.Stopping != nil && o.Stopping() }
 
+// hopRequestTimeout bounds each request of the hop client, discovery
+// included, which a context deadline does not reach.
+const hopRequestTimeout = 30 * time.Second
+
 // Seams so tests need no kubeconfig and can script the plans and the hops.
 var (
-	newKubeClient = kube.NewClient
-	livePlan      = PlanLive
-	applyOneHop   = ApplyHop
+	newKubeClient = func(timeout time.Duration) (*kube.Client, error) {
+		return kube.NewClient(kube.WithRequestTimeout(timeout))
+	}
+	livePlan    = PlanLive
+	applyOneHop = ApplyHop
 )
 
 // hopKinds maps each hop kind to its executor and its pre-hop checks, so a new
@@ -182,6 +189,7 @@ func Apply(ctx context.Context, src LiveSources, locks *state.HeldLocks, run Wor
 	if ctx, err = withKubeClient(ctx); err != nil {
 		return res, err
 	}
+	ctx = steps.WithStopRequest(ctx, opts.Stopping)
 	if len(plan.Hops) == 0 {
 		logx.As().Info().Str("kubernetes", plan.Target.Kubernetes).Msg("The cluster is at the target; recording it")
 		if err := recordAtTarget(ctx, src, run); err != nil {
@@ -234,8 +242,12 @@ func Apply(ctx context.Context, src LiveSources, locks *state.HeldLocks, run Wor
 		if err := applyOneHop(ctx, src, locks, run, hop); err != nil {
 			res.Remaining = plan.Hops
 			logx.As().Warn().Err(err).Str("kind", string(hop.Kind)).Msg("The cluster upgrade hop failed")
-			if ctx.Err() != nil {
+			switch {
+			case ctx.Err() != nil:
 				res.Cause = "on request during " + hop.Describe() + ": " + doctor.OperatorMessage(err)
+			case errorx.IsOfType(err, steps.ErrStoppedBeforeChange):
+				res.Outcome = OutcomeInterrupted
+				res.Cause = "on request before " + hop.Describe() + " changed the cluster; run the command again to continue"
 			}
 			return res, err
 		}
@@ -340,7 +352,7 @@ func withKubeClient(ctx context.Context) (context.Context, error) {
 	if _, err := kube.ClientFromContext(ctx); err == nil {
 		return ctx, nil
 	}
-	k, err := newKubeClient()
+	k, err := newKubeClient(hopRequestTimeout)
 	if err != nil {
 		return ctx, errx.Decorate(errorx.ExternalError.Wrap(err, "failed to create the Kubernetes client"), reasons.K8sAPIFailed,
 			"Check that the admin kubeconfig works: sudo kubectl --kubeconfig /etc/kubernetes/admin.conf get nodes")
