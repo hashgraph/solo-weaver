@@ -196,9 +196,17 @@ func runHop(ctx context.Context, src LiveSources, run WorkflowRunner, hop Hop, i
 		title := hopTitle(hop)
 		notify.As().PhaseStart(ctx, wf, "%s", title)
 		report := wf.Execute(ctx)
-		if report.Status == automa.StatusFailed {
+		switch {
+		case errorx.IsOfType(doctor.DeepestFailureError(report), steps.ErrStoppedBeforeChange):
+			// A stop on request before the hop changed anything is not a
+			// failure. The phase ends as skipped, which the TUI shows as
+			// neutral; the report itself stays failed.
+			stopped := *report
+			stopped.Status = automa.StatusSkipped
+			notify.As().PhaseCompletion(ctx, wf, &stopped, "%s", title)
+		case report.Status == automa.StatusFailed:
 			notify.As().PhaseFailure(ctx, wf, report, "%s", title)
-		} else {
+		default:
 			notify.As().PhaseCompletion(ctx, wf, report, "%s", title)
 		}
 		entry := steps.WorkflowEntry(ctx, intent, inputs, report)
