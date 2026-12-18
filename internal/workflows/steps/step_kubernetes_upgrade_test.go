@@ -531,7 +531,8 @@ func TestRecoverKubernetesHop(t *testing.T) {
 	t.Run("a cri-o start slower than the handler still starts the kubelet", func(t *testing.T) {
 		f := newFakeNode(t, "1.33.13", "1.33.13", "1.34.13")
 		f.health.Unschedulable, f.health.OurCordon = true, true
-		f.apiDown = 10 // cri-o removes every pod; the API server is back only after it
+		f.apiDown = 10                         // cri-o removes every pod; the API server is back only after it
+		kubeRecoverCordonTimeout = time.Minute // the API server's return ends the wait, not the limit
 		queueStart = func(_ context.Context, svc string) error {
 			return f.event("queue " + svc) // returns at once, as systemd's queue does
 		}
@@ -545,9 +546,9 @@ func TestRecoverKubernetesHop(t *testing.T) {
 	t.Run("the cordon has a time limit of its own", func(t *testing.T) {
 		f := newFakeNode(t, "1.33.13", "1.33.13", "1.34.13")
 		f.health.Unschedulable, f.health.OurCordon = true, true
-		kubeRecoverCordonTimeout = 20 * time.Millisecond
+		kubeRecoverCordonTimeout = 200 * time.Millisecond
 		queueStart = func(_ context.Context, svc string) error {
-			time.Sleep(30 * time.Millisecond) // longer than the cordon's limit
+			time.Sleep(300 * time.Millisecond) // longer than the cordon's limit
 			return f.event("start " + svc)
 		}
 		f.apiDown = 3
