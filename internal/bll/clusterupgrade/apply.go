@@ -210,16 +210,20 @@ func runHop(ctx context.Context, src LiveSources, run WorkflowRunner, hop Hop, i
 	})
 }
 
-// hopTitle names hop in the progress output, as the run's summary does. A
-// charts hop with several charts is named by their count: the TUI cuts a line
-// at the terminal width, and the bar and duration follow the title.
+// hopTitle names hop in the progress output. Kubernetes, Cilium and
+// structural hops use the run summary's text. A charts hop does not: the TUI
+// cuts a line at the terminal width and the bar and duration follow the title,
+// so one chart is named without the list and several by their count.
 func hopTitle(hop Hop) string {
-	name := hop.Describe()
-	if hop.Kind == KindCharts && len(hop.Charts) == 1 {
+	var name string
+	switch {
+	case hop.Kind == KindCharts && len(hop.Charts) == 1:
 		c := hop.Charts[0]
 		name = "chart " + c.Chart + " " + c.From + " -> " + c.To
-	} else if hop.Kind == KindCharts {
+	case hop.Kind == KindCharts:
 		name = fmt.Sprintf("%d charts", len(hop.Charts))
+	default:
+		name = hop.Describe()
 	}
 	return "Upgrade " + name + " (" + string(hop.Step) + ")"
 }
