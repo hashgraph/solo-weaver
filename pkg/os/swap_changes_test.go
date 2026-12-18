@@ -395,6 +395,49 @@ func TestRestoreSwap_RestoresWhatItCanAndNamesTheRest(t *testing.T) {
 	}
 }
 
+// A swap turned back on before the restore: swapon fails with EBUSY, and since
+// /proc/swaps lists it, it counts as restored.
+func TestRestoreSwap_SwapAlreadyBackOnCountsAsRestored(t *testing.T) {
+	img := swapImage(t)
+	host := useFakeSwapHost(t, "", ActiveSwap{Path: img, Priority: -2})
+	swapOnFn = func(path string, flags uintptr) error {
+		host.swapOns = append(host.swapOns, swapOnCall{path, flags})
+		return syscall.EBUSY
+	}
+
+	err := RestoreSwap(context.Background(), SwapChanges{SwapsOff: []ActiveSwap{{Path: img, Priority: 5}}})
+
+	require.NoError(t, err)
+	assert.Equal(t, []swapOnCall{{img, swapFlagPrefer | 5}}, host.swapOns)
+}
+
+// EBUSY for a swap /proc/swaps doesn't list is a failure that names the swap.
+func TestRestoreSwap_BusySwapNotListedStaysAFailure(t *testing.T) {
+	img := swapImage(t)
+	useFakeSwapHost(t, "")
+	swapOnFn = func(string, uintptr) error { return syscall.EBUSY }
+
+	err := RestoreSwap(context.Background(), SwapChanges{SwapsOff: []ActiveSwap{{Path: img, Priority: -2}}})
+
+	require.Error(t, err)
+	assert.ErrorIs(t, err, ErrSwapUnknownSyscall.New(""))
+	assert.Contains(t, err.Error(), img)
+}
+
+// EBUSY when /proc/swaps can't be read is a failure that names the swap.
+func TestRestoreSwap_BusySwapStaysAFailureWhenProcSwapsCantBeRead(t *testing.T) {
+	img := swapImage(t)
+	useFakeSwapHost(t, "", ActiveSwap{Path: img, Priority: -2})
+	require.NoError(t, os.Remove(swapsFile))
+	swapOnFn = func(string, uintptr) error { return syscall.EBUSY }
+
+	err := RestoreSwap(context.Background(), SwapChanges{SwapsOff: []ActiveSwap{{Path: img, Priority: -2}}})
+
+	require.Error(t, err)
+	assert.ErrorIs(t, err, ErrSwapUnknownSyscall.New(""))
+	assert.Contains(t, err.Error(), img)
+}
+
 // fstab removed between disable and restore: the lines this run commented out
 // are reported as not restored, and no fstab is created.
 func TestRestoreSwap_ReportsLinesWhenFstabIsGone(t *testing.T) {

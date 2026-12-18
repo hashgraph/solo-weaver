@@ -668,10 +668,16 @@ func RestoreSwap(ctx context.Context, changes SwapChanges) error {
 	return errors.Join(errs...)
 }
 
-// swapOnRecorded turns a recorded swap back on with its priority. A device that
-// is gone (ENOENT) is ErrSwapDeviceNotFound.
+// swapOnRecorded turns a recorded swap back on with its priority. A swap that
+// is already on counts as restored. A device that is gone (ENOENT) is
+// ErrSwapDeviceNotFound.
 func swapOnRecorded(swap ActiveSwap) error {
 	err := swapOnFn(swap.Path, uintptr(swapOnFlags(swap.Priority)))
+	if errors.Is(err, syscall.EBUSY) {
+		if active, perr := parseProcSwaps(); perr == nil && isActiveSwap(swap.Path, active) {
+			return nil // already on
+		}
+	}
 	if errors.Is(err, syscall.ENOENT) {
 		return ErrSwapDeviceNotFound.Wrap(err, "%s: swapon failed, no such file", swap.Path).
 			WithProperty(PathProperty, swap.Path)
