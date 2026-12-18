@@ -9,7 +9,7 @@ Flags on this page work on every `solo-provisioner` command.
 | `--log-level` | — | Log level: `debug`, `info`, `warn`, `error`. | from config file |
 | `--force` | `-y` | Force an override, or skip a confirmation prompt. | `false` |
 | `--verbose` | `-V` | Show expanded step-by-step output. Repeat for more detail. | off |
-| `--non-interactive` | — | Turn off the TUI and print raw log lines. Use this in CI. | `false` |
+| `--non-interactive` | — | Turn off the TUI and print raw log lines. A command that would ask for confirmation goes on without asking, as it does with no terminal. Use this in CI. | `false` |
 | `--version` | `-v` | Print the version and exit. | — |
 | `--help` | `-h` | Print help for the command you typed it on. | — |
 
@@ -43,7 +43,17 @@ Flags on this page work on every `solo-provisioner` command.
 
 ## Choosing an output format
 
-`--output` picks the **stdout** format. It does not change what the command does.
+`--output` picks the **stdout** format. It does not change what the command does, with one
+exception. A JSON run cannot ask for confirmation, so on a terminal it is refused. For a command
+that asks for confirmation:
+
+| Flag | stdin is a terminal | stdin is not a terminal |
+|---|---|---|
+| `--non-interactive` | goes on without asking | goes on without asking |
+| `--output json` | refused unless `--force` | goes on without asking |
+
+`--output json --non-interactive` on a terminal is refused too. See the commands that ask in
+[the command guide](../commands/README.md).
 
 **`text` (default)** — for a person:
 

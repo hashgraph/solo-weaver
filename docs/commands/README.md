@@ -274,8 +274,9 @@ sudo solo-provisioner kube cluster upgrade --all --experimental --force --output
 must not run after one failed.
 
 Before it changes anything, an interactive run lists the steps it will apply and asks to go on.
-`--force`, `--non-interactive` or a run without a terminal skips the question; with `--output json`
-in a terminal, pass `--force`. Ctrl-C at the question is a no. With `--all`, the walk stops if the
+`--force`, `--non-interactive` or a run without a terminal skips the question. With `--output json`,
+a run whose stdin is a terminal is refused without `--force`, even with `--non-interactive` or a
+piped stdout (`| jq`). Ctrl-C at the question is a no. With `--all`, the walk stops if the
 plan changes from the steps confirmed.
 
 Plan a maintenance window. A step to a new Kubernetes minor restarts every pod on the node, the
@@ -362,6 +363,9 @@ sudo solo-provisioner kube cluster uninstall
 ```
 
 > **Every running workload stops.** This includes the block node.
+
+It asks for confirmation first. `--force`, `--non-interactive` or a run without a terminal skips the
+question. With `--output json`, a run whose stdin is a terminal is refused without `--force`.
 
 It also deletes everything under `/opt/solo/weaver/state/` except `action_history.yaml` and the
 `.lock` files, so it takes every state lock first. While any other solo-provisioner command holds one, it fails at
@@ -781,7 +785,7 @@ sudo solo-provisioner consensus node uninstall --experimental --namespace hiero-
 ```
 
 `--node-id` is required, because `0` is a valid ID. The global `--force` and `--non-interactive`
-flags skip the confirmation prompt.
+flags skip the confirmation prompt. With `--output json`, a run whose stdin is a terminal is refused without `--force`.
 
 | Flag | Required | What it does |
 |---|---|---|

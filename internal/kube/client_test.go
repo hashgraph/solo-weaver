@@ -5,6 +5,7 @@ package kube
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -816,6 +817,33 @@ func TestIsKindNotServed(t *testing.T) {
 				t.Fatalf("IsKindNotServed(%v) = %v, want %v", tt.err, got, tt.want)
 			}
 		})
+	}
+}
+
+func TestInChain(t *testing.T) {
+	forbidden := kerrors.NewForbidden(schema.GroupResource{Resource: "nodes"}, "", errors.New("no access"))
+
+	tests := []struct {
+		name string
+		err  error
+		want bool
+	}{
+		{"nil", nil, false},
+		{"bare match", forbidden, true},
+		{"errorx-wrapped match", errorx.ExternalError.Wrap(forbidden, "failed to list nodes"), true},
+		{"fmt-wrapped match", fmt.Errorf("list: %w", forbidden), true},
+		{"other answer", kerrors.NewTooManyRequests("slow down", 1), false},
+		{"plain error", errors.New("connection refused"), false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := InChain(tt.err, kerrors.IsNotFound, kerrors.IsForbidden); got != tt.want {
+				t.Fatalf("InChain(%v) = %v, want %v", tt.err, got, tt.want)
+			}
+		})
+	}
+	if InChain(forbidden) {
+		t.Fatal("InChain with no matchers matched")
 	}
 }
 

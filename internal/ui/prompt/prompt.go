@@ -156,6 +156,11 @@ func ShouldPrompt(force bool) bool {
 // isTerminal is a variable so tests can fake a terminal.
 var isTerminal = func(f *os.File) bool { return term.IsTerminal(int(f.Fd())) }
 
+// StdinIsTerminal reports whether stdin is a terminal, so a person is there who could
+// be asked. It ignores --non-interactive and --output json. A variable so tests in
+// other packages can fake a terminal.
+var StdinIsTerminal = func() bool { return isTerminal(os.Stdin) }
+
 // CanConfirm reports whether a confirm prompt can run. huh reads stdin and draws on
 // stderr, so a piped stdout (| tee) keeps the prompt. --non-interactive turns it off.
 func CanConfirm() bool {

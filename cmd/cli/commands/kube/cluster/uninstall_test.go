@@ -10,8 +10,11 @@ import (
 	"testing"
 
 	"github.com/automa-saga/automa"
+	"github.com/hashgraph/solo-weaver/cmd/cli/commands/common"
 	"github.com/hashgraph/solo-weaver/internal/state"
 	"github.com/hashgraph/solo-weaver/internal/workflows"
+	"github.com/hashgraph/solo-weaver/pkg/models"
+	"github.com/spf13/pflag"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -84,4 +87,60 @@ func TestUninstallCluster_RefusesBeforeTheTeardownUnderContinueOnError(t *testin
 	release, err := lockAllState(dir)
 	require.NoError(t, err, "a refused uninstall must release the state locks")
 	release()
+}
+
+// runUninstall runs the uninstall command's RunE against a temp state dir. The
+// teardown is replaced by a refused reset check, so no case can reach it; the
+// returned func reports whether the run got that far.
+func runUninstall(t *testing.T, args []string) (reachedTeardown func() bool, err error) {
+	t.Helper()
+	if clusterCmd.PersistentFlags().Lookup(common.FlagForce().Name) == nil {
+		common.FlagForce().SetVarP(clusterCmd, &forceForTests, true)
+	}
+	t.Cleanup(models.SetPaths(t.TempDir()))
+	reached := false
+	orig := checkClusterResettable
+	checkClusterResettable = func() error {
+		reached = true
+		return errors.New("tripwire: the teardown is not run in tests")
+	}
+	t.Cleanup(func() {
+		checkClusterResettable = orig
+		forceForTests = false
+		uninstallCmd.Flags().VisitAll(func(f *pflag.Flag) { f.Changed = false })
+		common.OutputFormat = ""
+	})
+	require.NoError(t, uninstallCmd.ParseFlags(args))
+	uninstallCmd.SetContext(context.Background())
+	err = uninstallCmd.RunE(uninstallCmd, nil)
+	return func() bool { return reached }, err
+}
+
+func TestUninstall_JSONOnATerminalWithoutForceIsRefused(t *testing.T) {
+	jsonRun(t, true)
+
+	reached, err := runUninstall(t, nil)
+
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "a run with --output json cannot ask for confirmation")
+	assert.False(t, reached(), "a refused run must not start the teardown")
+}
+
+func TestUninstall_JSONGoesOnWithForceOrNoTerminal(t *testing.T) {
+	for _, tt := range []struct {
+		name     string
+		terminal bool
+		args     []string
+	}{
+		{name: "terminal with --force", terminal: true, args: []string{"--force"}},
+		{name: "no terminal", terminal: false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			jsonRun(t, tt.terminal)
+
+			reached, _ := runUninstall(t, tt.args)
+
+			assert.True(t, reached(), "the run goes on to the teardown without asking")
+		})
+	}
 }

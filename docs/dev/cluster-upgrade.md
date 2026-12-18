@@ -251,7 +251,9 @@ the target runs on this Kubernetes.
 **Steps:**
 
 1. Put the cilium CLI on the catalog default (a v0.35 host has 0.18.7). Skipped when it is already there.
-2. Check Cilium is healthy at the start version.
+2. Check Cilium is healthy at the start version. A Cilium still rolling out, as right after a Kubernetes
+   minor hop or a `helm rollback cilium`, is waited for up to 5 minutes; a wrong version or setting refuses
+   at once, and so does a read the API server answers with 404, 403 or 401.
 3. Fetch the target chart with its checksum verified, and re-render `cilium-config`.
 4. Run Cilium's pre-flight DaemonSet so the node pulls the new images, then remove it. It gets Cilium's
    documented pre-flight values plus our API server address, not our full values: those would put Hubble
@@ -302,6 +304,7 @@ warning: the new release's config files are installed and `Configure` applies on
 
 **On failure:** the workflow's failure handler puts back a configured pull-through cache's
 `registries.conf`, reloads systemd, has systemd start cri-o and the kubelet, and lifts the hop's cordon.
+It does nothing when the hop was stopped on request in its first check, since nothing changed.
 It runs on a context of its own, so it also runs after a Ctrl-C.
 
 - The starts are queued, not waited for. systemd finishes them even if the CLI exits. cri-o's unit
@@ -426,8 +429,9 @@ only with `--experimental` or `SOLO_PROVISIONER_ENABLE_KUBE_CLUSTER_UPGRADE=1`.
 - **Output:** each hop's workflow, then the result: the hops applied, the outcome (`applied`, `walked`,
   `at-target`, `blocked`, `declined`, `stopped`, `interrupted`, `failed`), why the run stopped, and the
   next hop. With
-  `--output json` the last object has `"type": "upgrade"`. On a terminal, `--output json` needs `--force`,
-  since the question would mix into the JSON; a run without a terminal applies without asking.
+  `--output json` the last object has `"type": "upgrade"`. When stdin is a terminal, `--output json` needs
+  `--force`, even with `--non-interactive` or a piped stdout, because a JSON run does not ask. A run whose
+  stdin is not a terminal applies without asking.
 
 ### Stopping a run
 
@@ -435,7 +439,7 @@ A run that applies hops handles Ctrl-C and signals itself. `--plan` and `--dry-r
 
 | Press or signal | What happens |
 |---|---|
-| First Ctrl-C, or SIGHUP | The running hop finishes and is recorded. No other hop starts. A SIGHUP never goes further than this, so a dropped session does not cut a hop short |
+| First Ctrl-C, or SIGHUP | The running hop finishes and is recorded. No other hop starts. A hop still waiting in its first check ends there instead, before it changes the cluster, and the run ends `interrupted`; each check in that wait is cut off after 30 seconds, so a hung API server does not hold it. A SIGHUP never goes further than this, so a dropped session does not cut a hop short |
 | Second Ctrl-C, or SIGTERM | The run's context is cancelled. A wait in the running step ends; a binary swap, `kubeadm upgrade apply`, `cilium upgrade` or a chart's Helm install or upgrade finishes. The next step refuses to start, and the hop fails. The Kubernetes hop's failure handler then starts cri-o and the kubelet and lifts the cordon, which can take minutes |
 | Any Ctrl-C or SIGTERM after that | The terminal is restored and the CLI exits 130 at once. Any start the handler queued goes on in systemd. The next run finishes the hop |
 

@@ -5,6 +5,7 @@ package steps
 import (
 	"context"
 	"fmt"
+	"errors"
 	"maps"
 	"reflect"
 	"strings"
@@ -17,8 +18,11 @@ import (
 	"github.com/joomcode/errorx"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	kerrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 
 	"github.com/hashgraph/solo-weaver/internal/kube"
+	"github.com/hashgraph/solo-weaver/pkg/reasons"
 	"github.com/hashgraph/solo-weaver/pkg/software"
 )
 
@@ -554,7 +558,8 @@ func TestRecoverKubernetesHop(t *testing.T) {
 	t.Run("a cri-o start slower than the handler still starts the kubelet", func(t *testing.T) {
 		f := newFakeNode(t, "1.33.13", "1.33.13", "1.34.13")
 		f.health.Unschedulable, f.health.OurCordon = true, true
-		f.apiDown = 10 // cri-o removes every pod; the API server is back only after it
+		f.apiDown = 10                         // cri-o removes every pod; the API server is back only after it
+		kubeRecoverCordonTimeout = time.Minute // the API server's return ends the wait, not the limit
 		queueStart = func(_ context.Context, svc string) error {
 			return f.event("queue " + svc) // returns at once, as systemd's queue does
 		}
@@ -565,12 +570,25 @@ func TestRecoverKubernetesHop(t *testing.T) {
 		assert.False(t, f.health.Unschedulable)
 		assert.Empty(t, hints)
 	})
+	t.Run("a hop stopped before it changed anything is left alone", func(t *testing.T) {
+		f := newFakeNode(t, "1.33.13", "1.33.13", "1.34.13")
+		f.health.Unschedulable, f.health.OurCordon = true, true // left by an earlier run
+		stopped := hopReport("check-kubernetes-healthy", automa.StatusFailed)
+		stopped.StepReports[0].Error = errx.Decorate(ErrStoppedBeforeChange.New("stopped on request"),
+			reasons.PreconditionNotMet, "Run the command again to continue the upgrade")
+
+		hints := RecoverKubernetesHop(context.Background(), client, stopped)
+
+		assert.Empty(t, f.events)
+		assert.Empty(t, hints)
+		assert.True(t, f.health.OurCordon)
+	})
 	t.Run("the cordon has a time limit of its own", func(t *testing.T) {
 		f := newFakeNode(t, "1.33.13", "1.33.13", "1.34.13")
 		f.health.Unschedulable, f.health.OurCordon = true, true
-		kubeRecoverCordonTimeout = 20 * time.Millisecond
+		kubeRecoverCordonTimeout = 200 * time.Millisecond
 		queueStart = func(_ context.Context, svc string) error {
-			time.Sleep(30 * time.Millisecond) // longer than the cordon's limit
+			time.Sleep(300 * time.Millisecond) // longer than the cordon's limit
 			return f.event("start " + svc)
 		}
 		f.apiDown = 3
@@ -849,6 +867,83 @@ func TestKubernetesHop_StopStartsNoOtherStep(t *testing.T) {
 		assert.NotContains(t, f.events, "uncordon node1")
 		assert.False(t, f.health.Unschedulable, "the hop never cordoned the node")
 	})
+}
+
+// The first Ctrl-C ends the pre-check's wait: the hop has changed nothing yet.
+// Only a 401 ends the wait at once: a control plane that has just started can
+// answer 403 or 404 for a while.
+func TestKubernetesHop_PreCheckReadErrors(t *testing.T) {
+	nodes := schema.GroupResource{Resource: "nodes"}
+	t.Run("unauthorized refuses at once", func(t *testing.T) {
+		f := newFakeNode(t, "1.33.13", "1.33.13", "1.34.13")
+		kubeStartTimeout = time.Hour
+		reads := 0
+		readKubeHealth = func(context.Context, *kube.Client) (kubeHealth, error) {
+			reads++
+			return kubeHealth{}, errorx.ExternalError.Wrap(kerrors.NewUnauthorized("the token has expired"), "failed to list nodes")
+		}
+
+		reports := kubeHopRun(t, "1.33.13", "1.34.13", "1.34.15")
+
+		require.Len(t, reports, 1)
+		assert.Equal(t, automa.StatusFailed, reports[0].Status)
+		assert.Equal(t, 2, reads, "no wait")
+		reason, _ := errx.ReasonOf(reports[0].Error)
+		assert.Equal(t, reasons.K8sAPIFailed, reason)
+		assert.Empty(t, f.events)
+	})
+	for _, tc := range []struct {
+		name string
+		err  error
+	}{
+		{"forbidden", kerrors.NewForbidden(nodes, "", errors.New("RBAC is not ready"))},
+		{"not found", kerrors.NewNotFound(nodes, "")},
+	} {
+		t.Run(tc.name+" waits", func(t *testing.T) {
+			newFakeNode(t, "1.33.13", "1.33.13", "1.34.13")
+			kubeStartTimeout = time.Minute
+			failures := 2 // the done check and the first wait
+			read := readKubeHealth
+			readKubeHealth = func(ctx context.Context, k *kube.Client) (kubeHealth, error) {
+				if failures > 0 {
+					failures--
+					return kubeHealth{}, errorx.ExternalError.Wrap(tc.err, "failed to list nodes")
+				}
+				return read(ctx, k)
+			}
+
+			requireAllSucceeded(t, kubeHopRun(t, "1.33.13", "1.34.13", "1.34.15"))
+		})
+	}
+	t.Run("an empty error is not ready", func(t *testing.T) {
+		f := newFakeNode(t, "1.33.13", "1.33.13", "1.34.13")
+		readKubeHealth = func(context.Context, *kube.Client) (kubeHealth, error) { return kubeHealth{}, errors.New("") }
+
+		reports := kubeHopRun(t, "1.33.13", "1.34.13", "1.34.15")
+
+		require.Len(t, reports, 1)
+		assert.Equal(t, automa.StatusFailed, reports[0].Status)
+		assert.Empty(t, f.events)
+	})
+}
+
+func TestKubernetesHop_StopRequestWhileWaitingToStart(t *testing.T) {
+	f := newFakeNode(t, "1.33.13", "1.33.13", "1.34.13")
+	f.apiDown = 1 << 20
+	kubeStartTimeout = time.Hour
+	details := captureStepDetails(t)
+	asked := 0 // the stop arrives after the first wait
+	ctx := WithStopRequest(context.Background(), func() bool { asked++; return asked > 1 })
+
+	report := kubeHopWorkflowRun(t, ctx, "1.33.13", "1.34.13", "1.34.15")
+
+	require.Equal(t, automa.StatusFailed, report.Status)
+	assert.Empty(t, f.events, "nothing changed")
+	failed := lastStep(t, report)
+	assert.Equal(t, "check-kubernetes-healthy", failed.Id)
+	assert.True(t, errorx.IsOfType(failed.Error, ErrStoppedBeforeChange), "%v", failed.Error)
+	assert.ErrorContains(t, failed.Error, "Kubernetes was not changed")
+	assert.Contains(t, strings.Join(*details, "\n"), "waiting for the cluster to be ready: ")
 }
 
 // A command left by a stopped run keeps running in its own session; the hop
