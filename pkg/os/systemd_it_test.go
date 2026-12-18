@@ -587,18 +587,26 @@ func Test_Systemd_StopService_NonExistent_Integration(t *testing.T) {
 	if os.Geteuid() != 0 {
 		t.Skip("This test requires root privileges")
 	}
+	if _, err := os.Stat("/run/systemd/system"); err != nil {
+		t.Skip("This test requires systemd")
+	}
 
 	ctx := context.Background()
 
 	//
 	// When
 	//
-	err := StopService(ctx, "nonexistent-unit-12345.service")
+	stopErr := StopService(ctx, "nonexistent-unit-12345.service")
+	disableErr := DisableService(ctx, "nonexistent-unit-12345.service")
 
 	//
 	// Then
 	//
-	require.Error(t, err, "stopping non-existent unit should fail")
+	// Teardown reads these refusals as "nothing to stop" and "nothing to disable".
+	require.Error(t, stopErr, "stopping non-existent unit should fail")
+	require.True(t, IsNoSuchUnit(stopErr), "%v", stopErr)
+	require.Error(t, disableErr, "disabling non-existent unit should fail")
+	require.True(t, IsNoSuchUnit(disableErr), "%v", disableErr)
 }
 
 // TestDisableService_Integration tests disabling unit files

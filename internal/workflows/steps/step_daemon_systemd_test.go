@@ -31,6 +31,23 @@ import (
 // empty reply, and never answers hangOn (a D-Bus member name such as "StopUnit").
 func activeSystemd(t *testing.T, hangOn string) {
 	t.Helper()
+	serveFakeSystemd(t, &activeBus{hangOn: hangOn})
+}
+
+// rejectingSystemd is activeSystemd, except that it answers each of members with
+// the D-Bus error errName (such as "org.freedesktop.systemd1.NoSuchUnit") and
+// answers every other call.
+func rejectingSystemd(t *testing.T, errName string, members ...string) {
+	t.Helper()
+	reject := map[string]string{}
+	for _, m := range members {
+		reject[m] = errName
+	}
+	serveFakeSystemd(t, &activeBus{reject: reject})
+}
+
+func serveFakeSystemd(t *testing.T, bus *activeBus) {
+	t.Helper()
 
 	// t.TempDir() is too long for a unix socket path on macOS (104 bytes).
 	dir, err := os.MkdirTemp("/tmp", "sw-dbus-")
@@ -42,7 +59,6 @@ func activeSystemd(t *testing.T, hangOn string) {
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = ln.Close() })
 
-	bus := &activeBus{hangOn: hangOn}
 	go func() {
 		for {
 			c, err := ln.Accept()
@@ -64,6 +80,7 @@ func activeSystemd(t *testing.T, hangOn string) {
 
 type activeBus struct {
 	hangOn string
+	reject map[string]string // member -> D-Bus error name
 	mu     sync.Mutex
 	conns  []*busConn
 }
@@ -120,6 +137,12 @@ func (b *activeBus) serveCalls(c *busConn, r *bufio.Reader) {
 		if member == b.hangOn {
 			continue
 		}
+		if errName, ok := b.reject[member]; ok {
+			if err := c.send(errorReply(m, errName)); err != nil {
+				return
+			}
+			continue
+		}
 		var body []any
 		isJob := false
 		switch member {
@@ -130,6 +153,8 @@ func (b *activeBus) serveCalls(c *busConn, r *bufio.Reader) {
 		case "StartUnit", "StopUnit", "RestartUnit":
 			isJob = true
 			body = []any{jobPath}
+		case "DisableUnitFiles":
+			body = []any{[]struct{ Type, Filename, Destination string }{}}
 		}
 		reply := &dbus.Message{Type: dbus.TypeMethodReply, Headers: map[dbus.HeaderField]dbus.Variant{
 			dbus.FieldReplySerial: dbus.MakeVariant(m.Serial()),
@@ -145,6 +170,16 @@ func (b *activeBus) serveCalls(c *busConn, r *bufio.Reader) {
 			b.broadcastJobDone(jobPath, unit)
 		}
 	}
+}
+
+// errorReply answers call with the D-Bus error errName.
+func errorReply(call *dbus.Message, errName string) *dbus.Message {
+	body := []any{"refused by the test"}
+	return &dbus.Message{Type: dbus.TypeError, Headers: map[dbus.HeaderField]dbus.Variant{
+		dbus.FieldReplySerial: dbus.MakeVariant(call.Serial()),
+		dbus.FieldErrorName:   dbus.MakeVariant(errName),
+		dbus.FieldSignature:   dbus.MakeVariant(dbus.SignatureOf(body...)),
+	}, Body: body}
 }
 
 // broadcastJobDone sends systemd's JobRemoved signal with result "done" on every
@@ -301,4 +336,74 @@ func TestRestartDaemonServiceStep_WarnsWhenTheStateCannotBeRead(t *testing.T) {
 	assert.Contains(t, summary, "timed out waiting for systemd")
 	assert.Contains(t, summary, "Run: sudo systemctl restart solo-provisioner-daemon")
 	assert.NotContains(t, summary, "{reason:")
+}
+
+// removeDaemonService runs RemoveDaemonServiceStep on ctx against unit files in a
+// temp dir, and returns its report and the dir.
+func removeDaemonService(t *testing.T, ctx context.Context) (*automa.Report, models.WeaverPaths) {
+	t.Helper()
+	dir := t.TempDir()
+	paths := models.WeaverPaths{
+		DaemonServiceSandboxPath: filepath.Join(dir, "sandbox", "solo-provisioner-daemon.service"),
+		DaemonServiceSymlinkPath: filepath.Join(dir, "system", "solo-provisioner-daemon.service"),
+	}
+	for _, p := range []string{paths.DaemonServiceSandboxPath, paths.DaemonServiceSymlinkPath} {
+		require.NoError(t, os.MkdirAll(filepath.Dir(p), 0o755))
+		require.NoError(t, os.WriteFile(p, []byte("[Unit]\n"), 0o644))
+	}
+
+	step, err := RemoveDaemonServiceStep(paths).Build()
+	require.NoError(t, err)
+	return step.Execute(ctx), paths
+}
+
+func TestRemoveDaemonServiceStep_WarnsWhenTheStopTimesOut(t *testing.T) {
+	logs := captureLogs(t)
+	activeSystemd(t, "StopUnit")
+	ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+	defer cancel()
+
+	report, paths := removeDaemonService(t, ctx)
+
+	require.Equal(t, automa.StatusSuccess, report.Status, "teardown keeps going")
+	warning := report.Metadata[models.ReportMetaWarning]
+	assert.Contains(t, warning, "solo-provisioner-daemon was not stopped")
+	assert.Contains(t, warning, "timed out waiting for systemd")
+	assert.Contains(t, warning, "sudo systemctl list-jobs")
+	assert.NotContains(t, warning, "{reason:")
+	assert.NoFileExists(t, paths.DaemonServiceSandboxPath)
+	assert.NoFileExists(t, paths.DaemonServiceSymlinkPath)
+	assert.Contains(t, strings.Join(warnLines(logs), "\n"), "Failed to stop solo-provisioner-daemon")
+}
+
+func TestRemoveDaemonServiceStep_MissingUnitIsNotAWarning(t *testing.T) {
+	logs := captureLogs(t)
+	rejectingSystemd(t, "org.freedesktop.systemd1.NoSuchUnit", "StopUnit")
+
+	report, _ := removeDaemonService(t, context.Background())
+
+	require.Equal(t, automa.StatusSuccess, report.Status)
+	assert.Empty(t, report.Metadata[models.ReportMetaWarning])
+	assert.Contains(t, strings.Join(warnLines(logs), "\n"), "Failed to stop solo-provisioner-daemon",
+		"the refused stop is still logged")
+}
+
+func TestInstallDaemonBinaryStep_RefusesWhenTheDaemonStateIsUnknown(t *testing.T) {
+	rejectingSystemd(t, "org.freedesktop.DBus.Error.AccessDenied", "GetAll")
+	dir := t.TempDir()
+	src := filepath.Join(dir, "solo-provisioner-daemon")
+	require.NoError(t, os.WriteFile(src, []byte("#!/bin/sh\n"), 0o755))
+	paths := models.WeaverPaths{BinDir: filepath.Join(dir, "bin")}
+
+	step, err := InstallDaemonBinaryStep(DaemonBinarySource{BinPath: src}, paths).Build()
+	require.NoError(t, err)
+	report := step.Execute(context.Background())
+
+	require.Equal(t, automa.StatusFailed, report.Status, "a running daemon's binary must not be overwritten")
+	reason, ok := errx.ReasonOf(report.Error)
+	require.True(t, ok, "%v", report.Error)
+	assert.Equal(t, reasons.ServiceOperationFailed, reason)
+	hints, _ := errx.Hints(report.Error)
+	assert.Contains(t, hints, "Check the daemon: sudo systemctl is-active solo-provisioner-daemon")
+	assert.NoFileExists(t, filepath.Join(paths.BinDir, "solo-provisioner-daemon"))
 }

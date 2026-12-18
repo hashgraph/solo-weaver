@@ -8,8 +8,11 @@ import (
 	"testing"
 
 	"github.com/automa-saga/automa"
+	"github.com/automa-saga/errx"
 	"github.com/hashgraph/solo-weaver/internal/state"
 	"github.com/hashgraph/solo-weaver/pkg/models"
+	"github.com/hashgraph/solo-weaver/pkg/reasons"
+	"github.com/joomcode/errorx"
 	"github.com/stretchr/testify/require"
 )
 
@@ -127,4 +130,32 @@ func TestAddReportWarnings_AppendsAfterExisting(t *testing.T) {
 	AddReportWarnings(r, []string{"first", "second"})
 
 	require.Equal(t, "existing\nfirst\nsecond", r.Metadata[models.ReportMetaWarning])
+}
+
+func TestWarningLine_UsesTheFirstHintAsTheCommand(t *testing.T) {
+	err := errx.Decorate(errorx.TimeoutElapsed.New("timed out waiting for systemd to stop crio"),
+		reasons.ServiceOperationFailed,
+		"Check for a job still queued: sudo systemctl list-jobs",
+		"Check the unit's logs: sudo journalctl -u crio -n 50 --no-pager")
+
+	require.Equal(t,
+		"crio was not stopped; teardown went on: common.timeout: timed out waiting for systemd to stop crio. "+
+			"Check for a job still queued: sudo systemctl list-jobs",
+		warningLine("crio was not stopped; teardown went on", err, "Run: sudo systemctl stop crio"))
+}
+
+func TestWarningLine_FallsBackWhenTheErrorHasNoHints(t *testing.T) {
+	err := errorx.ExternalError.New("connection refused")
+
+	require.Equal(t,
+		"solo-provisioner-daemon state unknown: common.external_error: connection refused. Run: sudo systemctl status solo-provisioner-daemon",
+		warningLine("solo-provisioner-daemon state unknown", err, "Run: sudo systemctl status solo-provisioner-daemon"))
+}
+
+func TestWarningLine_DoesNotDoubleAFinalPeriod(t *testing.T) {
+	err := errorx.ExternalError.New("Interactive authentication required.")
+
+	require.Equal(t,
+		"crio was not stopped; teardown went on: common.external_error: Interactive authentication required. Run: sudo systemctl stop crio",
+		warningLine("crio was not stopped; teardown went on", err, "Run: sudo systemctl stop crio"))
 }

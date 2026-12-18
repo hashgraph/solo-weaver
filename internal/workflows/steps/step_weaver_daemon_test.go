@@ -10,12 +10,15 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"testing"
 
+	"github.com/automa-saga/automa"
 	"github.com/hashgraph/solo-weaver/pkg/fsx"
 	"github.com/hashgraph/solo-weaver/pkg/models"
 	"github.com/hashgraph/solo-weaver/pkg/software"
 	"github.com/joomcode/errorx"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
@@ -209,6 +212,7 @@ func withColocatedDaemon(t *testing.T) {
 
 func TestInstallColocatedDaemonBinary_SyncFailureWarnsWithTheBinaryInPlace(t *testing.T) {
 	withColocatedDaemon(t)
+	activeSystemd(t, "")
 
 	binDir := filepath.Join(t.TempDir(), "bin")
 	synced := failDirSyncs(t, binDir)
@@ -254,6 +258,7 @@ func TestInstallDaemonBinaryStep_SyncFailureWarnsWithTheBinaryInPlace(t *testing
 	if os.Geteuid() != 0 {
 		t.Skip("the step chowns the bin directory to root")
 	}
+	daemonQueryReturns(t, func(context.Context, string) (bool, error) { return false, nil })
 	dir := t.TempDir()
 	src := filepath.Join(dir, "daemon-new")
 	require.NoError(t, os.WriteFile(src, []byte("#!/bin/sh\necho '{\"version\":\"0.0.0\",\"commit\":\"uat\"}'\n"), 0o755))
@@ -272,4 +277,24 @@ func TestInstallDaemonBinaryStep_SyncFailureWarnsWithTheBinaryInPlace(t *testing
 	require.Equal(t,
 		"solo-provisioner-daemon was installed in "+paths.BinDir+" but not synced to disk; see the log for the error. Check the disk (dmesg | tail), then re-run 'sudo solo-provisioner install'.",
 		report.Metadata[models.ReportMetaWarning])
+}
+
+func TestInstallColocatedDaemonBinary_WarnsWhenTheDaemonStateIsUnknown(t *testing.T) {
+	logs := captureLogs(t)
+	withColocatedDaemon(t)
+	rejectingSystemd(t, "org.freedesktop.DBus.Error.AccessDenied", "GetAll")
+	binDir := filepath.Join(t.TempDir(), "bin")
+	synced := failDirSyncs(t)
+
+	step, err := InstallColocatedDaemonBinary(binDir).Build()
+	require.NoError(t, err)
+	report := step.Execute(context.Background())
+
+	require.Equal(t, automa.StatusSuccess, report.Status, "nothing here fails the self-install")
+	require.FileExists(t, filepath.Join(binDir, software.DaemonBinaryName))
+	warning := report.Metadata[models.ReportMetaWarning]
+	assert.Contains(t, warning, "solo-provisioner-daemon")
+	assert.Contains(t, warning, "sudo systemctl is-active solo-provisioner-daemon")
+	assert.Contains(t, strings.Join(warnLines(logs), "\n"), "could not determine")
+	assert.Equal(t, []string{binDir, filepath.Dir(binDir)}, *synced, "the unknown state does not skip the parent sync")
 }

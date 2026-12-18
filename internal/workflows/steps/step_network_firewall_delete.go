@@ -39,17 +39,27 @@ func NetworkFirewallDelete() *automa.StepBuilder {
 			notify.As().StepCompletion(ctx, stp, rpt, "Host firewall removed")
 		}).
 		WithExecute(func(ctx context.Context, stp automa.Step) *automa.Report {
-			if err := newFirewallManager().Delete(ctx); err != nil {
-				return automa.FailureReport(stp, automa.WithError(
+			stop := &timerStop{}
+			if err := newFirewallManager(firewall.Config{SyncRefreshTimer: stop.sync}).Delete(ctx); err != nil {
+				var resolution []string
+				if len(stop.warnings(ctx)) > 0 {
+					resolution = append(resolution, "Stop: sudo systemctl stop "+firewall.DNSRefreshTimer)
+				}
+				resolution = append(resolution,
+					"Inspect the live table: nft list table inet weaver-host-firewall",
+					"Remove it manually if needed: nft delete table inet weaver-host-firewall",
+					"Check the persisted artifact: ls -la "+firewall.HostNftPath,
+				)
+				report := automa.FailureReport(stp, automa.WithError(
 					errorx.Decorate(err, "failed to remove the host firewall (inet weaver-host-firewall) table").
-						WithProperty(models.ErrPropertyResolution, []string{
-							"Inspect the live table: nft list table inet weaver-host-firewall",
-							"Remove it manually if needed: nft delete table inet weaver-host-firewall",
-							"Check the persisted artifact: ls -la " + firewall.HostNftPath,
-						})))
+						WithProperty(models.ErrPropertyResolution, resolution)))
+				AddReportWarnings(report, stop.warnings(ctx))
+				return report
 			}
 			logx.As().Info().Msg("host firewall (inet weaver-host-firewall) table removed")
-			return automa.SuccessReport(stp)
+			report := automa.SuccessReport(stp)
+			AddReportWarnings(report, stop.warnings(ctx))
+			return report
 		}).
 		WithRollback(func(ctx context.Context, stp automa.Step) *automa.Report {
 			// Rollback is a no-op: the table was rendered from the resolved host

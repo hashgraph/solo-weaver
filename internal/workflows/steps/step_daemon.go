@@ -20,7 +20,6 @@ import (
 	"github.com/automa-saga/errx"
 	"github.com/automa-saga/logx"
 	"github.com/hashgraph/solo-weaver/internal/daemon"
-	"github.com/hashgraph/solo-weaver/internal/doctor"
 	"github.com/hashgraph/solo-weaver/internal/network/policy"
 	"github.com/hashgraph/solo-weaver/internal/templates"
 	"github.com/hashgraph/solo-weaver/internal/workflows/notify"
@@ -81,7 +80,18 @@ func InstallDaemonBinaryStep(src DaemonBinarySource, paths models.WeaverPaths) *
 		WithExecute(func(ctx context.Context, stp automa.Step) *automa.Report {
 			// Refuse to replace a running daemon binary: the copy would succeed, but
 			// the running daemon would keep the old binary until it restarts.
-			if running, _ := pkgos.IsServiceRunning(ctx, daemonServiceName); running {
+			// An unknown state is refused too: the daemon may be running.
+			running, err := daemonServiceRunning(ctx, daemonServiceName)
+			if err != nil {
+				return automa.StepFailureReport(stp.Id(),
+					automa.WithError(errx.Decorate(
+						errorx.ExternalError.Wrap(err, "could not determine whether %s is running", daemonServiceName),
+						reasons.ServiceOperationFailed,
+						"Check the daemon: sudo systemctl is-active "+daemonServiceName,
+						"Check for a job still queued: sudo systemctl list-jobs",
+					)))
+			}
+			if running {
 				return automa.StepFailureReport(stp.Id(),
 					automa.WithError(errorx.IllegalState.New(
 						"daemon service '%s' is already running — stop it before installing", daemonServiceName).
@@ -477,7 +487,8 @@ func RemoveDaemonServiceStep(paths models.WeaverPaths) *automa.StepBuilder {
 	return automa.NewStepBuilder().WithId("remove-daemon-service").
 		WithExecute(func(ctx context.Context, stp automa.Step) *automa.Report {
 			// Stop before disable — disabling a running unit does not stop it.
-			_ = pkgos.StopService(ctx, daemonServiceName)
+			stopErr := pkgos.StopService(ctx, daemonServiceName)
+			logStopFailure(daemonServiceName, stopErr)
 			_ = pkgos.DisableService(ctx, daemonServiceName)
 
 			removeDaemonServiceFiles(sandboxPath, symlinkPath)
@@ -490,7 +501,11 @@ func RemoveDaemonServiceStep(paths models.WeaverPaths) *automa.StepBuilder {
 				Str("sandbox_path", sandboxPath).
 				Str("symlink_path", symlinkPath).
 				Msg("Solo Provisioner Daemon service removed")
-			return automa.StepSuccessReport(stp.Id())
+			meta := map[string]string{}
+			if warning := stopWarning(ctx, daemonServiceName, stopErr); warning != "" {
+				meta[models.ReportMetaWarning] = warning
+			}
+			return automa.StepSuccessReport(stp.Id(), automa.WithMetadata(meta))
 		}).
 		WithPrepare(func(ctx context.Context, stp automa.Step) (context.Context, error) {
 			notify.As().StepStart(ctx, stp, "Removing solo-provisioner-daemon systemd service")
@@ -618,8 +633,8 @@ func StopDaemonServiceStep() *automa.StepBuilder {
 				logx.As().Warn().Err(err).Msgf(
 					"could not confirm %s stopped; the stop returned no error", daemonServiceName)
 				meta = map[string]string{
-					models.ReportMetaWarning: "could not confirm " + daemonServiceName + " stopped: " +
-						doctor.OperatorMessage(err) + ". Check: sudo systemctl status " + daemonServiceName,
+					models.ReportMetaWarning: warningLine("could not confirm "+daemonServiceName+" stopped", err,
+						"Check: sudo systemctl status "+daemonServiceName),
 				}
 			}
 			if running {
@@ -670,8 +685,8 @@ func RestartDaemonServiceStep() *automa.StepBuilder {
 				return automa.SkippedReport(stp,
 					automa.WithDetail("could not determine daemon state; restart skipped"),
 					automa.WithMetadata(map[string]string{
-						models.ReportMetaWarning: daemonServiceName + " was not restarted to apply the config: " +
-							doctor.OperatorMessage(err) + ". Run: sudo systemctl restart " + daemonServiceName,
+						models.ReportMetaWarning: warningLine(daemonServiceName+" was not restarted to apply the config", err,
+							"Run: sudo systemctl restart "+daemonServiceName),
 					}))
 			}
 			if !running {
@@ -907,7 +922,17 @@ const CheckDaemonComponentPrerequisitesStepId = "check-daemon-component-prerequi
 func CheckDaemonComponentPrerequisitesStep(sockPath string, expectComponents ...string) *automa.StepBuilder {
 	return automa.NewStepBuilder().WithId(CheckDaemonComponentPrerequisitesStepId).
 		WithExecute(func(ctx context.Context, stp automa.Step) *automa.Report {
-			status := fetchDaemonStatusAfterRestart(ctx, sockPath, len(expectComponents) > 0)
+			status, queryErr := fetchDaemonStatusAfterRestart(ctx, sockPath, len(expectComponents) > 0)
+			if status == nil && queryErr != nil {
+				return automa.SkippedReport(stp,
+					automa.WithDetail("daemon state unknown and its status endpoint unavailable; components not checked"),
+					automa.WithMetadata(map[string]string{
+						models.ReportMetaWarning: warningLine(
+							"The daemon's components ("+strings.Join(expectComponents, ", ")+") were not checked; its state is unknown",
+							queryErr, "Check: sudo systemctl is-active "+daemonServiceName+
+								"; if active, run: sudo solo-provisioner daemon service check"),
+					}))
+			}
 			if status == nil {
 				return automa.SkippedReport(stp,
 					automa.WithDetail("daemon status endpoint unavailable; nothing to check"))
@@ -916,7 +941,7 @@ func CheckDaemonComponentPrerequisitesStep(sockPath string, expectComponents ...
 				return automa.StepFailureReport(stp.Id(),
 					automa.WithError(errorx.IllegalState.New(
 						"daemon installed but component prerequisites are not satisfied — "+
-							"fix the issues listed above and re-run: solo-provisioner daemon service check").
+							"fix the issues listed above and re-run: sudo solo-provisioner daemon service check").
 						WithProperty(models.ErrPropertyResolution, []string{warning})))
 			}
 			var missing []string
@@ -934,35 +959,49 @@ func CheckDaemonComponentPrerequisitesStep(sockPath string, expectComponents ...
 						reasons.PreconditionNotMet,
 						fmt.Sprintf("Check why the daemon skipped the component: sudo journalctl -u %s -n 50 --no-pager", daemonServiceName),
 						"Verify the component's scoped kubeconfig in /opt/solo/weaver/config/daemon.yaml still reaches the cluster",
-						fmt.Sprintf("Then restart and re-check: sudo systemctl restart %s && solo-provisioner daemon service check", daemonServiceName))))
+						fmt.Sprintf("Then restart and re-check: sudo systemctl restart %s && sudo solo-provisioner daemon service check", daemonServiceName))))
 			}
 			return automa.SuccessReport(stp, automa.WithMetadata(map[string]string{"status": "all prerequisites satisfied"}))
 		})
 }
 
+// daemonServiceRunning is the systemd query of InstallDaemonBinaryStep and
+// fetchDaemonStatusAfterRestart, and daemonStatusRetryInterval the latter's
+// retry interval; tests replace them.
+var (
+	daemonServiceRunning      = pkgos.IsServiceRunning
+	daemonStatusRetryInterval = time.Second
+)
+
 // fetchDaemonStatusAfterRestart fetches /status, retrying for a few seconds
 // when the service is running but its socket is not serving yet — the brief
 // window right after RestartDaemonServiceStep. With retry false a single fetch
-// decides.
-func fetchDaemonStatusAfterRestart(ctx context.Context, sockPath string, retry bool) *daemon.StatusResponse {
-	status := FetchDaemonStatus(sockPath)
+// decides. The systemd query only saves the wait when the daemon is not
+// running: when it fails, the retries run anyway, and queryErr is returned
+// with a nil status if the socket never answers.
+func fetchDaemonStatusAfterRestart(ctx context.Context, sockPath string, retry bool) (status *daemon.StatusResponse, queryErr error) {
+	status = FetchDaemonStatus(sockPath)
 	if status != nil || !retry {
-		return status
+		return status, nil
 	}
-	if running, _ := pkgos.IsServiceRunning(ctx, daemonServiceName); !running {
-		return nil
+	running, queryErr := daemonServiceRunning(ctx, daemonServiceName)
+	if queryErr != nil {
+		logx.As().Warn().Err(queryErr).Msgf(
+			"could not determine %s service state; waiting for its status endpoint anyway", daemonServiceName)
+	} else if !running {
+		return nil, nil
 	}
 	for i := 0; i < 5; i++ {
 		select {
 		case <-ctx.Done():
-			return nil
-		case <-time.After(time.Second):
+			return nil, queryErr
+		case <-time.After(daemonStatusRetryInterval):
 		}
 		if status = FetchDaemonStatus(sockPath); status != nil {
-			return status
+			return status, nil
 		}
 	}
-	return nil
+	return nil, queryErr
 }
 
 // CheckDaemonComponentPrerequisites queries GET /status on the daemon socket at
@@ -1032,6 +1071,6 @@ func componentPrerequisiteWarnings(status *daemon.StatusResponse) string {
 	if !hasIssues {
 		return ""
 	}
-	sb.WriteString("\nFix the issues above then re-run: solo-provisioner daemon service check")
+	sb.WriteString("\nFix the issues above then re-run: sudo solo-provisioner daemon service check")
 	return sb.String()
 }

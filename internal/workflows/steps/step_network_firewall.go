@@ -12,6 +12,7 @@ import (
 	"github.com/hashgraph/solo-weaver/internal/workflows/notify"
 	"github.com/hashgraph/solo-weaver/pkg/config"
 	"github.com/hashgraph/solo-weaver/pkg/models"
+	pkgos "github.com/hashgraph/solo-weaver/pkg/os"
 )
 
 // NetworkFirewallCreateStepId is the step ID for NetworkFirewallCreate, so
@@ -22,7 +23,39 @@ const NetworkFirewallCreateStepId = "network-firewall-create"
 // newFirewallManager is the seam over the production firewall manager so unit
 // tests can substitute a manager wired to a fake nft runner and temp paths
 // (the production manager restarts a systemd service, which is Linux-only).
-var newFirewallManager = func() *firewall.Manager { return firewall.NewManager() }
+// Fields cfg leaves unset get their production defaults.
+var newFirewallManager = func(cfg firewall.Config) *firewall.Manager { return firewall.NewManagerWithConfig(cfg) }
+
+// removeDNSRefreshTimer is the seam over the DNS refresh timer's removal.
+var removeDNSRefreshTimer = firewall.RemoveDNSRefreshTimer
+
+// timerStop is a firewall step's DNS refresh timer hook. The manager only logs
+// a failed stop of the timer it removes; timerStop keeps that error so the step
+// can warn about it.
+type timerStop struct{ err error }
+
+func (s *timerStop) sync(ctx context.Context, wanted bool) error {
+	if wanted {
+		return firewall.SyncDNSRefreshTimer(ctx, true)
+	}
+	stopErr, err := removeDNSRefreshTimer(ctx)
+	if pkgos.IsNoSuchUnit(stopErr) {
+		// Only the service file was left: there was no timer to stop.
+		logx.As().Debug().Err(stopErr).Str("unit", firewall.DNSRefreshTimer).Msg("no DNS refresh timer to stop")
+	} else {
+		logStopFailure(firewall.DNSRefreshTimer, stopErr)
+	}
+	s.err = stopErr
+	return err
+}
+
+// warnings returns the summary warning for a failed stop, if there was one.
+func (s *timerStop) warnings(ctx context.Context) []string {
+	if w := stopWarning(ctx, firewall.DNSRefreshTimer, s.err); w != "" {
+		return []string{w}
+	}
+	return nil
+}
 
 // NetworkFirewallCreate lays down the node-level `inet weaver-host-firewall` nftables table
 // (SSH/management allowlist, ICMP policy, in-cluster host-service ports) by
@@ -80,7 +113,8 @@ func NetworkFirewallCreate(reconcile bool) *automa.StepBuilder {
 					automa.WithDetail("no management CIDRs configured; host firewall skipped to avoid SSH lock-out"))
 			}
 
-			mgr := newFirewallManager()
+			stop := &timerStop{}
+			mgr := newFirewallManager(firewall.Config{SyncRefreshTimer: stop.sync})
 
 			// NewTable() seeds the design defaults (SSH 22, the stack in-cluster
 			// port set). hostCfg is already the fully resolved effective config
@@ -124,7 +158,9 @@ func NetworkFirewallCreate(reconcile bool) *automa.StepBuilder {
 
 			changed, err := mgr.Create(ctx, t, reconcile)
 			if err != nil {
-				return automa.FailureReport(stp, automa.WithError(err))
+				report := automa.FailureReport(stp, automa.WithError(err))
+				AddReportWarnings(report, stop.warnings(ctx))
+				return report
 			}
 			createdByThisStep := changed && !existedBefore
 			stp.State().Local().Set(FirewallCreatedByThisStep, createdByThisStep)
@@ -140,7 +176,9 @@ func NetworkFirewallCreate(reconcile bool) *automa.StepBuilder {
 			if hint := firewall.NodeExporterPortHint(t); createdByThisStep && hint != "" {
 				meta[models.ReportMetaWarning] = hint
 			}
-			return automa.SuccessReport(stp, automa.WithMetadata(meta))
+			report := automa.SuccessReport(stp, automa.WithMetadata(meta))
+			AddReportWarnings(report, stop.warnings(ctx))
+			return report
 		}).
 		WithRollback(func(ctx context.Context, stp automa.Step) *automa.Report {
 			// Only delete the table if this step created it; a pre-existing table
@@ -150,7 +188,7 @@ func NetworkFirewallCreate(reconcile bool) *automa.StepBuilder {
 				return automa.SkippedReport(stp,
 					automa.WithDetail("host firewall was not created by this step, skipping rollback"))
 			}
-			if err := newFirewallManager().Delete(ctx); err != nil {
+			if err := newFirewallManager(firewall.Config{}).Delete(ctx); err != nil {
 				return automa.FailureReport(stp, automa.WithError(err))
 			}
 			return automa.SuccessReport(stp)

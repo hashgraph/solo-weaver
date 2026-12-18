@@ -83,7 +83,9 @@ func Test_RemoveTcEgressUnit_Integration(t *testing.T) {
 		require.NoError(t, err)
 		require.True(t, enabled, "precondition: the unit must be installed and enabled")
 
-		require.NoError(t, RemoveTcEgressUnit(ctx))
+		stopErr, err := RemoveTcEgressUnit(ctx)
+		require.NoError(t, err)
+		require.NoError(t, stopErr)
 
 		require.NoFileExists(t, TcEgressServiceUnitPath)
 		require.NoFileExists(t, TcEgressScriptPath)
@@ -107,7 +109,9 @@ func Test_RemoveTcEgressUnit_Integration(t *testing.T) {
 		require.NoError(t, soos.DaemonReload(ctx))
 		writeBootScript(t)
 
-		require.NoError(t, RemoveTcEgressUnit(ctx))
+		stopErr, err := RemoveTcEgressUnit(ctx)
+		require.NoError(t, err)
+		require.NoError(t, stopErr)
 
 		require.NoFileExists(t, TcEgressScriptPath)
 		needsConverge, err := TcEgressUnitNeedsConverge()
@@ -120,6 +124,8 @@ func Test_RemoveTcEgressUnit_Integration(t *testing.T) {
 		require.NoError(t, os.RemoveAll(TcEgressScriptPath))
 		require.NoError(t, soos.DaemonReload(ctx))
 
-		require.NoError(t, RemoveTcEgressUnit(ctx), "teardown must be idempotent")
+		stopErr, err := RemoveTcEgressUnit(ctx)
+		require.NoError(t, err, "teardown must be idempotent")
+		require.NoError(t, stopErr)
 	})
 }

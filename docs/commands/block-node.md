@@ -422,7 +422,8 @@ What install sets up for you:
   default per-class budgets, so the daemon can attach ingress shaping on the next pod create
   with no manual step. Ingress bandwidth defaults to the egress `--link-rate`.
 - **The daemon**, installed and provisioned for this namespace. If it is already running,
-  this is a no-op.
+  this is a no-op. If systemd does not say whether it is running, the daemon is left alone
+  and the command prints a warning with the `daemon service install` command to run.
 
 Two details that surprise people:
 
@@ -455,7 +456,9 @@ The daemon binary is resolved in this order:
 4. Download from the infrastructure catalog at `--daemon-version`
 
 If every source comes up empty, the command fails with a hint listing the ways to supply a
-binary. It never prompts for a path.
+binary. It never prompts for a path. When systemd does not report the daemon's state, that
+check waits until the block node is installed: if systemd still does not answer, nothing is
+installed; if it reports the daemon stopped, the command fails with the same hint.
 
 > **Locally-built CLIs** carry version `0.0.0`, which has no release to download. That is
 > fine: `sudo solo-provisioner install` copies the co-built daemon from the same `bin/`

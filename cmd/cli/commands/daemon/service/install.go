@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strings"
 
 	"github.com/automa-saga/errx"
 	"github.com/automa-saga/logx"
@@ -109,10 +110,10 @@ var installCmd = &cobra.Command{
 			Checksum: flagDaemonChecksum,
 		})
 		if err != nil {
-			return withHints(err, installFailureHints(cmd.Context(), paths, cfg))
+			return withHints(err, installFailureHints(cmd.Context(), paths, cfg, err))
 		}
 		if err := runInstallWorkflow(cmd.Context(), wf); err != nil {
-			return withHints(err, installFailureHints(cmd.Context(), paths, cfg))
+			return withHints(err, installFailureHints(cmd.Context(), paths, cfg, err))
 		}
 
 		logx.As().Info().Msg("solo-provisioner-daemon service installed, enabled, and started")
@@ -356,10 +357,18 @@ func copyFile(src, dst string) error {
 	return err
 }
 
+// installReRunHint is the last step after any failed install.
+const installReRunHint = "once the cause is fixed, re-run sudo solo-provisioner daemon service install with the same flags"
+
 // installFailureHints returns the next steps after a failed install of cfg.
 // The workflow may have failed before or after it started the service.
-func installFailureHints(ctx context.Context, paths models.WeaverPaths, cfg daemon.DaemonConfig) []string {
+func installFailureHints(ctx context.Context, paths models.WeaverPaths, cfg daemon.DaemonConfig, cause error) []string {
 	cfgPath := paths.DaemonConfigPath
+	if reason, _ := errx.ReasonOf(cause); reason == reasons.ServiceOperationFailed {
+		// systemd did not answer or refused: asking it again can wait out
+		// another bound, and the cause already carries what to check.
+		return []string{installReRunHint}
+	}
 	running, runErr := isServiceRunning(ctx, "solo-provisioner-daemon")
 	if runErr != nil {
 		logx.As().Warn().Err(runErr).Msg("Could not tell whether the daemon is running")
@@ -370,6 +379,12 @@ func installFailureHints(ctx context.Context, paths models.WeaverPaths, cfg daem
 	}
 
 	var hints []string
+	if runErr != nil {
+		// The hints below assume the daemon is not running; say they may not apply.
+		hints = append(hints, "could not tell whether the daemon is running ("+
+			strings.TrimRight(doctor.OperatorMessage(runErr), ".")+
+			"); check: sudo systemctl is-active solo-provisioner-daemon")
+	}
 	// The daemon refuses to start on an enabled consensus-node without its
 	// kubeconfig (internal/daemon/daemon.go, Run's preflight), and an installed
 	// unit starts it at boot. Removing the block
@@ -383,7 +398,7 @@ func installFailureHints(ctx context.Context, paths models.WeaverPaths, cfg daem
 				"false in that file (or remove the block), then: sudo solo-provisioner daemon service start")
 		}
 	}
-	return append(hints, "once the cause is fixed, re-run sudo solo-provisioner daemon service install with the same flags")
+	return append(hints, installReRunHint)
 }
 
 // withHints appends hints to the ones already on err, keeping its reason.
