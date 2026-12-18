@@ -36,11 +36,12 @@ var uninstallCmd = &cobra.Command{
 				reasons.Internal)
 		}
 
-		if err := common.RefuseUnconfirmedJSON(force); err != nil {
+		ask, err := common.ShouldConfirm(force)
+		if err != nil {
 			return err
 		}
 		// Deleting the capsule stops the node; confirm unless --force or non-interactive.
-		if prompt.ShouldPrompt(force) {
+		if ask {
 			ok, err := prompt.RunConfirm(
 				fmt.Sprintf("Uninstall consensus node %d from namespace %s?", flagNodeId, flagNamespace),
 				"This deletes the node's ConsensusCapsule and config CRs, which stops the node. The Orbit is deleted "+

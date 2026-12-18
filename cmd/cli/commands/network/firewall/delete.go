@@ -36,13 +36,14 @@ var deleteCmd = &cobra.Command{
 		if err != nil {
 			return err
 		}
-		if err := common.RefuseUnconfirmedJSON(force); err != nil {
+		ask, err := common.ShouldConfirm(force)
+		if err != nil {
 			return err
 		}
 		// No flag at all means --all: that is the behaviour this verb shipped with,
-		// and the callers relying on it are non-interactive, where ShouldPrompt is
-		// false and nothing changes for them.
-		if prompt.ShouldPrompt(force) {
+		// and the callers relying on it are non-interactive, where no question is
+		// asked and nothing changes for them.
+		if ask {
 			ok, err := prompt.RunConfirm(
 				"Delete the whole host firewall?",
 				"This removes the inet weaver-host-firewall table and its on-disk artifacts. The host will have no "+

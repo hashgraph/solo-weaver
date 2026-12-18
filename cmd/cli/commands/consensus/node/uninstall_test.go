@@ -87,7 +87,7 @@ func TestNodeFlags_InstallOnlyFlagsScopedToInstall(t *testing.T) {
 }
 
 // Only the refusal is run here: past the question the command talks to the
-// cluster. The cases that go on are covered by common.RefuseUnconfirmedJSON's tests.
+// cluster. The cases that go on are covered by common.ShouldConfirm's tests.
 func TestUninstallCmd_JSONOnATerminalWithoutForceIsRefused(t *testing.T) {
 	if nodeCmd.PersistentFlags().Lookup(common.FlagForce().Name) == nil {
 		var force bool

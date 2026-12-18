@@ -71,11 +71,12 @@ var (
 			if err != nil {
 				return err
 			}
-			if err := common.RefuseUnconfirmedJSON(force); err != nil {
+			ask, err := common.ShouldConfirm(force)
+			if err != nil {
 				return err
 			}
 			var confirm func([]clusterupgrade.Hop) (bool, error)
-			if prompt.ShouldPrompt(force) {
+			if ask {
 				confirm = confirmHops
 			}
 			runCtx, cancel := context.WithCancel(cmd.Context())
