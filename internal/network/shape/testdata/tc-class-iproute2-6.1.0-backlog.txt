@@ -1,0 +1,176 @@
+class htb 1:1 root rate 10Gbit ceil 10Gbit burst 1250000b cburst 1250000b 
+ Sent 30038 bytes 39 pkt (dropped 0, overlimits 0 requeues 0) 
+ backlog 0b 0p requeues 0
+ lended: 0 borrowed: 0 giants: 0
+ tokens: 15624 ctokens: 15624
+
+class htb 1:10 parent 1:1 leaf 110: prio 1 rate 6Gbit ceil 10Gbit burst 750750b cburst 1250000b 
+ Sent 17714 bytes 17 pkt (dropped 0, overlimits 0 requeues 0) 
+ backlog 0b 0p requeues 0
+ lended: 17 borrowed: 0 giants: 0
+ tokens: 15634 ctokens: 15626
+
+class htb 1:20 parent 1:1 leaf 120: prio 2 rate 3Gbit ceil 10Gbit burst 376125b cburst 1250000b 
+ Sent 5778 bytes 9 pkt (dropped 0, overlimits 0 requeues 0) 
+ backlog 0b 0p requeues 0
+ lended: 9 borrowed: 0 giants: 0
+ tokens: 15660 ctokens: 15631
+
+class htb 1:30 parent 1:1 leaf 130: prio 3 rate 8Kbit ceil 8Kbit burst 1601b cburst 1601b 
+ Sent 6546 bytes 13 pkt (dropped 0, overlimits 1 requeues 0) 
+ backlog 48438b 39p requeues 0
+ lended: 13 borrowed: 0 giants: 0
+ tokens: -19001669 ctokens: -19001763
+
+class sfq 130:1 parent 130: 
+ (dropped 0, overlimits 0 requeues 0) 
+ backlog 1242b 1p requeues 0
+  allot 1514
+class sfq 130:a parent 130: 
+ (dropped 0, overlimits 0 requeues 0) 
+ backlog 1242b 1p requeues 0
+  allot 1514
+class sfq 130:16 parent 130: 
+ (dropped 0, overlimits 0 requeues 0) 
+ backlog 1242b 1p requeues 0
+  allot 1514
+class sfq 130:66 parent 130: 
+ (dropped 0, overlimits 0 requeues 0) 
+ backlog 1242b 1p requeues 0
+  allot 1514
+class sfq 130:c5 parent 130: 
+ (dropped 0, overlimits 0 requeues 0) 
+ backlog 1242b 1p requeues 0
+  allot 1514
+class sfq 130:ca parent 130: 
+ (dropped 0, overlimits 0 requeues 0) 
+ backlog 1242b 1p requeues 0
+  allot 1514
+class sfq 130:108 parent 130: 
+ (dropped 0, overlimits 0 requeues 0) 
+ backlog 1242b 1p requeues 0
+  allot 1514
+class sfq 130:10e parent 130: 
+ (dropped 0, overlimits 0 requeues 0) 
+ backlog 1242b 1p requeues 0
+  allot 1514
+class sfq 130:11b parent 130: 
+ (dropped 0, overlimits 0 requeues 0) 
+ backlog 1242b 1p requeues 0
+  allot 1514
+class sfq 130:120 parent 130: 
+ (dropped 0, overlimits 0 requeues 0) 
+ backlog 1242b 1p requeues 0
+  allot 1514
+class sfq 130:123 parent 130: 
+ (dropped 0, overlimits 0 requeues 0) 
+ backlog 1242b 1p requeues 0
+  allot 1514
+class sfq 130:134 parent 130: 
+ (dropped 0, overlimits 0 requeues 0) 
+ backlog 1242b 1p requeues 0
+  allot 1514
+class sfq 130:1d6 parent 130: 
+ (dropped 0, overlimits 0 requeues 0) 
+ backlog 1242b 1p requeues 0
+  allot 1514
+class sfq 130:1ec parent 130: 
+ (dropped 0, overlimits 0 requeues 0) 
+ backlog 1242b 1p requeues 0
+  allot 1514
+class sfq 130:1f9 parent 130: 
+ (dropped 0, overlimits 0 requeues 0) 
+ backlog 1242b 1p requeues 0
+  allot 1514
+class sfq 130:224 parent 130: 
+ (dropped 0, overlimits 0 requeues 0) 
+ backlog 1242b 1p requeues 0
+  allot 1514
+class sfq 130:237 parent 130: 
+ (dropped 0, overlimits 0 requeues 0) 
+ backlog 1242b 1p requeues 0
+  allot 1514
+class sfq 130:244 parent 130: 
+ (dropped 0, overlimits 0 requeues 0) 
+ backlog 1242b 1p requeues 0
+  allot 1514
+class sfq 130:25f parent 130: 
+ (dropped 0, overlimits 0 requeues 0) 
+ backlog 1242b 1p requeues 0
+  allot 1514
+class sfq 130:260 parent 130: 
+ (dropped 0, overlimits 0 requeues 0) 
+ backlog 1242b 1p requeues 0
+  allot 1514
+class sfq 130:276 parent 130: 
+ (dropped 0, overlimits 0 requeues 0) 
+ backlog 1242b 1p requeues 0
+  allot 1514
+class sfq 130:28a parent 130: 
+ (dropped 0, overlimits 0 requeues 0) 
+ backlog 1242b 1p requeues 0
+  allot 1514
+class sfq 130:2aa parent 130: 
+ (dropped 0, overlimits 0 requeues 0) 
+ backlog 1242b 1p requeues 0
+  allot 1514
+class sfq 130:2ae parent 130: 
+ (dropped 0, overlimits 0 requeues 0) 
+ backlog 1242b 1p requeues 0
+  allot 1514
+class sfq 130:31f parent 130: 
+ (dropped 0, overlimits 0 requeues 0) 
+ backlog 1242b 1p requeues 0
+  allot 1514
+class sfq 130:322 parent 130: 
+ (dropped 0, overlimits 0 requeues 0) 
+ backlog 1242b 1p requeues 0
+  allot 1514
+class sfq 130:32c parent 130: 
+ (dropped 0, overlimits 0 requeues 0) 
+ backlog 2484b 2p requeues 0
+  allot 1514
+class sfq 130:339 parent 130: 
+ (dropped 0, overlimits 0 requeues 0) 
+ backlog 1242b 1p requeues 0
+  allot 1514
+class sfq 130:343 parent 130: 
+ (dropped 0, overlimits 0 requeues 0) 
+ backlog 1242b 1p requeues 0
+  allot 1514
+class sfq 130:369 parent 130: 
+ (dropped 0, overlimits 0 requeues 0) 
+ backlog 1242b 1p requeues 0
+  allot 1514
+class sfq 130:390 parent 130: 
+ (dropped 0, overlimits 0 requeues 0) 
+ backlog 1242b 1p requeues 0
+  allot 1514
+class sfq 130:3bd parent 130: 
+ (dropped 0, overlimits 0 requeues 0) 
+ backlog 1242b 1p requeues 0
+  allot 1514
+class sfq 130:3c6 parent 130: 
+ (dropped 0, overlimits 0 requeues 0) 
+ backlog 1242b 1p requeues 0
+  allot 1514
+class sfq 130:3d9 parent 130: 
+ (dropped 0, overlimits 0 requeues 0) 
+ backlog 1242b 1p requeues 0
+  allot 1514
+class sfq 130:3dd parent 130: 
+ (dropped 0, overlimits 0 requeues 0) 
+ backlog 1242b 1p requeues 0
+  allot 1514
+class sfq 130:3de parent 130: 
+ (dropped 0, overlimits 0 requeues 0) 
+ backlog 1242b 1p requeues 0
+  allot 1514
+class sfq 130:3ea parent 130: 
+ (dropped 0, overlimits 0 requeues 0) 
+ backlog 1242b 1p requeues 0
+  allot 1514
+class sfq 130:3fc parent 130: 
+ (dropped 0, overlimits 0 requeues 0) 
+ backlog 1242b 1p requeues 0
+  allot 1514

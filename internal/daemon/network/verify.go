@@ -431,6 +431,13 @@ func (j *judge) judgeLanes(cur *privexec.NetworkCounterSample) (lanes []LaneStat
 
 // resetReason explains why two samples cannot be compared, "" when they can.
 func resetReason(prev, cur *privexec.NetworkCounterSample) string {
+	// An unreadable sample is never kept as the base, so name it before
+	// "first reading", which would otherwise repeat every tick.
+	for _, d := range cur.Devices {
+		if d.Error != "" {
+			return "the lane counters on " + d.Dev + " could not be read: " + d.Error
+		}
+	}
 	switch {
 	case prev == nil:
 		return "first reading; the next one is compared with it"
@@ -454,8 +461,6 @@ func resetReason(prev, cur *privexec.NetworkCounterSample) string {
 		switch {
 		case !ok || p.IfIndex != d.IfIndex:
 			return "the lane tree on " + d.Dev + " was recreated"
-		case d.Error != "" || p.Error != "":
-			return "the lane counters on " + d.Dev + " could not be read"
 		case d.TrunkBytes < p.TrunkBytes:
 			return "the lane counters on " + d.Dev + " went backwards"
 		}
