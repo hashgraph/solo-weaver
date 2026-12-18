@@ -355,13 +355,16 @@ var ciliumGR = schema.GroupResource{Group: "apps", Resource: "daemonsets"}
 // A read error that waiting will not change refuses at once; one that a
 // restarting API server gives is waited on.
 func TestCiliumHop_PreCheckReadErrors(t *testing.T) {
+	authHint := "Check its access: sudo kubectl --kubeconfig /etc/kubernetes/admin.conf auth can-i get daemonsets -n kube-system"
 	for _, tc := range []struct {
-		name string
-		err  error
+		name   string
+		err    error
+		reason errx.Reason
+		hint   string
 	}{
-		{"not found", kerrors.NewNotFound(ciliumGR, "cilium")},
-		{"forbidden", kerrors.NewForbidden(ciliumGR, "cilium", errors.New("no access"))},
-		{"unauthorized", kerrors.NewUnauthorized("the token has expired")},
+		{"not found", kerrors.NewNotFound(ciliumGR, "cilium"), reasons.PreconditionNotMet, "Fix Cilium before upgrading it"},
+		{"forbidden", kerrors.NewForbidden(ciliumGR, "cilium", errors.New("no access")), reasons.K8sAPIFailed, authHint},
+		{"unauthorized", kerrors.NewUnauthorized("the token has expired"), reasons.K8sAPIFailed, authHint},
 	} {
 		t.Run(tc.name+" refuses at once", func(t *testing.T) {
 			h := newCiliumHopHarness(t, healthyCilium("1.18.16"))
@@ -378,9 +381,9 @@ func TestCiliumHop_PreCheckReadErrors(t *testing.T) {
 			assert.Equal(t, automa.StatusFailed, reports[0].Status)
 			assert.Equal(t, 2, reads, "no wait")
 			reason, _ := errx.ReasonOf(reports[0].Error)
-			assert.Equal(t, reasons.PreconditionNotMet, reason)
+			assert.Equal(t, tc.reason, reason)
 			hints, _ := errx.Hints(reports[0].Error)
-			assert.Contains(t, hints, "Fix Cilium before upgrading it")
+			assert.Contains(t, hints, tc.hint)
 			assert.Empty(t, h.charts)
 		})
 	}

@@ -199,8 +199,13 @@ func (h *ciliumHop) checkHealthyBefore() automa.Builder {
 			}, func(ctx context.Context) (string, error) {
 				health, err := readCiliumHealth(ctx, k)
 				if err != nil {
-					// An answer that waiting will not change.
-					if kube.InChain(err, kerrors.IsNotFound, kerrors.IsForbidden, kerrors.IsUnauthorized) {
+					// Answers that waiting will not change.
+					if kube.InChain(err, kerrors.IsForbidden, kerrors.IsUnauthorized) {
+						return "", errx.Decorate(err, reasons.K8sAPIFailed,
+							"Check that the admin kubeconfig works: sudo kubectl --kubeconfig /etc/kubernetes/admin.conf get nodes",
+							"Check its access: sudo kubectl --kubeconfig /etc/kubernetes/admin.conf auth can-i get daemonsets -n kube-system")
+					}
+					if kube.InChain(err, kerrors.IsNotFound) {
 						return "", errx.Decorate(err, reasons.PreconditionNotMet,
 							"Check Cilium with: sudo kubectl --kubeconfig /etc/kubernetes/admin.conf -n kube-system get ds cilium deploy cilium-operator",
 							"Fix Cilium before upgrading it")
