@@ -83,39 +83,6 @@ func Test_Swap_SwapOn_Integration(t *testing.T) {
 	require.Contains(t, string(out), swapFile, "swap file not active")
 }
 
-func Test_Swap_SwapOnAll_Integration(t *testing.T) {
-	f := makeTestSwapFile(t)
-	swapFile := f.Name()
-	t.Cleanup(func() {
-		_ = exec.Command("/usr/sbin/swapoff", swapFile).Run()
-		_ = os.Remove(swapFile)
-	})
-
-	// Write a temporary fstab with the swap file entry
-	tmpFstab, err := os.CreateTemp("", "fstab")
-	require.NoError(t, err)
-	t.Cleanup(func() {
-		_ = os.Remove(tmpFstab.Name())
-	})
-	_, err = tmpFstab.WriteString(swapFile + " none swap sw 0 0\n")
-	require.NoError(t, err)
-	require.NoError(t, tmpFstab.Close())
-
-	// Patch fstabFile for the test
-	fstabFileOrig := fstabFile
-	t.Cleanup(func() { fstabFile = fstabFileOrig })
-	fstabFile = tmpFstab.Name()
-
-	// Run SwapOnAll
-	err = SwapOnAll()
-	require.NoError(t, err)
-
-	// Confirm swap is active
-	out, err := exec.Command("/usr/sbin/swapon", "--show=NAME").CombinedOutput()
-	require.NoError(t, err, "swapon --show failed: %s", out)
-	require.Contains(t, string(out), swapFile, "swap file not active")
-}
-
 func Test_Swap_SwapOffAll_Integration(t *testing.T) {
 	f := makeTestSwapFile(t)
 	swapFile := f.Name()
@@ -152,14 +119,16 @@ func Test_Swap_SwapOffAll_Integration(t *testing.T) {
 	require.NotContains(t, string(out), swapFile, "swap file still active")
 }
 
-func Test_Swap_DisableSwap_EnableSwap_Integration(t *testing.T) {
+// Test_Swap_DisableSwap_RestoreSwap_SwapThatWasOff_Integration: a swap file
+// that is off but still listed in fstab gets its line back on restore and
+// stays off.
+func Test_Swap_DisableSwap_RestoreSwap_SwapThatWasOff_Integration(t *testing.T) {
 	f := makeTestSwapFile(t)
 	swapFile := f.Name()
 
 	tmpFstab, err := os.CreateTemp("", "fstab")
 	require.NoError(t, err)
 	t.Cleanup(func() {
-		_ = DisableSwap()
 		_ = os.Remove(tmpFstab.Name())
 		_ = os.Remove(swapFile)
 	})
@@ -169,35 +138,29 @@ func Test_Swap_DisableSwap_EnableSwap_Integration(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, tmpFstab.Close())
 
-	// Patch FSTAB_LOCATION for the test
-	origFstabLocation := FSTAB_LOCATION
-	t.Cleanup(func() { fstabFile = origFstabLocation })
+	origFstabFile := fstabFile
+	t.Cleanup(func() { fstabFile = origFstabFile })
 	fstabFile = tmpFstab.Name()
 
-	// Enable swap (should uncomment, but file is not commented yet)
-	err = EnableSwap()
+	changes, err := DisableSwap(context.Background())
 	require.NoError(t, err)
+	for _, off := range changes.SwapsOff {
+		require.NotEqual(t, swapFile, off.Path, "a swap that was off is not recorded as turned off")
+	}
 
-	// Check fstab content is unchanged (no commented lines to uncomment)
 	content, err := os.ReadFile(tmpFstab.Name())
 	require.NoError(t, err)
-	require.Contains(t, string(content), swapFile+" none swap sw 0 0")
+	require.Equal(t, SwapCommentPrefix+fstabContent, string(content))
 
-	// Disable swap (should comment out swap line)
-	err = DisableSwap()
-	require.NoError(t, err)
-
-	content, err = os.ReadFile(tmpFstab.Name())
-	require.NoError(t, err)
-	require.Contains(t, string(content), SwapCommentPrefix+swapFile+" none swap sw 0 0")
-
-	// Enable swap again (should uncomment swap line)
-	err = EnableSwap()
-	require.NoError(t, err)
+	// The whole record: this also turns back on whatever swap the host had.
+	require.NoError(t, RestoreSwap(context.Background(), changes))
 
 	content, err = os.ReadFile(tmpFstab.Name())
 	require.NoError(t, err)
-	require.Contains(t, string(content), swapFile+" none swap sw 0 0")
+	require.Equal(t, fstabContent, string(content))
+	activeSwaps, err := parseProcSwaps()
+	require.NoError(t, err)
+	require.NotContains(t, activeSwaps, swapFile, "swap was off before DisableSwap")
 }
 
 func Test_Swap_ResolveSpec_Integration(t *testing.T) {
@@ -266,8 +229,9 @@ func Test_Swap_MaskSwapUnit_Integration(t *testing.T) {
 	f := makeTestSwapFileForSystemd(t)
 	swapFile := f.Name()
 
+	var masked []string
 	t.Cleanup(func() {
-		_ = unmaskSystemdSwapUnits(context.Background())
+		_ = RestoreSwap(context.Background(), SwapChanges{MaskedUnits: masked})
 		_ = sudo(exec.Command("/usr/sbin/swapoff", swapFile)).Run()
 		_ = os.Remove(swapFile)
 	})
@@ -283,8 +247,9 @@ func Test_Swap_MaskSwapUnit_Integration(t *testing.T) {
 	require.NoError(t, err, "failed to get active swap units")
 
 	// Mask all active swap units
-	err = maskSystemdSwapUnits(ctx)
+	masked, _, err = maskSystemdSwapUnits(ctx)
 	require.NoError(t, err, "maskSystemdSwapUnits failed")
+	require.ElementsMatch(t, unitsBefore, masked, "none of the units was masked before")
 
 	// Verify units are masked
 	for _, unitName := range unitsBefore {
@@ -319,7 +284,7 @@ func Test_Swap_UnmaskSwapUnit_Integration(t *testing.T) {
 	require.NotEmpty(t, units, "should have at least one active swap unit")
 
 	// First mask them
-	err = maskSystemdSwapUnits(ctx)
+	masked, _, err := maskSystemdSwapUnits(ctx)
 	require.NoError(t, err, "maskSystemdSwapUnits failed")
 
 	// Verify units are masked
@@ -330,8 +295,8 @@ func Test_Swap_UnmaskSwapUnit_Integration(t *testing.T) {
 	}
 
 	// Now unmask them
-	err = unmaskSystemdSwapUnits(ctx)
-	require.NoError(t, err, "unmaskSystemdSwapUnits failed")
+	err = RestoreSwap(ctx, SwapChanges{MaskedUnits: masked})
+	require.NoError(t, err, "RestoreSwap failed")
 
 	// Verify units are no longer masked
 	for _, unitName := range units {
@@ -409,10 +374,11 @@ func Test_DisableSwap_Integration(t *testing.T) {
 	origFstabFile := fstabFile
 	fstabFile = tmpFstab.Name()
 
+	var changes SwapChanges
 	t.Cleanup(func() {
 		// Restore original state
+		_ = RestoreSwap(context.Background(), changes)
 		fstabFile = origFstabFile
-		_ = unmaskSystemdSwapUnits(context.Background())
 		_ = sudo(exec.Command("/usr/sbin/swapoff", swapFile)).Run()
 		_ = os.Remove(tmpFstab.Name())
 		_ = os.Remove(swapFile)
@@ -435,7 +401,7 @@ func Test_DisableSwap_Integration(t *testing.T) {
 	require.NotEmpty(t, unitsBefore, "should have at least one active swap unit")
 
 	// Call DisableSwap
-	err = DisableSwap()
+	changes, err = DisableSwap(context.Background())
 	require.NoError(t, err, "DisableSwap should succeed")
 
 	// Step 1 verification: All swap should be turned off
@@ -467,114 +433,66 @@ func Test_DisableSwap_Integration(t *testing.T) {
 	conn.Close()
 }
 
-// Test_EnableSwap_Integration verifies all 4 steps of EnableSwap:
-// 1. Uncomments swap entries in /etc/fstab
-// 2. Unmasks systemd swap units to allow auto-activation
-// 3. Reloads systemd daemon
-// 4. Activates all swap entries from /etc/fstab (swapon -a)
-func Test_EnableSwap_Integration(t *testing.T) {
+// Test_RestoreSwap_Integration verifies RestoreSwap undoes what DisableSwap
+// recorded: the fstab line is uncommented, the units it masked are unmasked,
+// and the swap it turned off is on again.
+func Test_RestoreSwap_Integration(t *testing.T) {
 	if os.Geteuid() != 0 {
 		t.Skip("test requires root privileges")
 	}
 
-	// Create a test swap file
 	f := makeTestSwapFileForSystemd(t)
 	swapFile := f.Name()
 
-	// Create temporary fstab with commented swap entry (simulating disabled state)
-	tmpFstab, err := os.CreateTemp("", "fstab-enable-")
+	tmpFstab, err := os.CreateTemp("", "fstab-restore-")
 	require.NoError(t, err)
-	commentedFstabContent := SwapCommentPrefix + swapFile + " none swap sw 0 0\n"
-	_, err = tmpFstab.WriteString(commentedFstabContent)
+	fstabContent := swapFile + " none swap sw 0 0\n"
+	_, err = tmpFstab.WriteString(fstabContent)
 	require.NoError(t, err)
 	require.NoError(t, tmpFstab.Close())
 
-	// Backup and patch fstabFile
 	origFstabFile := fstabFile
 	fstabFile = tmpFstab.Name()
-
 	t.Cleanup(func() {
-		// Restore original state
 		fstabFile = origFstabFile
 		_ = sudo(exec.Command("/usr/sbin/swapoff", swapFile)).Run()
 		_ = os.Remove(tmpFstab.Name())
 		_ = os.Remove(swapFile)
 	})
 
-	// First activate swap and mask it to simulate a disabled state
 	out, err := sudo(exec.Command("/usr/sbin/swapon", swapFile)).CombinedOutput()
 	require.NoError(t, err, "swapon failed: %s", out)
 
 	ctx := context.Background()
+	changes, err := DisableSwap(ctx)
+	require.NoError(t, err, "DisableSwap should succeed")
+	require.NotEmpty(t, changes.MaskedUnits, "DisableSwap should have masked the swap file's unit")
 
-	// Mask the swap units to simulate disabled state
-	err = maskSystemdSwapUnits(ctx)
-	require.NoError(t, err)
-
-	// Turn off swap to simulate disabled state
-	err = SwapOff(swapFile)
-	require.NoError(t, err)
-
-	// Get swap units that were masked
-	ctxTimeout, cancel := context.WithTimeout(ctx, 5*time.Second)
-	defer cancel()
-	conn, err := dbus.NewSystemConnectionContext(ctxTimeout)
-	require.NoError(t, err)
-	defer conn.Close()
-
-	units, err := conn.ListUnitsByPatternsContext(ctxTimeout, []string{}, []string{"*.swap"})
-	require.NoError(t, err)
-	var maskedUnits []string
-	for _, unit := range units {
-		if masked, _ := isUnitMasked(unit.Name); masked {
-			maskedUnits = append(maskedUnits, unit.Name)
-		}
-	}
-
-	// Verify initial state: swap is off, units are masked, fstab entries are commented
 	activeSwaps, err := parseProcSwaps()
 	require.NoError(t, err)
-	require.NotContains(t, activeSwaps, swapFile, "swap should be off before EnableSwap")
+	require.NotContains(t, activeSwaps, swapFile, "swap should be off before RestoreSwap")
+
+	err = RestoreSwap(ctx, changes)
+	require.NoError(t, err, "RestoreSwap should succeed")
 
 	content, err := os.ReadFile(tmpFstab.Name())
 	require.NoError(t, err)
-	require.Contains(t, string(content), SwapCommentPrefix+swapFile,
-		"swap entry should be commented before EnableSwap")
+	require.Equal(t, fstabContent, string(content), "fstab should be as it was")
 
-	// Call EnableSwap
-	err = EnableSwap()
-	require.NoError(t, err, "EnableSwap should succeed")
-
-	// Step 1 verification: Swap entries in fstab should be uncommented
-	content, err = os.ReadFile(tmpFstab.Name())
-	require.NoError(t, err)
-	require.Contains(t, string(content), swapFile+" none swap sw 0 0",
-		"swap entry should be uncommented in fstab")
-	require.NotContains(t, string(content), SwapCommentPrefix+swapFile+" none swap sw 0 0",
-		"commented swap entry should not exist in fstab")
-
-	// Step 2 verification: Systemd swap units should be unmasked
-	for _, unitName := range maskedUnits {
+	for _, unitName := range changes.MaskedUnits {
 		masked, err := isUnitMasked(unitName)
 		require.NoError(t, err)
-		require.False(t, masked, "unit %s should be unmasked after EnableSwap", unitName)
+		require.False(t, masked, "unit %s should be unmasked after RestoreSwap", unitName)
 	}
 
-	// Step 3 verification: Systemd daemon reload is implicit (no error means it succeeded)
-	// We can verify by checking that systemd is still responsive
-	conn2, err := dbus.NewSystemConnectionContext(ctxTimeout)
-	require.NoError(t, err, "systemd should be responsive after daemon-reload")
-	conn2.Close()
-
-	// Step 4 verification: All swap from fstab should be activated
 	activeSwaps, err = parseProcSwaps()
 	require.NoError(t, err)
-	require.Contains(t, activeSwaps, swapFile, "swap should be active after EnableSwap")
+	require.Contains(t, activeSwaps, swapFile, "swap should be active after RestoreSwap")
 }
 
-// Test_DisableSwap_EnableSwap_RoundTrip_Integration tests the full cycle:
-// DisableSwap -> EnableSwap -> DisableSwap to ensure idempotency
-func Test_DisableSwap_EnableSwap_RoundTrip_Integration(t *testing.T) {
+// Test_DisableSwap_RestoreSwap_RoundTrip_Integration tests the full cycle:
+// DisableSwap -> RestoreSwap -> DisableSwap to ensure idempotency
+func Test_DisableSwap_RestoreSwap_RoundTrip_Integration(t *testing.T) {
 	if os.Geteuid() != 0 {
 		t.Skip("test requires root privileges")
 	}
@@ -595,10 +513,11 @@ func Test_DisableSwap_EnableSwap_RoundTrip_Integration(t *testing.T) {
 	origFstabFile := fstabFile
 	fstabFile = tmpFstab.Name()
 
+	var changes SwapChanges
 	t.Cleanup(func() {
 		// Restore original state
+		_ = RestoreSwap(context.Background(), changes)
 		fstabFile = origFstabFile
-		_ = unmaskSystemdSwapUnits(context.Background())
 		_ = sudo(exec.Command("/usr/sbin/swapoff", swapFile)).Run()
 		_ = os.Remove(tmpFstab.Name())
 		_ = os.Remove(swapFile)
@@ -611,7 +530,7 @@ func Test_DisableSwap_EnableSwap_RoundTrip_Integration(t *testing.T) {
 	ctx := context.Background()
 
 	// === First DisableSwap ===
-	err = DisableSwap()
+	first, err := DisableSwap(context.Background())
 	require.NoError(t, err, "first DisableSwap should succeed")
 
 	// Verify swap is disabled
@@ -624,24 +543,21 @@ func Test_DisableSwap_EnableSwap_RoundTrip_Integration(t *testing.T) {
 	require.Contains(t, string(content), SwapCommentPrefix+swapFile,
 		"swap entry should be commented after first DisableSwap")
 
-	// === EnableSwap ===
-	err = EnableSwap()
-	require.NoError(t, err, "EnableSwap should succeed")
+	// === RestoreSwap ===
+	err = RestoreSwap(context.Background(), first)
+	require.NoError(t, err, "RestoreSwap should succeed")
 
 	// Verify swap is enabled
 	activeSwaps, err = parseProcSwaps()
 	require.NoError(t, err)
-	require.Contains(t, activeSwaps, swapFile, "swap should be on after EnableSwap")
+	require.Contains(t, activeSwaps, swapFile, "swap should be on after RestoreSwap")
 
 	content, err = os.ReadFile(tmpFstab.Name())
 	require.NoError(t, err)
-	require.Contains(t, string(content), swapFile+" none swap sw 0 0",
-		"swap entry should be uncommented after EnableSwap")
-	require.NotContains(t, string(content), SwapCommentPrefix+swapFile+" none swap sw 0 0",
-		"commented swap entry should not exist after EnableSwap")
+	require.Equal(t, fstabContent, string(content), "fstab should be as it was after RestoreSwap")
 
 	// === Second DisableSwap (test idempotency) ===
-	err = DisableSwap()
+	changes, err = DisableSwap(context.Background())
 	require.NoError(t, err, "second DisableSwap should succeed")
 
 	// Verify swap is disabled again

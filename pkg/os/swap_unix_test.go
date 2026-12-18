@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
-	"strings"
 	"syscall"
 	"testing"
 
@@ -300,184 +299,93 @@ func Test_Swap_HandleSyscallErr(t *testing.T) {
 	}
 }
 
-func Test_Swap_UpdateFstabFile(t *testing.T) {
-	// make a temp fstab file for testing
-	fstabFileOrig := fstabFile
-	defer func() {
-		fstabFile = fstabFileOrig
-	}()
-
-	// Define test lines
+func Test_Swap_CommentOutSwapLines(t *testing.T) {
 	swapLine := "UUID=123 none swap sw 0 0"
-	commentedSwapLine := "#UUID=123 none swap sw 0 0"
-	unrelatedComment := "# swap was on /dev/vda4 during installation"
-	unrelatedLine := "/dev/vda1 / ext4 defaults 0 1"
-
-	cases := []struct {
-		name     string
-		input    []string
-		comment  bool
-		expected []string
-	}{
-		{
-			name: "Uncomment swap line",
-			input: []string{
-				commentedSwapLine,
-				unrelatedComment,
-				unrelatedLine,
-			},
-			comment: false,
-			expected: []string{
-				swapLine,
-				unrelatedComment,
-				unrelatedLine,
-			},
-		},
-		{
-			name: "Comment swap line",
-			input: []string{
-				swapLine,
-				unrelatedComment,
-				unrelatedLine,
-			},
-			comment: true,
-			expected: []string{
-				commentedSwapLine,
-				unrelatedComment,
-				unrelatedLine,
-			},
-		},
-		{
-			name: "Ignore unrelated comment with swap word",
-			input: []string{
-				unrelatedComment,
-				swapLine,
-			},
-			comment: true,
-			expected: []string{
-				unrelatedComment,
-				commentedSwapLine,
-			},
-		},
-		{
-			name: "Commented non-swap line remains unchanged",
-			input: []string{
-				"#/dev/vda1 / ext4 defaults 0 1",
-				"UUID=123 none swap sw 0 0",
-			},
-			comment: true,
-			expected: []string{
-				"#/dev/vda1 / ext4 defaults 0 1",
-				"#UUID=123 none swap sw 0 0",
-			},
-		},
-	}
-
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			tmp, err := os.CreateTemp("", "fstab-test")
-			require.NoError(t, err)
-			defer os.Remove(tmp.Name())
-
-			// Write input lines to temp file
-			require.NoError(t, os.WriteFile(tmp.Name(), []byte(strings.Join(tc.input, "\n")+"\n"), 0600))
-
-			fstabFile = tmp.Name()
-			if tc.comment {
-				err = updateFstabFile(commentOutSwapLine)
-			} else {
-				err = updateFstabFile(uncommentSwapLine)
-			}
-
-			require.NoError(t, err)
-
-			// Read back and compare
-			content, err := os.ReadFile(fstabFile)
-			require.NoError(t, err)
-			lines := strings.Split(strings.TrimRight(string(content), "\n"), "\n")
-			require.Equal(t, tc.expected, lines)
-		})
-	}
-}
-
-func Test_Swap_CommentOutSwapLine(t *testing.T) {
 	tests := []struct {
 		name     string
-		input    string
-		expected string
+		input    []string
+		expected []string
+		changed  []FstabLine
 	}{
 		{
 			name:     "valid swap line",
-			input:    "/dev/vda4 none swap sw 0 0",
-			expected: "#/dev/vda4 none swap sw 0 0",
+			input:    []string{"/dev/vda4 none swap sw 0 0"},
+			expected: []string{"#/dev/vda4 none swap sw 0 0"},
+			changed:  []FstabLine{{Original: "/dev/vda4 none swap sw 0 0", Occurrence: 1}},
 		},
 		{
 			name:     "already commented",
-			input:    "#/dev/vda4 none swap sw 0 0",
-			expected: "#/dev/vda4 none swap sw 0 0",
+			input:    []string{"#/dev/vda4 none swap sw 0 0"},
+			expected: []string{"#/dev/vda4 none swap sw 0 0"},
 		},
 		{
-			name:     "non-swap line",
-			input:    "/dev/vda1 / ext4 defaults 0 0",
-			expected: "/dev/vda1 / ext4 defaults 0 0",
+			name:     "non-swap line, commented non-swap line and comment",
+			input:    []string{"/dev/vda1 / ext4 defaults 0 0", "#/dev/vda1 / ext4 defaults 0 1", "# swap was on /dev/vda4 during installation"},
+			expected: []string{"/dev/vda1 / ext4 defaults 0 0", "#/dev/vda1 / ext4 defaults 0 1", "# swap was on /dev/vda4 during installation"},
 		},
 		{
-			name:     "comment line",
-			input:    "# this is a comment",
-			expected: "# this is a comment",
+			name:     "swap with UUID among other lines",
+			input:    []string{"# swap was on /dev/vda4 during installation", swapLine, "/dev/vda1 / ext4 defaults 0 1"},
+			expected: []string{"# swap was on /dev/vda4 during installation", "#" + swapLine, "/dev/vda1 / ext4 defaults 0 1"},
+			changed:  []FstabLine{{Original: swapLine, Occurrence: 1}},
 		},
 		{
-			name:     "swap with UUID",
-			input:    "UUID=12345 none swap sw 0 0",
-			expected: "#UUID=12345 none swap sw 0 0",
+			name:     "same text as a line already commented out",
+			input:    []string{"#" + swapLine, swapLine},
+			expected: []string{"#" + swapLine, "#" + swapLine},
+			changed:  []FstabLine{{Original: swapLine, Occurrence: 2}},
 		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			result := commentOutSwapLine(tt.input)
-			require.Equal(t, tt.expected, result)
+			out, changed := commentOutSwapLines(tt.input)
+			require.Equal(t, tt.expected, out)
+			require.Equal(t, tt.changed, changed)
 		})
 	}
 }
 
-func Test_Swap_UncommentSwapLine(t *testing.T) {
+func Test_Swap_UncommentFstabLines(t *testing.T) {
+	swapLine := "/dev/vda4 none swap sw 0 0"
 	tests := []struct {
 		name     string
-		input    string
-		expected string
+		input    []string
+		recorded []FstabLine
+		expected []string
+		missing  []FstabLine
 	}{
 		{
-			name:     "commented swap line",
-			input:    "#/dev/vda4 none swap sw 0 0",
-			expected: "/dev/vda4 none swap sw 0 0",
+			name:     "recorded line",
+			input:    []string{"#" + swapLine},
+			recorded: []FstabLine{{Original: swapLine, Occurrence: 1}},
+			expected: []string{swapLine},
 		},
 		{
-			name:     "not commented",
-			input:    "/dev/vda4 none swap sw 0 0",
-			expected: "/dev/vda4 none swap sw 0 0",
+			name:     "lines that were not recorded stay commented",
+			input:    []string{"#" + swapLine, "##" + swapLine, "# " + swapLine},
+			expected: []string{"#" + swapLine, "##" + swapLine, "# " + swapLine},
 		},
 		{
-			name:     "commented non-swap line",
-			input:    "#/dev/vda1 / ext4 defaults 0 0",
-			expected: "#/dev/vda1 / ext4 defaults 0 0",
+			name:     "the recorded occurrence, not the first",
+			input:    []string{"#" + swapLine, "#" + swapLine},
+			recorded: []FstabLine{{Original: swapLine, Occurrence: 2}},
+			expected: []string{"#" + swapLine, swapLine},
 		},
 		{
-			name:     "multiple hash signs",
-			input:    "##/dev/vda4 none swap sw 0 0",
-			expected: "/dev/vda4 none swap sw 0 0",
-		},
-		{
-			name:     "commented swap with spaces",
-			input:    "# /dev/vda4 none swap sw 0 0",
-			expected: "/dev/vda4 none swap sw 0 0",
+			name:     "a recorded line that is gone is reported",
+			input:    []string{"/dev/vda1 / ext4 defaults 0 1"},
+			recorded: []FstabLine{{Original: swapLine, Occurrence: 1}},
+			expected: []string{"/dev/vda1 / ext4 defaults 0 1"},
+			missing:  []FstabLine{{Original: swapLine, Occurrence: 1}},
 		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			result := uncommentSwapLine(tt.input)
-			require.Equal(t, tt.expected, result)
+			out, missing := uncommentFstabLines(tt.input, tt.recorded)
+			require.Equal(t, tt.expected, out)
+			require.Equal(t, tt.missing, missing)
 		})
 	}
 }
