@@ -163,6 +163,24 @@ func TestRunInOwnSession_RefusesALogsDirThatIsASymlink(t *testing.T) {
 	assert.NoFileExists(t, filepath.Join(real, "out.log"))
 }
 
+func TestRunInOwnSession_RefusesALogsDirOfAnotherUser(t *testing.T) {
+	dir := "/"
+	if os.Geteuid() == 0 {
+		dir = t.TempDir()
+		require.NoError(t, os.Chown(dir, 65534, 65534))
+	}
+	out := filepath.Join(dir, "solo-weaver-test-out.log")
+	marker := filepath.Join(t.TempDir(), "ran")
+
+	err := runInOwnSession("touch "+marker, out)
+
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "that runs the upgrade")
+	assert.NotNil(t, hopCommandNotStarted(err, out))
+	assert.NoFileExists(t, marker)
+	assert.NoFileExists(t, out)
+}
+
 func TestRunInOwnSession_QuotesTheFileTheCommandWrote(t *testing.T) {
 	out := filepath.Join(t.TempDir(), "out.log")
 	script := "echo written; rm " + out + "; echo decoy > " + out + "; exit 1"
