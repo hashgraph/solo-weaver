@@ -685,8 +685,8 @@ func (h *kubeHop) apply() automa.Builder {
 			cmd := kubeadmUpgradeApplyCommand(h.to)
 			output := hopOutputPath(kubeadmUpgradeOutput)
 			if err := runHopCommand(cmd, output); err != nil {
-				if notStarted := hopCommandNotStarted(err, output); notStarted != nil {
-					return automa.FailureReport(stp, automa.WithError(notStarted))
+				if hopCommandDidNotStart(err) {
+					return automa.FailureReport(stp, automa.WithError(hopCommandNotStartedError(err, output)))
 				}
 				return automa.FailureReport(stp, automa.WithError(errx.Decorate(
 					errorx.ExternalError.Wrap(err, "kubeadm upgrade apply %s failed; kubeadm rolls back its own failed apply", h.to),

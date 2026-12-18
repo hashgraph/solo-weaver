@@ -452,7 +452,8 @@ A run that applies hops handles Ctrl-C and signals itself. `--plan` and `--dry-r
   TUI. Their output goes straight to a file in the logs dir, `kubeadm-upgrade-apply.log` or
   `cilium-upgrade.log`, not to a pipe the CLI reads, so they do not die at their next write when the CLI
   exits. Nothing stops them then, so the Kubernetes and Cilium hops first refuse while a
-  `kubeadm upgrade` or `cilium upgrade` still runs, and name its pid and the file to follow. Each run
+  `kubeadm upgrade apply`, `kubeadm upgrade node` or `cilium upgrade` still runs, and name its pid and
+  the file to follow. `kubeadm upgrade plan` and `diff` only read, so they are not refused. Each run
   overwrites its file; the refusal keeps a second run off a file that such a command still writes.
 - **A failed hop command.** The error quotes the last 20 lines of its output (at most 4 KiB, since the
   action history keeps the error), with bootstrap tokens, certificate keys and PEM blocks masked. The

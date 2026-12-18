@@ -13,6 +13,7 @@ import (
 	"path"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -24,6 +25,7 @@ import (
 	"github.com/joomcode/errorx"
 	"golang.org/x/sys/unix"
 
+	"github.com/hashgraph/solo-weaver/pkg/config"
 	"github.com/hashgraph/solo-weaver/pkg/models"
 	"github.com/hashgraph/solo-weaver/pkg/reasons"
 )
@@ -48,11 +50,18 @@ const (
 	outputTailBytes = 4 << 10
 )
 
-// Each output file must be the one its hop passes to runHopCommand, so a
-// refusal names the file the running command writes.
-var hopCommands = []struct{ binary, subcommand, output string }{
-	{"kubeadm", "upgrade", kubeadmUpgradeOutput},
-	{"cilium", "upgrade", ciliumUpgradeOutput},
+// The commands that change the host; kubeadm upgrade plan and diff only read
+// it. Each output file must be the one its hop passes to runHopCommand, so a
+// refusal names the file the running command writes. No hop runs kubeadm
+// upgrade node, so it has none.
+var hopCommands = []struct {
+	binary string
+	args   []string
+	output string
+}{
+	{"kubeadm", []string{"upgrade", "apply"}, kubeadmUpgradeOutput},
+	{"kubeadm", []string{"upgrade", "node"}, ""},
+	{"cilium", []string{"upgrade"}, ciliumUpgradeOutput},
 }
 
 func hopOutputPath(name string) string {
@@ -92,6 +101,8 @@ func runInOwnSession(script, outputFile string) error {
 	}
 	// The tail is read through f: the path can name another file by now.
 	tail, err := readTail(f, outputTailLines, outputTailBytes)
+	// The script is masked too: a later caller can pass a secret as a flag.
+	script = redactSecrets(script)
 	if err != nil {
 		return automa.StepExecutionError.New("command failed: %s\nerror: %v\nits output is in %s, which could not be read: %v",
 			script, runErr, outputFile, err)
@@ -203,52 +214,74 @@ func redactSecrets(s string) string {
 	return keyAloneOnALine.ReplaceAllString(s, "${1}[redacted key]")
 }
 
-// hopCommandNotStarted fails a hop whose command did not run: its output file
-// could not be set up, or bash did not start. runInOwnSession reports a
-// command that ran and failed as a StepExecutionError.
-func hopCommandNotStarted(err error, output string) error {
-	if errorx.IsOfType(err, automa.StepExecutionError) {
-		return nil
-	}
-	return errx.Decorate(err, reasons.PreconditionNotMet,
-		fmt.Sprintf("The command did not run. Fix the cause above (root must be able to create files in %s), then re-run the upgrade", path.Dir(output)))
+// hopCommandDidNotStart tells whether err from runHopCommand means the
+// command did not run: its output file could not be set up, or bash did not
+// start. A command that ran and failed is a StepExecutionError.
+func hopCommandDidNotStart(err error) bool {
+	return err != nil && !errorx.IsOfType(err, automa.StepExecutionError)
 }
 
-// stillRunning fails when `binary subcommand` runs on the host, as one left by
-// a stopped run can: a second one on top of it is not safe. Its output goes to
-// outputFile.
-func stillRunning(binary, subcommand, outputFile string) error {
-	if binary == "" || subcommand == "" || outputFile == "" {
-		return errorx.IllegalArgument.New("a binary, a subcommand and an output file are required")
+// hopCommandNotStartedError fails a hop whose command did not start, with what
+// its logs dir must be.
+func hopCommandNotStartedError(err error, output string) error {
+	dir, group := path.Dir(output), config.WeaverGroupName()
+	return errx.Decorate(err, reasons.PreconditionNotMet,
+		"The command did not run. Fix the cause above, then re-run the upgrade",
+		fmt.Sprintf("%s must be a directory owned by root, not a symlink. The CLI sets it to root:%s when it starts; to fix the owner by hand: sudo chown root:%s %s",
+			dir, group, group, dir))
+}
+
+// stillRunning fails when binary runs with args first on its command line,
+// as one left by a stopped run can: a second one on top of it is not safe.
+// outputFile, if set, is the file such a run writes.
+func stillRunning(binary string, args []string, outputFile string) error {
+	if binary == "" || !validArgs(args) {
+		return errorx.IllegalArgument.New("a binary and non-empty arguments are required")
 	}
-	pid, err := findProcess(binary, subcommand)
+	name := binary + " " + strings.Join(args, " ")
+	pid, err := findProcess(binary, args)
 	if err != nil {
 		return errx.Decorate(err, reasons.PreconditionNotMet,
-			fmt.Sprintf("Check for a running '%s %s': pgrep -af '%s %s'", binary, subcommand, binary, subcommand))
+			fmt.Sprintf("Check for a running '%s': pgrep -af '%s'", name, name))
 	}
 	if pid == 0 {
 		return nil
 	}
+	var hints []string
+	if outputFile != "" {
+		hints = append(hints, fmt.Sprintf("If a stopped run started it, follow its output: sudo tail -f %s", outputFile))
+	}
+	hints = append(hints, fmt.Sprintf("Wait until it ends ('ps -p %d' shows no process), then run the command again", pid))
 	return errx.Decorate(
-		errorx.IllegalState.New("'%s %s' is still running as pid %d, most likely from a run that was stopped", binary, subcommand, pid),
-		reasons.PreconditionNotMet,
-		fmt.Sprintf("If a stopped run started it, follow its output: sudo tail -f %s", outputFile),
-		fmt.Sprintf("Wait until it ends ('ps -p %d' shows no process), then run the command again", pid))
+		errorx.IllegalState.New("'%s' is still running as pid %d, left by a stopped run or started by hand", name, pid),
+		reasons.PreconditionNotMet, hints...)
 }
 
 // noHopCommandRunning fails while a hop's external command still runs.
 func noHopCommandRunning() error {
 	for _, c := range hopCommands {
-		if err := stillRunning(c.binary, c.subcommand, hopOutputPath(c.output)); err != nil {
+		output := ""
+		if c.output != "" {
+			output = hopOutputPath(c.output)
+		}
+		if err := stillRunning(c.binary, c.args, output); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-// findProcess returns the lowest pid whose command line runs binary with
-// subcommand, directly or through sudo, or 0. A host without procDir has none.
-func findProcess(binary, subcommand string) (int, error) {
+func validArgs(args []string) bool {
+	return len(args) > 0 && !slices.Contains(args, "")
+}
+
+// findProcess returns the lowest pid whose command line runs binary with args
+// right after it, directly or through sudo, or 0. A host without procDir has
+// none.
+func findProcess(binary string, args []string) (int, error) {
+	if binary == "" || !validArgs(args) {
+		return 0, errorx.IllegalArgument.New("a binary and non-empty arguments are required")
+	}
 	entries, err := os.ReadDir(procDir)
 	if errors.Is(err, fs.ErrNotExist) {
 		return 0, nil
@@ -269,9 +302,9 @@ func findProcess(binary, subcommand string) (int, error) {
 		if err != nil {
 			continue
 		}
-		args := strings.Split(strings.TrimRight(string(raw), "\x00"), "\x00")
-		for i := 0; i+1 < len(args); i++ {
-			if path.Base(args[i]) == binary && args[i+1] == subcommand {
+		cmdline := strings.Split(strings.TrimRight(string(raw), "\x00"), "\x00")
+		for i := 0; i+len(args) < len(cmdline); i++ {
+			if path.Base(cmdline[i]) == binary && slices.Equal(cmdline[i+1:i+1+len(args)], args) {
 				return pid, nil
 			}
 		}

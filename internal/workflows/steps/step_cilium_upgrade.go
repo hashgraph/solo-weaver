@@ -321,8 +321,8 @@ func (h *ciliumHop) upgrade() automa.Builder {
 			logx.As().Info().Str("from", h.from).Str("to", h.to).Msg("Upgrading Cilium")
 			output := hopOutputPath(ciliumUpgradeOutput)
 			if err := runHopCommand(cmd, output); err != nil {
-				if notStarted := hopCommandNotStarted(err, output); notStarted != nil {
-					return automa.FailureReport(stp, automa.WithError(notStarted))
+				if hopCommandDidNotStart(err) {
+					return automa.FailureReport(stp, automa.WithError(hopCommandNotStartedError(err, output)))
 				}
 				return automa.FailureReport(stp, automa.WithError(errx.Decorate(
 					errorx.ExternalError.Wrap(err, "'cilium upgrade' to %s failed", h.to),

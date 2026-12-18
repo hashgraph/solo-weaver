@@ -14,8 +14,11 @@ import (
 
 	"github.com/automa-saga/automa"
 	"github.com/automa-saga/errx"
+	"github.com/joomcode/errorx"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"github.com/hashgraph/solo-weaver/pkg/config"
 )
 
 func TestRunInOwnSession_RunsOutsideTheCLIsProcessGroup(t *testing.T) {
@@ -158,7 +161,7 @@ func TestRunInOwnSession_RefusesALogsDirThatIsASymlink(t *testing.T) {
 
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "not a symlink")
-	assert.NotNil(t, hopCommandNotStarted(err, filepath.Join(logs, "out.log")))
+	assert.True(t, hopCommandDidNotStart(err))
 	assert.NoFileExists(t, marker)
 	assert.NoFileExists(t, filepath.Join(real, "out.log"))
 }
@@ -176,7 +179,7 @@ func TestRunInOwnSession_RefusesALogsDirOfAnotherUser(t *testing.T) {
 
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "that runs the upgrade")
-	assert.NotNil(t, hopCommandNotStarted(err, out))
+	assert.True(t, hopCommandDidNotStart(err))
 	assert.NoFileExists(t, marker)
 	assert.NoFileExists(t, out)
 }
@@ -212,11 +215,32 @@ func TestRunInOwnSession_BashThatDoesNotStartIsNotAFailedCommand(t *testing.T) {
 
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "could not start the command")
-	notStarted := hopCommandNotStarted(err, out)
-	require.Error(t, notStarted)
-	hints, _ := errx.Hints(notStarted)
-	assert.Contains(t, strings.Join(hints, "\n"), "The command did not run")
-	assert.Nil(t, hopCommandNotStarted(automa.StepExecutionError.New("command failed"), out))
+	assert.True(t, hopCommandDidNotStart(err))
+	assert.False(t, hopCommandDidNotStart(automa.StepExecutionError.New("command failed")))
+	assert.False(t, hopCommandDidNotStart(nil))
+}
+
+func TestHopCommandNotStartedError_NamesWhatTheLogsDirMustBe(t *testing.T) {
+	err := hopCommandNotStartedError(errorx.ExternalError.New("cause"), "/opt/solo/weaver/logs/out.log")
+
+	hints, _ := errx.Hints(err)
+	all := strings.Join(hints, "\n")
+	assert.Contains(t, all, "The command did not run")
+	assert.Contains(t, all, "/opt/solo/weaver/logs must be a directory owned by root, not a symlink")
+	assert.Contains(t, all, "sudo chown root:"+config.WeaverGroupName()+" /opt/solo/weaver/logs")
+}
+
+func TestRunInOwnSession_AFailureMasksSecretsInTheScript(t *testing.T) {
+	out := filepath.Join(t.TempDir(), "out.log")
+	token := "abcdef.0123456789abcdef"
+	key := strings.Repeat("0123456789abcdef", 4)
+
+	err := runInOwnSession("true --token "+token+" --certificate-key "+key+"; exit 1", out)
+
+	require.Error(t, err)
+	assert.NotContains(t, err.Error(), token)
+	assert.NotContains(t, err.Error(), key)
+	assert.Contains(t, err.Error(), "--token [redacted token] --certificate-key [redacted key]")
 }
 
 func TestReadTail(t *testing.T) {
@@ -337,42 +361,83 @@ func TestStillRunning(t *testing.T) {
 	apply := []string{"/opt/solo/weaver/sandbox/bin/kubeadm", "upgrade", "apply", "v1.34.13", "--yes"}
 	viaSudo := append([]string{"sudo"}, apply...)
 	viaBash := []string{"bash", "-c", strings.Join(viaSudo, " ")}
+	upgradeApply := []string{"upgrade", "apply"}
 
 	for _, tc := range []struct {
 		name    string
+		args    []string
 		procs   map[int][]string
 		wantPid int
 	}{
-		{"none", map[int][]string{1: {"/sbin/init"}, 200: {"kubelet", "--config", "upgrade"}}, 0},
-		{"kubeadm itself", map[int][]string{1: {"/sbin/init"}, 4321: apply}, 4321},
-		{"through sudo, lowest pid", map[int][]string{4321: apply, 4320: viaSudo, 4319: viaBash}, 4320},
-		{"another kubeadm subcommand", map[int][]string{77: {"kubeadm", "config", "upgrade"}}, 0},
-		{"another binary", map[int][]string{77: {"/usr/bin/kubeadm-helper", "upgrade"}}, 0},
+		{"none", upgradeApply, map[int][]string{1: {"/sbin/init"}, 200: {"kubelet", "--config", "upgrade"}}, 0},
+		{"kubeadm itself", upgradeApply, map[int][]string{1: {"/sbin/init"}, 4321: apply}, 4321},
+		{"through sudo, lowest pid", upgradeApply, map[int][]string{4321: apply, 4320: viaSudo, 4319: viaBash}, 4320},
+		{"upgrade plan", upgradeApply, map[int][]string{77: {"kubeadm", "upgrade", "plan"}}, 0},
+		{"upgrade diff through sudo", upgradeApply, map[int][]string{77: {"sudo", "kubeadm", "upgrade", "diff", "v1.34.13"}}, 0},
+		{"upgrade node", []string{"upgrade", "node"}, map[int][]string{78: {"/usr/bin/kubeadm", "upgrade", "node"}}, 78},
+		{"upgrade node through sudo", []string{"upgrade", "node"}, map[int][]string{79: {"sudo", "kubeadm", "upgrade", "node"}}, 79},
+		{"a command line shorter than the arguments", upgradeApply, map[int][]string{77: {"kubeadm", "upgrade"}, 78: {"kubeadm"}}, 0},
+		{"another kubeadm subcommand", upgradeApply, map[int][]string{77: {"kubeadm", "config", "upgrade", "apply"}}, 0},
+		{"another binary", upgradeApply, map[int][]string{77: {"/usr/bin/kubeadm-helper", "upgrade", "apply"}}, 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			fakeProc(t, tc.procs)
-			err := stillRunning("kubeadm", "upgrade", "/logs/kubeadm-upgrade-apply.log")
+			err := stillRunning("kubeadm", tc.args, "/logs/kubeadm-upgrade-apply.log")
 			if tc.wantPid == 0 {
 				require.NoError(t, err)
 				return
 			}
 			require.Error(t, err)
-			assert.Contains(t, err.Error(), "'kubeadm upgrade' is still running as pid "+strconv.Itoa(tc.wantPid))
+			assert.Contains(t, err.Error(), "'kubeadm "+strings.Join(tc.args, " ")+"' is still running as pid "+strconv.Itoa(tc.wantPid)+", left by a stopped run or started by hand")
 			hints, _ := errx.Hints(err)
 			assert.Contains(t, strings.Join(hints, "\n"), "ps -p "+strconv.Itoa(tc.wantPid))
 			assert.Contains(t, strings.Join(hints, "\n"), "If a stopped run started it, follow its output: sudo tail -f /logs/kubeadm-upgrade-apply.log")
 		})
 	}
 
+	t.Run("no output file names no file to follow", func(t *testing.T) {
+		fakeProc(t, map[int][]string{78: {"kubeadm", "upgrade", "node"}})
+		err := stillRunning("kubeadm", []string{"upgrade", "node"}, "")
+		require.Error(t, err)
+		hints, _ := errx.Hints(err)
+		assert.NotContains(t, strings.Join(hints, "\n"), "tail -f")
+	})
 	t.Run("no proc dir", func(t *testing.T) {
 		orig := procDir
 		procDir = filepath.Join(t.TempDir(), "missing")
 		t.Cleanup(func() { procDir = orig })
-		require.NoError(t, stillRunning("kubeadm", "upgrade", "/logs/out.log"))
+		require.NoError(t, stillRunning("kubeadm", upgradeApply, "/logs/out.log"))
 	})
-	t.Run("needs a binary, a subcommand and an output file", func(t *testing.T) {
-		require.Error(t, stillRunning("", "upgrade", "/logs/out.log"))
-		require.Error(t, stillRunning("kubeadm", "", "/logs/out.log"))
-		require.Error(t, stillRunning("kubeadm", "upgrade", ""))
+	t.Run("needs a binary and non-empty arguments", func(t *testing.T) {
+		require.Error(t, stillRunning("", upgradeApply, "/logs/out.log"))
+		require.Error(t, stillRunning("kubeadm", nil, "/logs/out.log"))
+		require.Error(t, stillRunning("kubeadm", []string{"upgrade", ""}, "/logs/out.log"))
+		_, err := findProcess("kubeadm", nil)
+		require.Error(t, err)
 	})
+}
+
+func TestNoHopCommandRunning(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		procs map[int][]string
+		want  string
+	}{
+		{"none", map[int][]string{1: {"/sbin/init"}}, ""},
+		{"kubeadm upgrade plan only reads", map[int][]string{77: {"sudo", "kubeadm", "upgrade", "plan"}}, ""},
+		{"kubeadm upgrade apply", map[int][]string{77: {"kubeadm", "upgrade", "apply", "v1.34.13"}}, "'kubeadm upgrade apply' is still running as pid 77"},
+		{"kubeadm upgrade node", map[int][]string{78: {"kubeadm", "upgrade", "node"}}, "'kubeadm upgrade node' is still running as pid 78"},
+		{"cilium upgrade", map[int][]string{79: {"cilium", "upgrade", "--version", "1.20.2"}}, "'cilium upgrade' is still running as pid 79"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fakeProc(t, tc.procs)
+			err := noHopCommandRunning()
+			if tc.want == "" {
+				require.NoError(t, err)
+				return
+			}
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), tc.want)
+		})
+	}
 }

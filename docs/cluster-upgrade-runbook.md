@@ -133,9 +133,11 @@ cluster first and skips what is done, and the next run cleans up after the stopp
   sudo systemctl start crio kubelet
   ```
 
-- **A `kubeadm upgrade` or `cilium upgrade` from the stopped run still runs.** The step refuses to start
-  and names its pid and the file it writes; follow it with `sudo tail -f <file>`. Wait until it ends
-  (`ps -p <pid>` shows nothing), then run again.
+- **A `kubeadm upgrade apply`, `kubeadm upgrade node` or `cilium upgrade` still runs**, from the stopped
+  run or started by hand. The step refuses to start and names its pid. For one from a stopped run it also
+  names the file it writes; follow it with `sudo tail -f <file>`. Wait until it ends (`ps -p <pid>` shows
+  nothing), then run again. `kubeadm upgrade plan` and `kubeadm upgrade diff` only read, so they do not
+  stop the upgrade.
 
 ## After the upgrade
 

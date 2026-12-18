@@ -859,7 +859,7 @@ func TestKubernetesHop_RefusesWhileAnUpgradeCommandRuns(t *testing.T) {
 		args []string
 		want string
 	}{
-		{"kubeadm", []string{"sudo", "/opt/solo/weaver/sandbox/bin/kubeadm", "upgrade", "apply", "v1.34.13"}, "'kubeadm upgrade' is still running as pid 4242"},
+		{"kubeadm", []string{"sudo", "/opt/solo/weaver/sandbox/bin/kubeadm", "upgrade", "apply", "v1.34.13"}, "'kubeadm upgrade apply' is still running as pid 4242"},
 		{"cilium", []string{"/opt/solo/weaver/sandbox/bin/cilium", "upgrade", "--version", "1.20.2"}, "'cilium upgrade' is still running as pid 4242"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

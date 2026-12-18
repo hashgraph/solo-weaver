@@ -297,8 +297,9 @@ To stop a run, press Ctrl-C:
 Under `nohup`, SIGHUP is ignored as usual. After any stop, run the command again: a Kubernetes step
 that stopped before it lifted its cordon is finished first (`--plan` shows `finish an interrupted
 Kubernetes step`). When cri-o or the kubelet is not running, the plan is blocked with the command to
-start them. While a `kubeadm upgrade` or `cilium upgrade` left by a stopped run still runs, the next
-Kubernetes or Cilium step refuses to start and names the process; run the command again once it ends.
+start them. While a `kubeadm upgrade apply`, `kubeadm upgrade node` or `cilium upgrade` still runs, the
+next Kubernetes or Cilium step refuses to start and names the process; run the command again once it
+ends.
 
 When `kubeadm upgrade apply` or `cilium upgrade` fails, the error shows the last lines of its output.
 All of it is in `/opt/solo/weaver/logs/kubeadm-upgrade-apply.log` or
