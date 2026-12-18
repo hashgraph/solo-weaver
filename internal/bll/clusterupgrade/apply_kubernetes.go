@@ -182,7 +182,7 @@ func ApplyKubernetesHop(ctx context.Context, src LiveSources, locks *state.HeldL
 		inputFrom: hop.From, inputTo: hop.To, inputCrio: crio}
 	logx.As().Info().Str("step", string(hop.Step)).Str("from", hop.From).Str("to", hop.To).Str("cri-o", crio).
 		Msg("Applying the Kubernetes hop")
-	return runHop(ctx, src, run, inputs, kubernetesHopWorkflow(hop.From, hop.To, crio),
+	return runHop(ctx, src, run, hop, inputs, kubernetesHopWorkflow(hop.From, hop.To, crio),
 		hopRecord(src, []state.ComponentID{state.ComponentSystem, state.ComponentCluster}, recordKubeBinaries),
 		hopRecord(src, []state.ComponentID{state.ComponentSystem}, recordKubeBinaries))
 }

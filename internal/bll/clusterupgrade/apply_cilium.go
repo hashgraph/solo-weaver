@@ -119,7 +119,7 @@ func ApplyCiliumHop(ctx context.Context, src LiveSources, locks *state.HeldLocks
 	written := []state.ComponentID{state.ComponentSystem, state.ComponentCluster}
 	patch := func(st *state.State) { recordSoftware(st, software.CiliumBinaryName, cli) }
 	logx.As().Info().Str("from", hop.From).Str("to", hop.To).Str("cli", cli).Msg("Applying the Cilium hop")
-	return runHop(ctx, src, run, inputs, ciliumHopWorkflow(hop.From, hop.To, cli), hopRecord(src, written, patch),
+	return runHop(ctx, src, run, hop, inputs, ciliumHopWorkflow(hop.From, hop.To, cli), hopRecord(src, written, patch),
 		cliAfterFailure(src, cli))
 }
 
