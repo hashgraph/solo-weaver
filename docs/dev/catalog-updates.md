@@ -43,7 +43,7 @@ It reads the files on disk and changes nothing. It fails on:
   including steps above the default minor.
 
 Add `-charts` to also check every chart version on every Kubernetes minor
-that allows it. This needs the network and takes about a minute:
+that allows it. This needs the network and takes about 30 seconds:
 
 ```bash
 task catalog:check -- -charts
@@ -78,7 +78,9 @@ validation fails on a newer minor: a real-cluster install still has to. A
 private OCI chart needs `task registry:login:ghcr` first.
 
 PR Checks runs `task catalog:check -- -charts` when `pkg/software/`, `pkg/helm/`,
-the upgrade planner, the charts hop, Alloy's values or the tool changes.
+the upgrade planner, the workflow steps (which hold the charts hop's values),
+Alloy's values or the tool changes. A swagger.json download is tried up to
+three times on a network error, a 429 or a 5xx.
 
 ## Finding a minor's chart minimums
 
