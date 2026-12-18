@@ -153,6 +153,18 @@ func TestTeardownSystemdService_WarnsWhenSystemdRefusesTheStopOfALoadedUnit(t *t
 	require.Equal(t, "Could not stop sw-test.service; disabled", completion)
 }
 
+// Running the refused stop again would be refused the same way, so the warning
+// points at why systemd refused it.
+func TestTeardownSystemdService_ARefusedStopPointsAtTheUnitStatus(t *testing.T) {
+	rejectingSystemd(t, "org.freedesktop.systemd1.OnlyByDependency", "StopUnit")
+
+	report, _ := runTeardown(t, context.Background())
+
+	warning := report.Metadata[models.ReportMetaWarning]
+	require.Contains(t, warning, "Check why systemd refused the stop: sudo systemctl status sw-test.service")
+	require.NotContains(t, warning, "Run: sudo systemctl stop")
+}
+
 func TestTeardownSystemdService_ARefusedDisableIsNotDisabled(t *testing.T) {
 	rejectingSystemd(t, "org.freedesktop.systemd1.UnitLinked", "DisableUnitFiles")
 

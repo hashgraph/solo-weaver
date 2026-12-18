@@ -203,8 +203,11 @@ func stopWarning(ctx context.Context, unit string, err error) string {
 		return ""
 	}
 	next := "Run: sudo systemctl stop " + unit
-	if ctx.Err() != nil {
+	switch {
+	case ctx.Err() != nil:
 		next = "Check for a job still queued: sudo systemctl list-jobs"
+	case os.IsRequestRejected(err):
+		next = "Check why systemd refused the stop: sudo systemctl status " + unit
 	}
 	return warningLine(unit+" was not stopped; teardown went on", err, next)
 }
