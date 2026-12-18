@@ -141,10 +141,10 @@ var (
 			// Daemon activation is part of the traffic-shaping bundle (mirroring
 			// install): when traffic shaping is enabled, ensure the daemon service is
 			// installed and running so the block-node traffic-shaper monitor written
-			// into daemon.yaml by the workflow actually runs. It is a no-op when the
-			// daemon is already up. Disabling leaves the daemon alone — the workflow's
-			// daemon-config step turns the block-node monitor off without uninstalling
-			// the shared service.
+			// into daemon.yaml by the workflow actually runs. When the daemon is
+			// already up, it only checks that the daemon runs block-node. Disabling
+			// leaves the daemon alone — the workflow's daemon-config step turns the
+			// block-node monitor off without uninstalling the shared service.
 			if trafficShapingEnabled {
 				// Resolve the daemon binary source now — only after the reconfigure
 				// workflow (including its "block node is not installed" precondition) has

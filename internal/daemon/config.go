@@ -248,6 +248,21 @@ func (c DaemonConfig) Validate() error {
 	return nil
 }
 
+// ExpectedComponents names the components NewFromConfig builds from c unless
+// it has to skip one it cannot build: consensus-node when it is enabled with
+// at least one monitor, block-node when it is enabled with the traffic shaper.
+// network is left out: the daemon always builds it, whatever c says.
+func (c DaemonConfig) ExpectedComponents() []string {
+	var names []string
+	if cn := c.Components.ConsensusNode; cn != nil && cn.Enabled && (cn.Monitors.Upgrade || cn.Monitors.Migration) {
+		names = append(names, ComponentNameConsensusNode)
+	}
+	if bn := c.Components.BlockNode; bn != nil && bn.Enabled && bn.Monitors.TrafficShaper {
+		names = append(names, ComponentNameBlockNode)
+	}
+	return names
+}
+
 // WriteDaemonConfig serialises cfg to YAML and writes it to path, creating any
 // missing parent directories. It stamps SchemaVersion = CurrentSchemaVersion
 // before writing. Callers should call cfg.Validate() before writing.

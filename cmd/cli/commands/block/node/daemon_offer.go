@@ -3,6 +3,7 @@
 package node
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 
@@ -23,6 +24,12 @@ import (
 // against systemd's active state to decide whether the daemon is already running.
 const daemonServiceName = "solo-provisioner-daemon"
 
+// Vars so tests can stand in for systemd and the daemon socket.
+var (
+	isDaemonRunning = pkgos.IsServiceRunning
+	daemonSockPath  = func() string { return models.Paths().DaemonSockPath }
+)
+
 // ensureBlockNodeDaemon closes the gap between installing a block node and
 // getting its traffic-shaper daemon running. Daemon activation is not a
 // separate decision from the operator: it is part of the traffic-shaping
@@ -31,29 +38,45 @@ const daemonServiceName = "solo-provisioner-daemon"
 // would otherwise have no ingress prioritization (the veth HTB is never
 // installed) and nothing reconciling the daemon-owned nft sets from statusz.
 //
-// This hook only handles the daemon-not-installed case: it installs and
-// provisions the daemon (RBAC + daemon-bn.kubeconfig + systemd unit) scoped to
-// this block node's namespace — no prompt, no flag. A daemon that is already
-// running needs nothing here: the calling workflow just wrote daemon.yaml and
-// restarted it (#1018). source picks where the daemon binary comes from (see
+// When the daemon is not running, it installs and provisions the daemon
+// (RBAC + daemon-bn.kubeconfig + systemd unit) scoped to this block node's
+// namespace — no prompt, no flag. When it is running, the calling workflow
+// has just written daemon.yaml and restarted it (#1018), so this only checks
+// that the daemon runs block-node: a daemon that could not build it keeps
+// running without it. Either way, nil means the daemon runs block-node.
+// source picks where the daemon binary comes from (see
 // resolveDaemonBinarySource).
 func ensureBlockNodeDaemon(cmd *cobra.Command, namespace string, source workflowsteps.DaemonBinarySource) error {
 	ctx := cmd.Context()
 
-	// A running daemon was already restarted by the workflow, so there is
-	// nothing to do here. A systemd/DBus error is non-fatal — treat the daemon
-	// as not running — but log it so an operator can tell a genuine "not
-	// installed" from a failed state query.
-	running, err := pkgos.IsServiceRunning(ctx, daemonServiceName)
+	// A running daemon was already restarted by the workflow, so it only needs
+	// checking. A systemd/DBus error is non-fatal — treat the daemon as not
+	// running — but log it so an operator can tell a genuine "not installed"
+	// from a failed state query.
+	running, err := isDaemonRunning(ctx, daemonServiceName)
 	if err != nil {
 		logx.As().Warn().Err(err).Msg(
 			"could not determine solo-provisioner-daemon service state; treating it as not running")
 	}
 	if running {
-		return nil
+		return checkRunningBlockNodeDaemon(ctx)
 	}
 
 	return provisionBlockNodeDaemon(cmd, namespace, source)
+}
+
+// checkRunningBlockNodeDaemon fails unless the running daemon reports
+// block-node. It reads /status itself rather than running the check step:
+// another component's problems (a consensus-node probe error, say) are not
+// block-node's to fail on, and a step run as a workflow would save a second
+// report over the calling command's, which is named to the same second. It
+// fails when /status cannot be read, since a running daemon should answer.
+func checkRunningBlockNodeDaemon(ctx context.Context) error {
+	status := workflowsteps.FetchDaemonStatusAfterRestart(ctx, daemonSockPath(), true)
+	if status == nil {
+		return workflowsteps.DaemonStatusUnreadableError()
+	}
+	return workflowsteps.MissingDaemonComponentsError(status, []string{daemon.ComponentNameBlockNode}, nil)
 }
 
 // envDaemonBin is the environment-variable equivalent of --daemon-bin, for dev
@@ -80,8 +103,8 @@ func resolveDaemonBinarySource(cmd *cobra.Command) (workflowsteps.DaemonBinarySo
 		return source, nil
 	}
 
-	// ensureBlockNodeDaemon returns early when the service is up, so any source
-	// resolved here would be discarded. Don't fail for the want of one.
+	// ensureBlockNodeDaemon only checks the service when it is up, so any
+	// source resolved here would be discarded. Don't fail for the want of one.
 	if running, err := pkgos.IsServiceRunning(cmd.Context(), daemonServiceName); err == nil && running {
 		return source, nil
 	}

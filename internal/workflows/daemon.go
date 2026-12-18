@@ -150,6 +150,8 @@ func daemonExtraReadWritePaths(cfg daemon.DaemonConfig) []string {
 //  6. Write per-component kubeconfigs                 (any K8s-dependent component)
 //  7. Install + enable + start systemd service unit   (always)
 //  8. Add invoking operator (SUDO_USER) to weaver group (always)
+//  9. Check the daemon answers and runs every component
+//     in cfg.ExpectedComponents()                     (always)
 //
 // The caller is responsible for ensuring daemon.yaml exists at
 // paths.DaemonConfigPath before calling this function.
@@ -184,7 +186,7 @@ func NewDaemonServiceInstallWorkflow(cfg daemon.DaemonConfig, daemonSrc steps.Da
 		steps.InstallDaemonServiceStep(paths, daemonExtraReadWritePaths(cfg)),
 		//steps.AddOperatorToWeaverGroupStep(),
 		steps.CheckDaemonServiceStep(paths, paths.DaemonSockPath),
-		steps.CheckDaemonComponentPrerequisitesStep(paths.DaemonSockPath),
+		steps.RequireDaemonComponentsStep(paths.DaemonSockPath, cfg.ExpectedComponents()...),
 	)
 
 	return automa.NewWorkflowBuilder().WithId("daemon-service-install-workflow").Steps(wfSteps...), nil
