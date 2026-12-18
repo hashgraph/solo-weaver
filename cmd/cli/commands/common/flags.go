@@ -703,6 +703,11 @@ func DetectShortNameCollisions(root *cobra.Command) bool {
 			if _, isPersistent := persistentNames[f.Name]; isPersistent {
 				return
 			}
+			// After a parse, cobra has merged the ancestors' persistent flags into
+			// cmd.Flags() too; they are inherited, not this command's own.
+			if isAncestorPersistentFlag(cmd, f) {
+				return
+			}
 			key := cmd.Name() + ":" + f.Name
 			if existing, ok := own[f.Shorthand]; ok {
 				// two flags on same command share a shorthand
@@ -750,4 +755,15 @@ func DetectShortNameCollisions(root *cobra.Command) bool {
 
 	walk(root, map[string]string{})
 	return found
+}
+
+// isAncestorPersistentFlag reports whether f is the same flag as one an ancestor of
+// cmd declares as persistent. A child flag of the same name is a different flag.
+func isAncestorPersistentFlag(cmd *cobra.Command, f *pflag.Flag) bool {
+	for p := cmd.Parent(); p != nil; p = p.Parent() {
+		if p.PersistentFlags().Lookup(f.Name) == f {
+			return true
+		}
+	}
+	return false
 }

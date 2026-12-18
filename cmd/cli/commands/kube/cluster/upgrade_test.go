@@ -16,6 +16,8 @@ import (
 
 	"github.com/hashgraph/solo-weaver/cmd/cli/commands/common"
 	"github.com/hashgraph/solo-weaver/internal/bll/clusterupgrade"
+	"github.com/hashgraph/solo-weaver/internal/ui"
+	"github.com/hashgraph/solo-weaver/internal/ui/prompt"
 	"github.com/hashgraph/solo-weaver/pkg/reasons"
 )
 
@@ -263,6 +265,55 @@ func TestUpgrade_ApplyJSONEndsWithTheResult(t *testing.T) {
 	assert.Equal(t, "upgrade", got.Type)
 	assert.Equal(t, clusterupgrade.OutcomeApplied, got.Outcome)
 	assert.Len(t, got.Applied, 1)
+}
+
+// jsonRun sets up a --output json run as root does (ui.NonInteractive on), with
+// stdin a terminal or not.
+func jsonRun(t *testing.T, terminal bool) {
+	t.Helper()
+	origNI, origTerm := ui.NonInteractive, prompt.StdinIsTerminal
+	t.Cleanup(func() { ui.NonInteractive, prompt.StdinIsTerminal = origNI, origTerm })
+	common.OutputFormat = "json"
+	ui.NonInteractive = true
+	prompt.StdinIsTerminal = func() bool { return terminal }
+}
+
+func TestUpgrade_JSONOnATerminalWithoutForceIsRefused(t *testing.T) {
+	jsonRun(t, true)
+	orig := applyLive
+	t.Cleanup(func() { applyLive = orig })
+	applyLive = func(context.Context, clusterupgrade.ApplyOptions) (clusterupgrade.ApplyResult, error) {
+		t.Error("a refused run must not apply")
+		return clusterupgrade.ApplyResult{}, nil
+	}
+
+	_, err := execUpgrade(t, nil)
+
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "a run with --output json cannot ask for confirmation")
+}
+
+func TestUpgrade_JSONAppliesWithoutAskingWithForceOrNoTerminal(t *testing.T) {
+	for _, tt := range []struct {
+		name     string
+		terminal bool
+		args     []string
+	}{
+		{name: "terminal with --force", terminal: true, args: []string{"--force"}},
+		{name: "no terminal", terminal: false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			jsonRun(t, tt.terminal)
+			plan := v035Plan()
+			got := stubApply(t, clusterupgrade.ApplyResult{Outcome: clusterupgrade.OutcomeApplied, Target: plan.Target,
+				Applied: plan.Hops[:1], Remaining: plan.Hops[1:]}, nil)
+
+			_, err := execUpgrade(t, tt.args)
+
+			require.NoError(t, err)
+			assert.Nil(t, got.Confirm, "a JSON run does not ask")
+		})
+	}
 }
 
 // A Ctrl-C during a walk reaches the apply through the run's context, and the

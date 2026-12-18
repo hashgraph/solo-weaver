@@ -425,6 +425,36 @@ func TestDetectShortNameCollisions(t *testing.T) {
 	require.True(t, found)
 }
 
+// After a command runs, cobra has merged the root's persistent flags into the
+// child's flag set. They are inherited, not a collision.
+func TestDetectShortNameCollisions_NoCollisionAfterExecute(t *testing.T) {
+	root := &cobra.Command{Use: "root"}
+	child := &cobra.Command{Use: "child", RunE: func(*cobra.Command, []string) error { return nil }}
+	root.AddCommand(child)
+	var a, b string
+	FlagDefinition[string]{Name: "alpha", ShortName: "x"}.SetVarP(root, &a, false)
+	FlagDefinition[string]{Name: "beta", ShortName: "y"}.SetVar(child, &b, false)
+	root.SetArgs([]string{"child"})
+	require.NoError(t, root.Execute())
+
+	require.False(t, DetectShortNameCollisions(root))
+}
+
+// A child flag with the same name and shorthand as a root persistent flag is
+// still a collision after a run.
+func TestDetectShortNameCollisions_SameNameChildFlagAfterExecute(t *testing.T) {
+	root := &cobra.Command{Use: "root"}
+	child := &cobra.Command{Use: "child", RunE: func(*cobra.Command, []string) error { return nil }}
+	root.AddCommand(child)
+	var a, b string
+	FlagDefinition[string]{Name: "alpha", ShortName: "x"}.SetVarP(root, &a, false)
+	FlagDefinition[string]{Name: "alpha", ShortName: "x"}.SetVar(child, &b, false)
+	root.SetArgs([]string{"child"})
+	require.NoError(t, root.Execute())
+
+	require.True(t, DetectShortNameCollisions(root))
+}
+
 func TestDetectShortNameCollisions_PersistentOnNonRoot(t *testing.T) {
 	root := &cobra.Command{Use: "root"}
 	child := &cobra.Command{Use: "child"}

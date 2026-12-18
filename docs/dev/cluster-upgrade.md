@@ -429,8 +429,9 @@ only with `--experimental` or `SOLO_PROVISIONER_ENABLE_KUBE_CLUSTER_UPGRADE=1`.
 - **Output:** each hop's workflow, then the result: the hops applied, the outcome (`applied`, `walked`,
   `at-target`, `blocked`, `declined`, `stopped`, `interrupted`, `failed`), why the run stopped, and the
   next hop. With
-  `--output json` the last object has `"type": "upgrade"`. On a terminal, `--output json` needs `--force`,
-  since the question would mix into the JSON; a run without a terminal applies without asking.
+  `--output json` the last object has `"type": "upgrade"`. When stdin is a terminal, `--output json` needs
+  `--force`, even with `--non-interactive` or a piped stdout, because a JSON run does not ask. A run whose
+  stdin is not a terminal applies without asking.
 
 ### Stopping a run
 
