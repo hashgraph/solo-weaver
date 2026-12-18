@@ -81,7 +81,7 @@ func InstallDaemonBinaryStep(src DaemonBinarySource, paths models.WeaverPaths) *
 			// Refuse to replace a running daemon binary: the copy would succeed, but
 			// the running daemon would keep the old binary until it restarts.
 			// An unknown state is refused too: the daemon may be running.
-			running, err := pkgos.IsServiceRunning(ctx, daemonServiceName)
+			running, err := daemonServiceRunning(ctx, daemonServiceName)
 			if err != nil {
 				return automa.StepFailureReport(stp.Id(),
 					automa.WithError(errx.Decorate(
@@ -965,11 +965,11 @@ func CheckDaemonComponentPrerequisitesStep(sockPath string, expectComponents ...
 		})
 }
 
-// daemonRunningAfterRestart and daemonStatusRetryInterval are
-// fetchDaemonStatusAfterRestart's systemd query and retry interval; tests
-// replace them.
+// daemonServiceRunning is the systemd query of InstallDaemonBinaryStep and
+// fetchDaemonStatusAfterRestart, and daemonStatusRetryInterval the latter's
+// retry interval; tests replace them.
 var (
-	daemonRunningAfterRestart = pkgos.IsServiceRunning
+	daemonServiceRunning      = pkgos.IsServiceRunning
 	daemonStatusRetryInterval = time.Second
 )
 
@@ -984,7 +984,7 @@ func fetchDaemonStatusAfterRestart(ctx context.Context, sockPath string, retry b
 	if status != nil || !retry {
 		return status, nil
 	}
-	running, queryErr := daemonRunningAfterRestart(ctx, daemonServiceName)
+	running, queryErr := daemonServiceRunning(ctx, daemonServiceName)
 	if queryErr != nil {
 		logx.As().Warn().Err(queryErr).Msgf(
 			"could not determine %s service state; waiting for its status endpoint anyway", daemonServiceName)

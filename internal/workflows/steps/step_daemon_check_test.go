@@ -48,13 +48,13 @@ func serveDaemonStatusAt(t *testing.T, sockPath string, status daemon.StatusResp
 	t.Cleanup(func() { _ = srv.Close() })
 }
 
-// daemonQueryReturns makes the step's systemd query after a failed first fetch
-// call query instead, and shortens the retry interval.
+// daemonQueryReturns makes the daemon state query (daemonServiceRunning) call
+// query instead, and shortens the status retry interval.
 func daemonQueryReturns(t *testing.T, query func(context.Context, string) (bool, error)) {
 	t.Helper()
-	origQuery, origInterval := daemonRunningAfterRestart, daemonStatusRetryInterval
-	t.Cleanup(func() { daemonRunningAfterRestart, daemonStatusRetryInterval = origQuery, origInterval })
-	daemonRunningAfterRestart = query
+	origQuery, origInterval := daemonServiceRunning, daemonStatusRetryInterval
+	t.Cleanup(func() { daemonServiceRunning, daemonStatusRetryInterval = origQuery, origInterval })
+	daemonServiceRunning = query
 	daemonStatusRetryInterval = 10 * time.Millisecond
 }
 
