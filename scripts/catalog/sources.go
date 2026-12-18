@@ -22,9 +22,11 @@ import (
 )
 
 const (
-	swaggerURL     = "https://raw.githubusercontent.com/kubernetes/kubernetes/v%s/api/openapi-spec/swagger.json"
-	swaggerTimeout = 2 * time.Minute
-	swaggerMaxSize = 64 << 20
+	swaggerURL      = "https://raw.githubusercontent.com/kubernetes/kubernetes/v%s/api/openapi-spec/swagger.json"
+	swaggerTimeout  = 2 * time.Minute
+	swaggerMaxSize  = 64 << 20
+	swaggerAttempts = 3
+	swaggerBackoff  = 2 * time.Second
 )
 
 // newChartSource returns the network-backed chart source. Helm's config, cache
@@ -90,24 +92,55 @@ func fetchSwagger(kubeVersion string) ([]byte, error) {
 	if _, err := semver.NewSemver(kubeVersion); err != nil {
 		return nil, errorx.IllegalArgument.Wrap(err, "kube version %q", kubeVersion)
 	}
+	return getWithRetry(fmt.Sprintf(swaggerURL, kubeVersion), swaggerAttempts, swaggerBackoff)
+}
+
+// getWithRetry GETs url up to attempts times, waiting backoff times the
+// attempt number between tries. Only a transport error, a 429 or a 5xx is
+// tried again.
+func getWithRetry(url string, attempts int, backoff time.Duration) ([]byte, error) {
+	if attempts < 1 || backoff < 0 {
+		return nil, errorx.IllegalArgument.New("attempts %d must be at least 1 and backoff %s not negative", attempts, backoff)
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), swaggerTimeout)
 	defer cancel()
-	url := fmt.Sprintf(swaggerURL, kubeVersion)
+	var err error
+	for i := range attempts {
+		if i > 0 {
+			select {
+			case <-ctx.Done():
+				return nil, err
+			case <-time.After(backoff * time.Duration(i)):
+			}
+		}
+		var raw []byte
+		var retry bool
+		raw, retry, err = getOnce(ctx, url)
+		if err == nil || !retry {
+			return raw, err
+		}
+	}
+	return nil, err
+}
+
+// getOnce GETs url and reports whether a failure is worth trying again.
+func getOnce(ctx context.Context, url string) ([]byte, bool, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
-		return nil, errorx.IllegalArgument.Wrap(err, "request %s", url)
+		return nil, false, errorx.IllegalArgument.Wrap(err, "request %s", url)
 	}
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
-		return nil, errorx.ExternalError.Wrap(err, "get %s", url)
+		return nil, true, errorx.ExternalError.Wrap(err, "get %s", url)
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return nil, errorx.ExternalError.New("get %s: %s", url, resp.Status)
+		retry := resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= http.StatusInternalServerError
+		return nil, retry, errorx.ExternalError.New("get %s: %s", url, resp.Status)
 	}
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, swaggerMaxSize))
 	if err != nil {
-		return nil, errorx.ExternalError.Wrap(err, "read %s", url)
+		return nil, true, errorx.ExternalError.Wrap(err, "read %s", url)
 	}
-	return raw, nil
+	return raw, false, nil
 }
