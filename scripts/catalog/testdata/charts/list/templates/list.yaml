@@ -1,0 +1,13 @@
+# SPDX-License-Identifier: Apache-2.0
+
+apiVersion: v1
+kind: List
+items:
+  - apiVersion: v1
+    kind: ConfigMap
+    metadata:
+      name: {{ .Release.Name }}
+  - apiVersion: extensions/v1beta1
+    kind: Ingress
+    metadata:
+      name: {{ .Release.Name }}

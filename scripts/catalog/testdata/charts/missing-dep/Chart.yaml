@@ -1,0 +1,8 @@
+# SPDX-License-Identifier: Apache-2.0
+
+apiVersion: v2
+name: missing-dep
+version: 0.0.1
+dependencies:
+  - name: sub
+    version: 1.0.0
