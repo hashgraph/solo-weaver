@@ -276,7 +276,7 @@ func FlagNonInteractive() FlagDefinition[bool] {
 	return FlagDefinition[bool]{
 		Name:        "non-interactive",
 		ShortName:   "",
-		Description: "Disable TUI and output raw logs (for CI/pipelines)",
+		Description: "Disable TUI, output raw logs and skip confirmation questions (for CI/pipelines)",
 		Default:     false,
 	}
 }

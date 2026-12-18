@@ -207,7 +207,7 @@ Full error stacktrace, error diagnostics panel, and resolution.
 | Flag | Short | Default | Description |
 |------|-------|---------|-------------|
 | `--verbose` | `-V` | `0` | Show expanded step-by-step output |
-| `--non-interactive` | | `false` | Disable TUI and output raw logs (for CI/pipelines) |
+| `--non-interactive` | | `false` | Disable TUI, output raw logs and skip confirmation questions (for CI/pipelines) |
 
 `--verbose` is a persistent flag on the root command, applies to all subcommands.
 Non-TTY environments (pipes, CI) automatically bypass the TUI via `IsUnformatted()`.
