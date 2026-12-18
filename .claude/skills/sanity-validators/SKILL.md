@@ -40,6 +40,7 @@ trusted-but-messy inputs (e.g. deriving a filename from a label).
 | `SanitizeModuleName` | `[A-Za-z0-9_-]` (today, same as identifier) | Linux kernel module names. Standalone so future tightening (drop `-`, since kernel modules use `_`) can land without touching identifier or filename callers. |
 | `SanitizePath` | path semantics | File-system paths. Cleans, makes absolute, rejects `..` segments and shell metacharacters. |
 | `Alphanumeric` | `[A-Za-z0-9]` | Pure transformer (`string` return only, no error). For display-string normalisation, not security validation. |
+| `RedactSecrets` | masks secrets, keeps the rest | Pure transformer (`string` return only, no error). For text quoted to an operator (a command line, a command's output in an error): PEM blocks, bootstrap tokens, certificate keys, URL passwords, bearer tokens, kubeconfig key data, and values named password/secret/token/API key (quoted, escaped or bare). Masking its result again changes nothing. Not a validator: it never rejects. |
 
 All sanitizers return `ErrInvalidName` when filtering leaves nothing.
 
@@ -78,6 +79,7 @@ Match by what the string represents in the real world, not by what it looks like
 - **Filesystem path from a user** → `SanitizePath` (when you'll use the cleaned form) or `ValidateInputFile` (when you need the file to exist and be in an allowed root)
 - **Derived filename from an internal label** → `SanitizeFilename`
 - **Display-only string normalisation** → `Alphanumeric`
+- **Text that may carry secrets, shown in an error, a report or a log** → `RedactSecrets`
 - **Nothing on this list matches** → do **not** repurpose a near-fit; add a new validator scoped to the actual domain.
 
 ---

@@ -5,6 +5,7 @@ package steps
 import (
 	"context"
 	"errors"
+	"fmt"
 	"maps"
 	"reflect"
 	"strings"
@@ -91,11 +92,11 @@ func newFakeNode(t *testing.T, kubeVersion, crio, to string) *fakeNode {
 	origQueue, origState, origHostname := queueStart, serviceActiveState, hostname
 	origCrioTimeout, origCordonTimeout, origProgress := kubeCrioStartTimeout, kubeRecoverCordonTimeout, kubeProgressInterval
 	origQuick := kubeRecoverQuickTimeout
-	origIdentify, origScript, origVerify, origProc := identifyInstalledVersions, runHopScript, verifyExecutables, procDir
+	origIdentify, origScript, origVerify, origProc := identifyInstalledVersions, runHopCommand, verifyExecutables, procDir
 	t.Cleanup(func() {
 		readKubeHealth, setNodeCordon, stopService, startService, restartService, daemonReload = origHealth, origCordon, origStop, origStart, origRestart, origReload
 		moveCrioAside, installRegistries, kubePollInterval, kubeHealthTimeout, kubeHopInstallers, containerRegistryOf = origAside, origRegistries, origPoll, origTimeout, origInstallers, origRegistry
-		identifyInstalledVersions, runHopScript, verifyExecutables, procDir = origIdentify, origScript, origVerify, origProc
+		identifyInstalledVersions, runHopCommand, verifyExecutables, procDir = origIdentify, origScript, origVerify, origProc
 		kubeStartTimeout = origStartTimeout
 		queueStart, serviceActiveState, hostname = origQueue, origState, origHostname
 		kubeCrioStartTimeout, kubeRecoverCordonTimeout, kubeProgressInterval = origCrioTimeout, origCordonTimeout, origProgress
@@ -176,15 +177,18 @@ func newFakeNode(t *testing.T, kubeVersion, crio, to string) *fakeNode {
 	identifyInstalledVersions = func(name string) ([]string, error) { return []string{f.binaries[name]}, nil }
 	verifyExecutables = func(string) error { return nil }
 	procDir = t.TempDir()
-	runHopScript = func(scripts []string, _ string) (string, error) {
-		if err := f.event("run " + strings.Join(scripts, "; ")); err != nil {
-			return "", err
+	runHopCommand = func(script, output string) error {
+		if output != hopOutputPath(kubeadmUpgradeOutput) {
+			return fmt.Errorf("output to %s", output)
+		}
+		if err := f.event("run " + script); err != nil {
+			return automa.StepExecutionError.Wrap(err, "command failed")
 		}
 		f.health.APIServer = f.to
 		for _, c := range controlPlaneComponents {
 			f.health.ControlPlane[c] = staticPod{Version: f.to, Ready: true}
 		}
-		return "", nil
+		return nil
 	}
 
 	ctrl := gomock.NewController(t)
@@ -370,8 +374,26 @@ func TestKubernetesHop_FailedApplyStopsBeforeTheNode(t *testing.T) {
 	require.Len(t, reports, 4)
 	assert.Equal(t, automa.StatusFailed, reports[3].Status)
 	assert.Contains(t, reports[3].Error.Error(), "kubeadm upgrade apply 1.34.13 failed")
+	hints, _ := errx.Hints(reports[3].Error)
+	assert.Contains(t, strings.Join(hints, "\n"), hopOutputPath(kubeadmUpgradeOutput))
 	assert.NotContains(t, f.events, "cordon node1")
 	assert.NotContains(t, f.events, "stop kubelet")
+}
+
+func TestKubernetesHop_ApplyWithNoOutputFileDidNotRun(t *testing.T) {
+	f := newFakeNode(t, "1.33.13", "1.33.13", "1.34.13")
+	runHopCommand = func(string, string) error {
+		return errorx.ExternalError.New("could not create the directory for the output")
+	}
+
+	reports := kubeHopRun(t, "1.33.13", "1.34.13", "1.34.15")
+
+	require.Len(t, reports, 4)
+	assert.Equal(t, automa.StatusFailed, reports[3].Status)
+	assert.NotContains(t, reports[3].Error.Error(), "kubeadm upgrade apply 1.34.13 failed")
+	hints, _ := errx.Hints(reports[3].Error)
+	assert.Contains(t, strings.Join(hints, "\n"), "The command did not run")
+	assert.NotContains(t, f.events, "cordon node1")
 }
 
 // A failed cri-o install puts the previous release back, so recovery can
@@ -932,7 +954,7 @@ func TestKubernetesHop_RefusesWhileAnUpgradeCommandRuns(t *testing.T) {
 		args []string
 		want string
 	}{
-		{"kubeadm", []string{"sudo", "/opt/solo/weaver/sandbox/bin/kubeadm", "upgrade", "apply", "v1.34.13"}, "'kubeadm upgrade' is still running as pid 4242"},
+		{"kubeadm", []string{"sudo", "/opt/solo/weaver/sandbox/bin/kubeadm", "upgrade", "apply", "v1.34.13"}, "'kubeadm upgrade apply' is still running as pid 4242"},
 		{"cilium", []string{"/opt/solo/weaver/sandbox/bin/cilium", "upgrade", "--version", "1.20.2"}, "'cilium upgrade' is still running as pid 4242"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -951,5 +973,5 @@ func TestKubernetesHop_RefusesWhileAnUpgradeCommandRuns(t *testing.T) {
 }
 
 func TestKubernetesHop_AppliesInItsOwnSession(t *testing.T) {
-	assert.Equal(t, reflect.ValueOf(runInOwnSession).Pointer(), reflect.ValueOf(runHopScript).Pointer())
+	assert.Equal(t, reflect.ValueOf(runInOwnSession).Pointer(), reflect.ValueOf(runHopCommand).Pointer())
 }

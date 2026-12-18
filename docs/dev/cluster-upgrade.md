@@ -453,8 +453,15 @@ A run that applies hops handles Ctrl-C and signals itself. `--plan` and `--dry-r
 - **The locks** are flocks, so the kernel frees them when the CLI exits, however it exits.
 - **Child processes.** `kubeadm upgrade apply` and `cilium upgrade` are the only commands a hop runs, and
   they run in a session of their own. A Ctrl-C on the terminal signals only the CLI, with or without the
-  TUI. Nothing stops them when the CLI exits, so the Kubernetes and Cilium hops first refuse while a
-  `kubeadm upgrade` or `cilium upgrade` still runs, and name its pid.
+  TUI. Their output goes straight to a file in the logs dir, `kubeadm-upgrade-apply.log` or
+  `cilium-upgrade.log`, not to a pipe the CLI reads, so they do not die at their next write when the CLI
+  exits. Nothing stops them then, so the Kubernetes and Cilium hops first refuse while a
+  `kubeadm upgrade apply`, `kubeadm upgrade node` or `cilium upgrade` still runs, and name its pid and
+  the file to follow. `kubeadm upgrade plan` and `diff` only read, so they are not refused. Each run
+  overwrites its file; the refusal keeps a second run off a file that such a command still writes.
+- **A failed hop command.** The error quotes the command and the last 20 lines of its output (at most
+  4 KiB, since the action history keeps the error), with secrets masked by `sanity.RedactSecrets`. The
+  file, readable by root only, has all of it.
 - **A kill the CLI cannot catch** (`kill -9`, power loss) leaves what the hop had done. The next run plans
   from the live cluster: a resume hop finishes a Kubernetes hop, including its cordon. When cri-o or the
   kubelet is stopped, the plan is blocked with the command to start them.
