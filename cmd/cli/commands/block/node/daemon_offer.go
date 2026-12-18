@@ -76,7 +76,7 @@ func checkRunningBlockNodeDaemon(ctx context.Context) error {
 	if status == nil {
 		return workflowsteps.DaemonStatusUnreadableError()
 	}
-	return workflowsteps.MissingDaemonComponentsError(status, []string{daemon.ComponentNameBlockNode})
+	return workflowsteps.MissingDaemonComponentsError(status, []string{daemon.ComponentNameBlockNode}, nil)
 }
 
 // envDaemonBin is the environment-variable equivalent of --daemon-bin, for dev

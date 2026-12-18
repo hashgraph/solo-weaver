@@ -10,6 +10,8 @@ import (
 	"net"
 	"net/http"
 	"path/filepath"
+	"slices"
+	"strings"
 	"testing"
 
 	"github.com/automa-saga/automa"
@@ -43,17 +45,9 @@ func serveDaemonStatus(t *testing.T, status daemon.StatusResponse) string {
 
 func runCheckStep(t *testing.T, sockPath string, expect ...string) *automa.Report {
 	t.Helper()
-	step, err := CheckDaemonComponentPrerequisitesStep(sockPath, expect...).Build()
+	step, err := RequireDaemonComponentsStep(sockPath, expect...).Build()
 	require.NoError(t, err)
 	return step.Execute(context.Background())
-}
-
-func TestCheckDaemonComponentPrerequisitesStep_SocketUnreachableSkips(t *testing.T) {
-	// No server behind the path — the fresh-install case, where the daemon is
-	// provisioned only after the workflow.
-	report := runCheckStep(t, filepath.Join(t.TempDir(), "absent.sock"), daemon.ComponentNameBlockNode)
-	require.NoError(t, report.Error)
-	assert.Equal(t, automa.StatusSkipped, report.Status)
 }
 
 func TestRequireDaemonComponentsStep_SocketUnreachableFails(t *testing.T) {
@@ -71,18 +65,7 @@ func TestRequireDaemonComponentsStep_SocketUnreachableFails(t *testing.T) {
 	assert.Equal(t, reasons.ServiceOperationFailed, reason)
 }
 
-func TestRequireDaemonComponentsStep_ExpectedComponentMissingFails(t *testing.T) {
-	sockPath := serveDaemonStatus(t, daemon.StatusResponse{Components: map[string]daemon.ComponentStatus{}})
-	step, err := RequireDaemonComponentsStep(sockPath, daemon.ComponentNameBlockNode).Build()
-	require.NoError(t, err)
-
-	report := step.Execute(context.Background())
-
-	require.Error(t, report.Error)
-	assert.Contains(t, report.Error.Error(), "daemon is running without expected component(s): block-node")
-}
-
-func TestCheckDaemonComponentPrerequisitesStep_ExpectedComponentPresent(t *testing.T) {
+func TestRequireDaemonComponentsStep_ExpectedComponentPresent(t *testing.T) {
 	sockPath := serveDaemonStatus(t, daemon.StatusResponse{
 		Components: map[string]daemon.ComponentStatus{
 			daemon.ComponentNameBlockNode: {Monitors: map[string]daemonkit.MonitorState{
@@ -96,7 +79,7 @@ func TestCheckDaemonComponentPrerequisitesStep_ExpectedComponentPresent(t *testi
 	assert.Equal(t, automa.StatusSuccess, report.Status)
 }
 
-func TestCheckDaemonComponentPrerequisitesStep_ExpectedComponentMissingFails(t *testing.T) {
+func TestRequireDaemonComponentsStep_ExpectedComponentMissingFails(t *testing.T) {
 	// Daemon reachable but it built no components — e.g. its kubeconfig file
 	// is missing.
 	sockPath := serveDaemonStatus(t, daemon.StatusResponse{
@@ -130,7 +113,7 @@ func TestCheckDaemonComponentPrerequisitesStep_ExpectedComponentMissingFails(t *
 	}, hints)
 }
 
-func TestCheckDaemonComponentPrerequisitesStep_HintsNameEveryMissingComponent(t *testing.T) {
+func TestRequireDaemonComponentsStep_HintsNameEveryMissingComponent(t *testing.T) {
 	// consensus-node is skipped too when its kubeconfig parses but its
 	// client cannot be built (certificate data that does not decode, say).
 	sockPath := serveDaemonStatus(t, daemon.StatusResponse{
@@ -155,7 +138,7 @@ func TestCheckDaemonComponentPrerequisitesStep_HintsNameEveryMissingComponent(t 
 		"sudo solo-provisioner daemon service install", hints[4])
 }
 
-func TestCheckDaemonComponentPrerequisitesStep_NoExpectationsTolerateEmpty(t *testing.T) {
+func TestRequireDaemonComponentsStep_NoExpectationsTolerateEmpty(t *testing.T) {
 	// Without expectations an empty component set is fine — the existing
 	// contract of NewDaemonServiceInstallWorkflow and `daemon service check`.
 	sockPath := serveDaemonStatus(t, daemon.StatusResponse{
@@ -167,7 +150,7 @@ func TestCheckDaemonComponentPrerequisitesStep_NoExpectationsTolerateEmpty(t *te
 	assert.Equal(t, automa.StatusSuccess, report.Status)
 }
 
-func TestCheckDaemonComponentPrerequisitesStep_DegradedMonitorFails(t *testing.T) {
+func TestRequireDaemonComponentsStep_DegradedMonitorFails(t *testing.T) {
 	sockPath := serveDaemonStatus(t, daemon.StatusResponse{
 		Components: map[string]daemon.ComponentStatus{
 			daemon.ComponentNameBlockNode: {Monitors: map[string]daemonkit.MonitorState{
@@ -190,7 +173,7 @@ func TestCheckDaemonComponentPrerequisitesStep_DegradedMonitorFails(t *testing.T
 	}, hints)
 }
 
-func TestCheckDaemonComponentPrerequisitesStep_MissingComponentNamedAlongsideProbeError(t *testing.T) {
+func TestRequireDaemonComponentsStep_MissingComponentNamedAlongsideProbeError(t *testing.T) {
 	// A shared host: consensus-node has an unmet prerequisite and the daemon
 	// skipped block-node. Both must be in the one error the operator sees.
 	sockPath := serveDaemonStatus(t, daemon.StatusResponse{
@@ -223,6 +206,30 @@ func TestCheckDaemonComponentPrerequisitesStep_MissingComponentNamedAlongsidePro
 	assert.Equal(t, "Then confirm: sudo solo-provisioner daemon service check", hints[6])
 }
 
+// The other components' problems sit right before the re-provision hint,
+// wherever that hint is in the list: re-provisioning first would fail on them.
+func TestRequireDaemonComponentsStep_OtherProblemsComeRightBeforeReprovision(t *testing.T) {
+	sockPath := serveDaemonStatus(t, daemon.StatusResponse{
+		Components: map[string]daemon.ComponentStatus{
+			daemon.ComponentNameConsensusNode: {},
+		},
+		ProbeErrors: map[string]daemonkit.StatusError{
+			daemon.ComponentNameConsensusNode: {Reason: "UpgradeDirNotWritable", Message: "upgrade dir is not writable"},
+		},
+	})
+
+	report := runCheckStep(t, sockPath, daemon.ComponentNameConsensusNode, daemon.ComponentNameBlockNode)
+	require.Error(t, report.Error)
+
+	hints, _ := errx.Hints(report.Error)
+	reprovision := slices.IndexFunc(hints, func(h string) bool { return strings.HasPrefix(h, "Then re-provision ") })
+	require.Positive(t, reprovision, "hints %q", hints)
+	assert.True(t, strings.HasPrefix(hints[reprovision-1], "Before re-provisioning, fix: "), "hints %q", hints)
+	for _, h := range hints[reprovision:] {
+		assert.False(t, strings.HasPrefix(h, "Before re-provisioning, fix: "), "hints %q", hints)
+	}
+}
+
 func TestMissingDaemonComponentsError(t *testing.T) {
 	withBN := &daemon.StatusResponse{Components: map[string]daemon.ComponentStatus{
 		daemon.ComponentNameNetwork:   {},
@@ -232,10 +239,10 @@ func TestMissingDaemonComponentsError(t *testing.T) {
 		daemon.ComponentNameNetwork: {},
 	}}
 
-	assert.NoError(t, MissingDaemonComponentsError(withBN, []string{daemon.ComponentNameBlockNode}))
-	assert.NoError(t, MissingDaemonComponentsError(networkOnly, nil))
+	assert.NoError(t, MissingDaemonComponentsError(withBN, []string{daemon.ComponentNameBlockNode}, nil))
+	assert.NoError(t, MissingDaemonComponentsError(networkOnly, nil, nil))
 
-	err := MissingDaemonComponentsError(networkOnly, []string{daemon.ComponentNameConsensusNode, daemon.ComponentNameBlockNode})
+	err := MissingDaemonComponentsError(networkOnly, []string{daemon.ComponentNameConsensusNode, daemon.ComponentNameBlockNode}, nil)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "daemon is running without expected component(s): consensus-node, block-node")
 	reason, _ := errx.ReasonOf(err)

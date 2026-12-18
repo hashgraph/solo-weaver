@@ -894,54 +894,29 @@ func FetchDaemonStatus(sockPath string) *daemon.StatusResponse {
 }
 
 // CheckDaemonComponentPrerequisitesStepId is the step ID for
-// CheckDaemonComponentPrerequisitesStep.
+// RequireDaemonComponentsStep.
 const CheckDaemonComponentPrerequisitesStepId = "check-daemon-component-prerequisites"
 
-// CheckDaemonComponentPrerequisitesStep wraps CheckDaemonComponentPrerequisites
-// as a workflow step so probe failures surface in the TUI. It skips when the
-// daemon socket is unreachable (fresh install — the daemon comes later) and
-// succeeds when nothing is wrong.
+// RequireDaemonComponentsStep checks a daemon that has just answered /health,
+// so probe failures surface in the TUI. It fails when /status cannot be read,
+// since what the daemon runs cannot be confirmed, and when any component
+// reports a probe error or a degraded monitor.
 //
-// expectComponents optionally names components that must appear in /status.
-// The daemon silently drops any component it cannot build at startup (e.g. a
-// missing kubeconfig file), which neither the probe-error nor degraded-monitor checks
+// expectComponents names components that must appear in /status. The daemon
+// silently drops any component it cannot build at startup (e.g. a missing
+// kubeconfig file), which neither the probe-error nor degraded-monitor checks
 // would notice — naming the component here turns that into a visible failure.
-func CheckDaemonComponentPrerequisitesStep(sockPath string, expectComponents ...string) *automa.StepBuilder {
-	return daemonComponentsStep(sockPath, false, expectComponents)
-}
-
-// RequireDaemonComponentsStep is CheckDaemonComponentPrerequisitesStep for a
-// daemon that has just answered /health: an unreadable /status fails the step
-// instead of skipping it, since what the daemon runs cannot be confirmed.
 func RequireDaemonComponentsStep(sockPath string, expectComponents ...string) *automa.StepBuilder {
-	return daemonComponentsStep(sockPath, true, expectComponents)
-}
-
-func daemonComponentsStep(sockPath string, requireStatus bool, expectComponents []string) *automa.StepBuilder {
 	return automa.NewStepBuilder().WithId(CheckDaemonComponentPrerequisitesStepId).
 		WithExecute(func(ctx context.Context, stp automa.Step) *automa.Report {
-			status := FetchDaemonStatusAfterRestart(ctx, sockPath, requireStatus || len(expectComponents) > 0)
+			status := FetchDaemonStatusAfterRestart(ctx, sockPath, true)
 			if status == nil {
-				if requireStatus {
-					return automa.StepFailureReport(stp.Id(), automa.WithError(DaemonStatusUnreadableError()))
-				}
-				return automa.SkippedReport(stp,
-					automa.WithDetail("daemon status endpoint unavailable; nothing to check"))
+				return automa.StepFailureReport(stp.Id(), automa.WithError(DaemonStatusUnreadableError()))
 			}
 			problems := componentProblemHints(status)
-			if err := MissingDaemonComponentsError(status, expectComponents); err != nil {
-				// A logged warning does not outlive a failed step in the TUI, so the
-				// other components' problems go in as hints, ahead of the last two
-				// (re-provision, confirm): re-provisioning first would fail on them.
-				if len(problems) > 0 {
-					hints, _ := errx.Hints(err)
-					tail := max(len(hints)-2, 0)
-					spliced := append([]string{}, hints[:tail]...)
-					for _, p := range problems {
-						spliced = append(spliced, "Before re-provisioning, fix: "+p)
-					}
-					err = errx.WithHints(err, append(spliced, hints[tail:]...)...)
-				}
+			// A logged warning does not outlive a failed step in the TUI, so the
+			// other components' problems go in as hints.
+			if err := MissingDaemonComponentsError(status, expectComponents, problems); err != nil {
 				return automa.StepFailureReport(stp.Id(), automa.WithError(err))
 			}
 			if len(problems) > 0 {
@@ -957,8 +932,10 @@ func daemonComponentsStep(sockPath string, requireStatus bool, expectComponents 
 
 // MissingDaemonComponentsError returns an error naming every component in
 // expect that status does not list, with hints on how to find and fix why the
-// daemon skipped it, or nil when none is missing.
-func MissingDaemonComponentsError(status *daemon.StatusResponse, expect []string) error {
+// daemon skipped it, or nil when none is missing. otherProblems, one line each
+// for the other components (see componentProblemHints), go in ahead of the
+// re-provision hint: re-provisioning first would fail on them.
+func MissingDaemonComponentsError(status *daemon.StatusResponse, expect, otherProblems []string) error {
 	var missing []string
 	for _, name := range expect {
 		if _, ok := status.Components[name]; !ok {
@@ -971,13 +948,14 @@ func MissingDaemonComponentsError(status *daemon.StatusResponse, expect []string
 	return errx.Decorate(
 		errorx.IllegalState.New("daemon is running without expected component(s): %s", strings.Join(missing, ", ")),
 		reasons.PreconditionNotMet,
-		missingComponentHints(models.Paths(), missing)...)
+		missingComponentHints(models.Paths(), missing, otherProblems)...)
 }
 
 // missingComponentHints tells the operator how to find and fix why the daemon
 // skipped the named components. The daemon skips a component only when it
 // cannot load its kubeconfig file; it does not contact the cluster to build it.
-func missingComponentHints(paths models.WeaverPaths, missing []string) []string {
+// otherProblems go in just before the re-provision hint.
+func missingComponentHints(paths models.WeaverPaths, missing, otherProblems []string) []string {
 	var keys, files []string
 	for _, name := range missing {
 		// A consensus-node kubeconfig that does not load at all stops the daemon
@@ -1011,10 +989,14 @@ func missingComponentHints(paths models.WeaverPaths, missing []string) []string 
 			"sudo ls -l "+fileList+" must show root:weaver and -rw-r-----; fix it with sudo chown root:weaver "+fileList+
 				" && sudo chmod 0640 "+fileList)
 	}
-	return append(hints,
+	hints = append(hints,
 		"If the journal has no such line, the daemon did not try to build "+them+": it is older than this CLI or still "+
 			"runs an older daemon.yaml. Compare "+filepath.Join(paths.BinDir, "solo-provisioner-daemon")+
-			" --version with solo-provisioner version",
+			" --version with solo-provisioner version")
+	for _, p := range otherProblems {
+		hints = append(hints, "Before re-provisioning, fix: "+p)
+	}
+	return append(hints,
 		"Then re-provision "+them+": sudo solo-provisioner daemon service stop && sudo solo-provisioner daemon service install",
 		"Then confirm: sudo solo-provisioner daemon service check",
 	)

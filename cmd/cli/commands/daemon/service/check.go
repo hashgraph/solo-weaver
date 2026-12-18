@@ -84,5 +84,5 @@ func expectedComponentsError(paths models.WeaverPaths, status *daemon.StatusResp
 	if status == nil {
 		return steps.DaemonStatusUnreadableError()
 	}
-	return steps.MissingDaemonComponentsError(status, cfg.ExpectedComponents())
+	return steps.MissingDaemonComponentsError(status, cfg.ExpectedComponents(), nil)
 }
