@@ -12,7 +12,6 @@ import (
 	"os/exec"
 	"path"
 	"path/filepath"
-	"regexp"
 	"slices"
 	"sort"
 	"strconv"
@@ -28,6 +27,7 @@ import (
 	"github.com/hashgraph/solo-weaver/pkg/config"
 	"github.com/hashgraph/solo-weaver/pkg/models"
 	"github.com/hashgraph/solo-weaver/pkg/reasons"
+	"github.com/hashgraph/solo-weaver/pkg/sanity"
 )
 
 // runHopCommand runs a hop's external command, such as kubeadm upgrade apply.
@@ -102,7 +102,7 @@ func runInOwnSession(script, outputFile string) error {
 	// The tail is read through f: the path can name another file by now.
 	tail, err := readTail(f, outputTailLines, outputTailBytes)
 	// The script is masked too: a later caller can pass a secret as a flag.
-	script = redactSecrets(script)
+	script = sanity.RedactSecrets(script)
 	if err != nil {
 		return automa.StepExecutionError.New("command failed: %s\nerror: %v\nits output is in %s, which could not be read: %v",
 			script, runErr, outputFile, err)
@@ -184,34 +184,11 @@ func readTail(f *os.File, lines, maxBytes int) (string, error) {
 	if len(buf) == 0 {
 		return "", nil
 	}
-	all := strings.Split(redactSecrets(string(buf)), "\n")
+	all := strings.Split(sanity.RedactSecrets(string(buf)), "\n")
 	if len(all) > lines {
 		all = all[len(all)-lines:]
 	}
 	return strings.Join(all, "\n"), nil
-}
-
-var (
-	pemBlock = regexp.MustCompile(`(?s)-----BEGIN [A-Z0-9 ]+-----.*?(-----END [A-Z0-9 ]+-----|\z)`)
-	// The tail can start inside a block, after its BEGIN line.
-	pemBlockEnd    = regexp.MustCompile(`(?s)\A.*?-----END [A-Z0-9 ]+-----`)
-	bootstrapToken = regexp.MustCompile(`\b[a-z0-9]{6}\.[a-z0-9]{16}\b`)
-	// Flags, log lines, YAML (certificateKey: <key>) and JSON.
-	certificateKey = regexp.MustCompile(`(?i)(certificate[-_ ]?key["']?\s*[:=]?\s*["']?)[0-9a-f]{64}\b`)
-	// kubeadm prints a certificate key alone on the line after its label,
-	// which the byte bound can cut off.
-	keyAloneOnALine = regexp.MustCompile(`(?m)^([ \t]*)[0-9a-f]{64}[ \t]*$`)
-)
-
-// redactSecrets masks the secrets kubeadm can print, should one appear in
-// output quoted into an error: PEM blocks, bootstrap tokens and certificate
-// keys.
-func redactSecrets(s string) string {
-	s = pemBlock.ReplaceAllString(s, "[redacted PEM block]")
-	s = pemBlockEnd.ReplaceAllString(s, "[redacted PEM block]")
-	s = bootstrapToken.ReplaceAllString(s, "[redacted token]")
-	s = certificateKey.ReplaceAllString(s, "${1}[redacted key]")
-	return keyAloneOnALine.ReplaceAllString(s, "${1}[redacted key]")
 }
 
 // hopCommandDidNotStart tells whether err from runHopCommand means the

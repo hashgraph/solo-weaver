@@ -455,8 +455,8 @@ A run that applies hops handles Ctrl-C and signals itself. `--plan` and `--dry-r
   `kubeadm upgrade apply`, `kubeadm upgrade node` or `cilium upgrade` still runs, and name its pid and
   the file to follow. `kubeadm upgrade plan` and `diff` only read, so they are not refused. Each run
   overwrites its file; the refusal keeps a second run off a file that such a command still writes.
-- **A failed hop command.** The error quotes the last 20 lines of its output (at most 4 KiB, since the
-  action history keeps the error), with bootstrap tokens, certificate keys and PEM blocks masked. The
+- **A failed hop command.** The error quotes the command and the last 20 lines of its output (at most
+  4 KiB, since the action history keeps the error), with secrets masked by `sanity.RedactSecrets`. The
   file, readable by root only, has all of it.
 - **A kill the CLI cannot catch** (`kill -9`, power loss) leaves what the hop had done. The next run plans
   from the live cluster: a resume hop finishes a Kubernetes hop, including its cordon. When cri-o or the

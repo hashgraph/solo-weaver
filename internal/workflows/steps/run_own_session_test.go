@@ -311,30 +311,6 @@ func TestReadTail(t *testing.T) {
 	assert.Error(t, err)
 }
 
-func TestRedactSecrets(t *testing.T) {
-	key := strings.Repeat("0123456789abcdef", 4)
-	for _, tc := range []struct{ name, in, want string }{
-		{"bootstrap token", "token: abcdef.0123456789abcdef", "token: [redacted token]"},
-		{"certificate key", "--certificate-key " + key, "--certificate-key [redacted key]"},
-		{"certificate key alone on a line", "[upload-certs] Using certificate key:\n" + key, "[upload-certs] Using certificate key:\n[redacted key]"},
-		{"certificate key in YAML", "  certificateKey: " + key, "  certificateKey: [redacted key]"},
-		{"certificate key in JSON", `{"certificateKey":"` + key + `"}`, `{"certificateKey":"[redacted key]"}`},
-		{"certificate key flag with =", "--certificate-key=" + key, "--certificate-key=[redacted key]"},
-		{"certificate key whose label is cut off", "  " + key + "\nnext", "  [redacted key]\nnext"},
-		{"64 hex chars inside a line kept", "container " + key + " exited", "container " + key + " exited"},
-		{"image digest kept", "image@sha256:" + key, "image@sha256:" + key},
-		{"container id kept", "cri-o://" + key, "cri-o://" + key},
-		{"PEM block", "a\n-----BEGIN RSA PRIVATE KEY-----\nMIIE\n-----END RSA PRIVATE KEY-----\nb", "a\n[redacted PEM block]\nb"},
-		{"PEM block cut by the tail", "a\n-----BEGIN CERTIFICATE-----\nMIIE", "a\n[redacted PEM block]"},
-		{"PEM block whose BEGIN is before the tail", "MIIE\nAbCd\n-----END PRIVATE KEY-----\nb", "[redacted PEM block]\nb"},
-		{"plain kubeadm output", "[upgrade/version] You have chosen to change the cluster version to \"v1.34.13\"", "[upgrade/version] You have chosen to change the cluster version to \"v1.34.13\""},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			assert.Equal(t, tc.want, redactSecrets(tc.in))
-		})
-	}
-}
-
 func readFile(t *testing.T, file string) string {
 	t.Helper()
 	b, err := os.ReadFile(file)
