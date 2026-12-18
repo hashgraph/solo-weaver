@@ -191,7 +191,7 @@ func TestResolveKeySecrets_BadAdminSecretFails(t *testing.T) {
 	genAndImport(t, client, 0, cnkeys.Selectors{})
 	for k, data := range client.data {
 		if strings.Contains(k, "node0-admin-pubkey-") {
-			data[cnkeys.FileAdminPublic] = []byte("not raw key bytes")
+			data[cnkeys.FileAdminPublic] = []byte("not a hex key")
 		}
 	}
 
