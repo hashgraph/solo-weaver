@@ -171,5 +171,6 @@ func ApplyChartsHop(ctx context.Context, src LiveSources, locks *state.HeldLocks
 		inputs[inputKubernetes] = hop.Kubernetes
 	}
 	logx.As().Info().Str("step", string(hop.Step)).Strs("charts", moves).Msg("Applying the charts hop")
-	return runHop(ctx, src, run, inputs, chartHopWorkflow(bumps), hopRecord(src, []state.ComponentID{state.ComponentCluster}, nil), nil)
+	write := hopRecord(src, []state.ComponentID{state.ComponentCluster}, nil)
+	return runHop(ctx, src, run, inputs, chartHopWorkflow(bumps), write, write)
 }

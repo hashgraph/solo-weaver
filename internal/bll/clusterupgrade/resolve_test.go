@@ -11,6 +11,7 @@ import (
 	"helm.sh/helm/v3/pkg/release"
 
 	"github.com/hashgraph/solo-weaver/internal/rsl"
+	"github.com/hashgraph/solo-weaver/pkg/software"
 )
 
 // fixtureMatrix mirrors the catalog: Cilium ranges from Cilium's docs and the
@@ -212,6 +213,21 @@ func TestResolve_StructuralBeforeLadder(t *testing.T) {
 		{Kind: KindStructural, Step: StepReplace, Component: "node-exporter", From: "4.5.19", To: "4.59.0"},
 		kubeHop(StepMinor, "1.35.10", "1.36.5"),
 	}, plan.Hops)
+}
+
+// A swap stopped after its uninstall plans before any charts hop, so no charts
+// hop records the cluster while the record still holds the legacy release.
+func TestResolve_StoppedSwapPlansBeforeAnyChartsHop(t *testing.T) {
+	shape := clusterShape("1.36.5", "1.20.2", withChart("metallb", "0.15.2"))
+	shape.Charts["node-exporter"] = rsl.ChartShape{Missing: true, Recorded: "4.5.19", RecordedIdentity: rsl.IdentityLegacy}
+
+	plan := resolve(t, shape, Options{})
+
+	require.NotEmpty(t, plan.Hops)
+	first := plan.Hops[0]
+	assert.Equal(t, KindStructural, first.Kind)
+	assert.Equal(t, StepReplace, first.Step)
+	assert.Equal(t, "node-exporter", first.Component)
 }
 
 func TestResolve_CoupledBumpForTheCurrentMinor(t *testing.T) {
@@ -523,4 +539,23 @@ func TestResolve_EveryWalkStaysSupported(t *testing.T) {
 		}
 	}
 	assert.Greater(t, walked, 20)
+}
+
+// The next upgrade finishes a stopped swap only from a record of the legacy
+// chart, and only for a chart a hop replaces.
+func TestResumesSwap(t *testing.T) {
+	for _, tc := range []struct {
+		chart    string
+		recorded rsl.Identity
+		want     bool
+	}{
+		{software.NodeExporterComponentName, rsl.IdentityLegacy, true},
+		{software.NodeExporterComponentName, rsl.IdentityCurrent, false},
+		{software.NodeExporterComponentName, rsl.IdentityUnknown, false},
+		{software.NodeExporterComponentName, "", false},
+		{software.ExternalSecretsComponentName, rsl.IdentityLegacy, false}, // migrated in place, not swapped
+		{"metallb", rsl.IdentityLegacy, false},
+	} {
+		assert.Equal(t, tc.want, ResumesSwap(tc.chart, tc.recorded), "%s recorded %q", tc.chart, tc.recorded)
+	}
 }

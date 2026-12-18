@@ -6,6 +6,7 @@ import (
 	"github.com/automa-saga/logx"
 	"github.com/hashgraph/solo-weaver/cmd/cli/commands/common"
 	"github.com/hashgraph/solo-weaver/internal/workflows"
+	"github.com/hashgraph/solo-weaver/pkg/models"
 	"github.com/spf13/cobra"
 )
 
@@ -27,7 +28,8 @@ var uninstallCmd = &cobra.Command{
 
 		wb := workflows.WithWorkflowExecutionMode(workflows.NewAlloyUninstallWorkflow(), opts)
 
-		if err := common.RunWorkflowBuilder(cmd.Context(), wb); err != nil {
+		intent := models.Intent{Action: models.ActionUninstall, Target: models.TargetAlloy}
+		if err := common.RunWorkflowRecordingCluster(cmd.Context(), wb, intent, nil); err != nil {
 			return err
 		}
 

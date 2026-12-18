@@ -8,6 +8,7 @@ import (
 
 	"github.com/hashgraph/solo-weaver/cmd/cli/commands/common"
 	"github.com/hashgraph/solo-weaver/internal/workflows"
+	"github.com/hashgraph/solo-weaver/pkg/models"
 )
 
 var uninstallCmd = &cobra.Command{
@@ -24,15 +25,15 @@ The command is idempotent: when the namespace holds no ESO, it exits cleanly wit
 a skip message. A different chart holding the "external-secrets" release name is
 left untouched, with a warning naming it.
 
-The uninstall refuses, before changing anything, while ExternalSecrets,
-ClusterExternalSecrets, GeneratorStates or PushSecrets with deletionPolicy Delete
-exist anywhere in the cluster. ESO puts a finalizer on each that only its
-controller clears, and the chart removes the controller and the CRDs together,
-so uninstalling over them would leave the CRDs stuck deleting. Delete them first
-(eso secret delete for ExternalSecrets). --force and --non-interactive do not
-skip this check. A release left failed, pending or uninstalling whose objects are
-all already being deleted is uninstalled anyway; recover with
-install --recover-partial-uninstall.
+The uninstall refuses, before changing anything in the cluster, while
+ExternalSecrets, ClusterExternalSecrets, GeneratorStates or PushSecrets with
+deletionPolicy Delete exist anywhere in the cluster. ESO puts a finalizer on
+each that only its controller clears, and the chart removes the controller and
+the CRDs together, so uninstalling over them would leave the CRDs stuck deleting.
+Delete them first (eso secret delete for ExternalSecrets). --force and
+--non-interactive do not skip this check. A release left failed, pending or
+uninstalling whose objects are all already being deleted is uninstalled anyway;
+recover with install --recover-partial-uninstall.
 
 When it runs, the uninstall removes ESO's cluster-scoped CRDs, which deletes every
 SecretStore and ClusterSecretStore in the cluster.
@@ -60,7 +61,9 @@ Examples:
 
 		wb := workflows.WithWorkflowExecutionMode(workflows.NewESOUninstallWorkflow(flagESONamespace), opts)
 
-		if err := common.RunWorkflowBuilder(cmd.Context(), wb); err != nil {
+		intent := models.Intent{Action: models.ActionUninstall, Target: models.TargetESO}
+		inputs := map[string]any{"namespace": flagESONamespace}
+		if err := common.RunWorkflowRecordingCluster(cmd.Context(), wb, intent, inputs); err != nil {
 			return err
 		}
 

@@ -384,6 +384,7 @@ func TestApplyCiliumHop_FailedCLIUpgradeKeepsItsRecord(t *testing.T) {
 		return automa.NewWorkflowBuilder().WithId("hop").Steps(noopStep("upgrade-cilium", true))
 	}
 	src, dir := liveSources(t, v035Cluster())
+	logs := captureHopLogs(t)
 	r := &fakeRunner{}
 
 	err := ApplyCiliumHop(context.Background(), src, holdLocks(t, dir), r.run, ciliumPatch())
@@ -395,6 +396,7 @@ func TestApplyCiliumHop_FailedCLIUpgradeKeepsItsRecord(t *testing.T) {
 	require.Len(t, entries, 1)
 	assert.Equal(t, state.OutcomeFailed, entries[0].Outcome)
 	assert.Empty(t, entries[0].Components)
+	assert.Nil(t, hopLogLine(t, logs, "Recorded what the failed hop changed"), "nothing was written")
 }
 
 // What a failed hop changed that cannot be recorded is a warning: the hop's
@@ -411,6 +413,7 @@ func TestApplyCiliumHop_UnrecordedCLIAfterAFailureIsAWarning(t *testing.T) {
 	assert.Contains(t, err.Error(), "cilium-upgrade failed")
 	require.Len(t, r.reports, 1)
 	assert.Contains(t, r.reports[0].Metadata[models.ReportMetaWarning], "What the failed hop changed was not recorded: disk full")
+	assert.NotContains(t, r.reports[0].Metadata[models.ReportMetaWarning], "out-of-band", "no release check reads system.yaml")
 	entries := historyEntries(t, dir)
 	require.Len(t, entries, 1)
 	assert.Equal(t, state.OutcomeFailed, entries[0].Outcome)
