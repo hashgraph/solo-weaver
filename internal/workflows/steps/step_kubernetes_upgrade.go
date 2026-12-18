@@ -580,7 +580,7 @@ func (h *kubeHop) checkHealthyBefore() automa.Builder {
 			if rpt != nil {
 				return rpt
 			}
-			if done, _ := boundedCheck(ctx, func(ctx context.Context) (bool, error) { return h.done(ctx, k), nil }); done {
+			if doneWithin(ctx, func(ctx context.Context) bool { return h.done(ctx, k) }) {
 				return automa.SkippedReport(stp, automa.WithDetail("Kubernetes already runs "+h.to))
 			}
 			var last error
@@ -605,24 +605,22 @@ func (h *kubeHop) checkHealthyBefore() automa.Builder {
 				last = errorx.IllegalState.New("the cluster cannot start the %s -> %s upgrade: %s", h.from, h.to, strings.Join(p, "; "))
 				return strings.Join(p, "; "), nil
 			})
-			switch outcome {
-			case waitReady:
+			if outcome == waitReady {
 				return automa.SuccessReport(stp)
-			case waitFailed:
-				return automa.FailureReport(stp, automa.WithError(err))
-			case waitStopRequested:
-				return automa.FailureReport(stp, automa.WithError(errx.Decorate(
-					ErrStoppedBeforeChange.New("stopped on request while waiting for the cluster; Kubernetes was not changed"),
-					reasons.PreconditionNotMet, "Run the command again to continue the upgrade")))
-			case waitCancelled:
-				return automa.FailureReport(stp, automa.WithError(errx.Decorate(
-					errorx.IllegalState.Wrap(ctx.Err(), "stopped waiting for the cluster"), reasons.PreconditionNotMet,
-					"Check the node: sudo kubectl --kubeconfig /etc/kubernetes/admin.conf get nodes,pods -n kube-system -o wide",
-					"Run the upgrade again; it continues from where the node is")))
 			}
-			return automa.FailureReport(stp, automa.WithError(errx.Decorate(last, reasons.PreconditionNotMet,
-				"Check the node and the control plane: sudo kubectl --kubeconfig /etc/kubernetes/admin.conf get nodes,pods -n kube-system -o wide",
-				"Fix the cluster before upgrading it")))
+			return waitEnd{
+				stopped:   "stopped on request while waiting for the cluster; Kubernetes was not changed",
+				cancelled: "stopped waiting for the cluster",
+				cancelledHints: []string{
+					"Check the node: sudo kubectl --kubeconfig /etc/kubernetes/admin.conf get nodes,pods -n kube-system -o wide",
+					"Run the upgrade again; it continues from where the node is",
+				},
+				timedOut: last,
+				timedOutHints: []string{
+					"Check the node and the control plane: sudo kubectl --kubeconfig /etc/kubernetes/admin.conf get nodes,pods -n kube-system -o wide",
+					"Fix the cluster before upgrading it",
+				},
+			}.report(ctx, stp, outcome, err)
 		})
 }
 

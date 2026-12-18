@@ -230,3 +230,39 @@ func TestStopRequested(t *testing.T) {
 	stopping = true
 	assert.True(t, StopRequested(ctx))
 }
+
+func TestWaitEnd_Report(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	end := waitEnd{
+		stopped: "stopped on request", cancelled: "stopped waiting", cancelledHints: []string{"cancelled hint"},
+		timedOut: errorx.IllegalState.New("still not ready"), timedOutHints: []string{"timed out hint"},
+	}
+	for _, tc := range []struct {
+		name    string
+		outcome waitOutcome
+		err     error
+		typ     *errorx.Type
+		reason  errx.Reason
+		hint    string
+	}{
+		{"failed", waitFailed, errx.Decorate(errorx.ExternalError.New("refused"), reasons.K8sAPIFailed), errorx.ExternalError, reasons.K8sAPIFailed, ""},
+		{"stop requested", waitStopRequested, nil, ErrStoppedBeforeChange, reasons.PreconditionNotMet, "Run the command again to continue the upgrade"},
+		{"cancelled", waitCancelled, nil, errorx.IllegalState, reasons.PreconditionNotMet, "cancelled hint"},
+		{"timed out", waitTimedOut, nil, errorx.IllegalState, reasons.PreconditionNotMet, "timed out hint"},
+		{"ready is not a failure", waitReady, nil, errorx.IllegalState, reasons.Internal, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rpt := end.report(ctx, waitTestStep(t), tc.outcome, tc.err)
+
+			assert.Equal(t, automa.StatusFailed, rpt.Status)
+			assert.True(t, errorx.IsOfType(rpt.Error, tc.typ), "%v", rpt.Error)
+			reason, _ := errx.ReasonOf(rpt.Error)
+			assert.Equal(t, tc.reason, reason)
+			if tc.hint != "" {
+				hints, _ := errx.Hints(rpt.Error)
+				assert.Contains(t, hints, tc.hint)
+			}
+		})
+	}
+}

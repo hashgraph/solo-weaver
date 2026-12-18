@@ -189,7 +189,7 @@ func (h *ciliumHop) checkHealthyBefore() automa.Builder {
 			if rpt != nil {
 				return rpt
 			}
-			if done, _ := boundedCheck(ctx, func(ctx context.Context) (bool, error) { return h.done(ctx, k), nil }); done {
+			if doneWithin(ctx, func(ctx context.Context) bool { return h.done(ctx, k) }) {
 				return automa.SkippedReport(stp, automa.WithDetail("Cilium already runs "+h.to))
 			}
 			var lastErr error
@@ -218,28 +218,24 @@ func (h *ciliumHop) checkHealthyBefore() automa.Builder {
 				}
 				return strings.Join(last, "; "), nil
 			})
-			switch outcome {
-			case waitReady:
+			if outcome == waitReady {
 				return automa.SuccessReport(stp)
-			case waitFailed:
-				return automa.FailureReport(stp, automa.WithError(err))
-			case waitStopRequested:
-				return automa.FailureReport(stp, automa.WithError(errx.Decorate(
-					ErrStoppedBeforeChange.New("stopped on request while waiting for Cilium %s; Cilium was not changed", h.from),
-					reasons.PreconditionNotMet, "Run the command again to continue the upgrade")))
-			case waitCancelled:
-				return automa.FailureReport(stp, automa.WithError(errx.Decorate(
-					errorx.IllegalState.Wrap(ctx.Err(), "stopped waiting for Cilium %s to roll out; Cilium was not changed", h.from),
-					reasons.PreconditionNotMet, "Run the command again to continue the upgrade")))
 			}
 			if lastErr == nil {
 				lastErr = errorx.IllegalState.New("Cilium %s is not healthy before the upgrade after %s: %s",
 					h.from, ciliumStartTimeout, strings.Join(last, "; "))
 			}
-			return automa.FailureReport(stp, automa.WithError(errx.Decorate(lastErr, reasons.PreconditionNotMet,
-				"Check the agents: sudo kubectl --kubeconfig /etc/kubernetes/admin.conf -n kube-system rollout status ds/cilium",
-				"Check the operator: sudo kubectl --kubeconfig /etc/kubernetes/admin.conf -n kube-system rollout status deploy/cilium-operator",
-				"Run the command again once both have rolled out")))
+			return waitEnd{
+				stopped:        fmt.Sprintf("stopped on request while waiting for Cilium %s; Cilium was not changed", h.from),
+				cancelled:      fmt.Sprintf("stopped waiting for Cilium %s to roll out; Cilium was not changed", h.from),
+				cancelledHints: []string{"Run the command again to continue the upgrade"},
+				timedOut:       lastErr,
+				timedOutHints: []string{
+					"Check the agents: sudo kubectl --kubeconfig /etc/kubernetes/admin.conf -n kube-system rollout status ds/cilium",
+					"Check the operator: sudo kubectl --kubeconfig /etc/kubernetes/admin.conf -n kube-system rollout status deploy/cilium-operator",
+					"Run the command again once both have rolled out",
+				},
+			}.report(ctx, stp, outcome, err)
 		})
 }
 
@@ -404,22 +400,16 @@ func (h *ciliumHop) waitHealthy() automa.Builder {
 				}
 				return strings.Join(last, "; "), nil
 			})
-			switch outcome {
-			case waitReady:
+			if outcome == waitReady {
 				return automa.SuccessReport(stp, automa.WithDetail("Cilium "+h.to+" is healthy"))
-			case waitFailed:
-				return automa.FailureReport(stp, automa.WithError(err))
-			case waitCancelled:
-				return automa.FailureReport(stp, automa.WithError(errx.Decorate(
-					errorx.IllegalState.Wrap(ctx.Err(), "stopped waiting for Cilium %s to be healthy", h.to),
-					reasons.PreconditionNotMet,
-					"Check the agents: sudo kubectl --kubeconfig /etc/kubernetes/admin.conf -n kube-system get pods -l k8s-app=cilium",
-					"Run the command again; it continues from where Cilium is now")))
 			}
-			return automa.FailureReport(stp, automa.WithError(errx.Decorate(
-				errorx.IllegalState.New("Cilium %s is not healthy after %s: %s", h.to, ciliumHealthTimeout, strings.Join(last, "; ")),
-				reasons.PreconditionNotMet,
-				"Check the agents: sudo kubectl --kubeconfig /etc/kubernetes/admin.conf -n kube-system get pods -l k8s-app=cilium",
-				"Check the settings: sudo kubectl --kubeconfig /etc/kubernetes/admin.conf -n kube-system get configmap cilium-config -o yaml")))
+			agentsHint := "Check the agents: sudo kubectl --kubeconfig /etc/kubernetes/admin.conf -n kube-system get pods -l k8s-app=cilium"
+			return waitEnd{
+				cancelled:      fmt.Sprintf("stopped waiting for Cilium %s to be healthy", h.to),
+				cancelledHints: []string{agentsHint, "Run the command again; it continues from where Cilium is now"},
+				timedOut:       errorx.IllegalState.New("Cilium %s is not healthy after %s: %s", h.to, ciliumHealthTimeout, strings.Join(last, "; ")),
+				timedOutHints: []string{agentsHint,
+					"Check the settings: sudo kubectl --kubeconfig /etc/kubernetes/admin.conf -n kube-system get configmap cilium-config -o yaml"},
+			}.report(ctx, stp, outcome, err)
 		})
 }
