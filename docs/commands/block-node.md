@@ -217,6 +217,34 @@ sudo solo-provisioner block node install \
 > become its `chart.{repo,version}`, `--release-name` its release name, `--values` is
 > rendered into `spec.values`, and `--timeout` is the operator's Helm budget.
 
+#### Earliest managed block
+
+solo-provisioner does not set `BLOCK_NODE_EARLIEST_MANAGED_BLOCK`, so the block node default
+applies: the node manages every block from genesis. Blocks below the value are not the node's
+job. It never asks the consensus node to resend a lost one, and after a restart it accepts a
+block across a gap. If the live chain is below the value, a lost block stalls the stream.
+
+Set it only when the node joins a running network and should not backfill, and set it just above
+the current chain head. Do not set `"0"`: the block node docs say it breaks a genesis network.
+
+```yaml
+blockNode:
+  config:
+    BLOCK_NODE_EARLIEST_MANAGED_BLOCK: "44500000"
+```
+
+`upgrade` and `reconfigure` reuse the release's values, so a value already on the release stays
+when `--values` leaves the key out. To remove it, run `reconfigure --no-reuse-values` with a
+values file that does not set the key. That flag drops every value earlier `--values` files put
+on the release, so the file must hold all of them:
+
+```bash
+kubectl get configmap -n <namespace> -o yaml | grep BLOCK_NODE_EARLIEST_MANAGED_BLOCK
+
+sudo solo-provisioner block node reconfigure --profile=testnet --no-reuse-values \
+  --values=/etc/solo-provisioner/block-node-values.yaml
+```
+
 ### Storage flags
 
 Set `--base-path` and the rest default under it, or set each path yourself.

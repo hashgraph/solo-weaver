@@ -8,8 +8,10 @@ blockNode:
   # from statusz and reconciled at runtime, so they are not pinned here.
   ports:
     health: {{ .HealthPort }}
+  # BLOCK_NODE_EARLIEST_MANAGED_BLOCK is left unset so the block node default (manage every
+  # block from genesis) applies. A value above the chain head stops the node from asking the
+  # consensus node to resend a lost block. Operators who need one set it with --values.
   config:
-    BLOCK_NODE_EARLIEST_MANAGED_BLOCK: "100000000"
     MESSAGING_BLOCK_NOTIFICATION_QUEUE_SIZE: "512"
   logs:
     level: "INFO"
