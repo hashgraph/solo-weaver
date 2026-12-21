@@ -203,10 +203,10 @@ func TestBuildWorkflow_PurgeStorage_IncludesRecreateStep(t *testing.T) {
 	}
 }
 
-// TestBuildWorkflow_NoReset_SamePathsUpgradeOnly verifies the default non-reset
-// path: a single UpgradeBlockNode (HelmCapsule patch). There is no separate
-// rollout-restart — the operator rolls the pod when the values hash changes.
-func TestBuildWorkflow_NoReset_SamePathsUpgradeOnly(t *testing.T) {
+// TestBuildWorkflow_NoReset_RestartsUnlessRolled verifies the default non-reset
+// path: the HelmCapsule patch, wrapped by the guard that restarts the pod when
+// the operator did not roll it.
+func TestBuildWorkflow_NoReset_RestartsUnlessRolled(t *testing.T) {
 	h := newMinimalReconfigureHandler()
 
 	currentState := deployedBlockNodeState("/mnt/storage")
@@ -219,7 +219,9 @@ func TestBuildWorkflow_NoReset_SamePathsUpgradeOnly(t *testing.T) {
 
 	ids := workflowStepIDs(t, wb)
 	assert.Equal(t, append(withMediaCheck(enableNetworkPrefix...),
+		steps.RecordBlockNodePodStepId,
 		steps.UpgradeBlockNodeStepId,
+		steps.RestartBlockNodeIfNotRolledStepId,
 	), ids)
 }
 
@@ -242,7 +244,9 @@ func TestBuildWorkflow_TrafficShapingDisabled_TearsDown(t *testing.T) {
 		steps.TcEgressTeardownStepId,
 		steps.BlockNodeDaemonConfigStepId,
 		steps.RestartDaemonServiceStepId,
+		steps.RecordBlockNodePodStepId,
 		steps.UpgradeBlockNodeStepId,
+		steps.RestartBlockNodeIfNotRolledStepId,
 	), ids)
 }
 
@@ -332,7 +336,7 @@ func TestBuildWorkflow_LeaveScaledDown_TrailingScaleDownStep(t *testing.T) {
 		{
 			name:       "no_reset",
 			inputs:     reconfigureInputs("/mnt/storage", false),
-			workflowId: "block-node-reconfigure",
+			workflowId: "block-node-reconfigure-scaled-down",
 			tail: []string{
 				steps.UpgradeBlockNodeStepId,
 				steps.ScaleDownAfterUpgradeStepId,
@@ -354,8 +358,8 @@ func TestBuildWorkflow_LeaveScaledDown_TrailingScaleDownStep(t *testing.T) {
 	}
 }
 
-// --no-restart does not change the operator-path workflow: the operator rolls the pod on any values change.
-func TestBuildWorkflow_NoRestart_HasNoEffect(t *testing.T) {
+// --no-restart drops the restart guard; the capsule keeps the deployed config-hash.
+func TestBuildWorkflow_NoRestart_SkipsTheRestart(t *testing.T) {
 	h := newMinimalReconfigureHandler()
 
 	inputs := reconfigureInputs("/mnt/storage", false)
@@ -365,7 +369,7 @@ func TestBuildWorkflow_NoRestart_HasNoEffect(t *testing.T) {
 	wb, err := h.BuildWorkflow(deployedBlockNodeState("/mnt/storage"), inputs)
 
 	require.NoError(t, err)
-	assert.Equal(t, "block-node-reconfigure", wb.Id())
+	assert.Equal(t, "block-node-reconfigure-no-restart", wb.Id())
 	assert.Equal(t, append(withMediaCheck(enableNetworkPrefix...),
 		steps.UpgradeBlockNodeStepId,
 		steps.ScaleDownAfterUpgradeStepId,

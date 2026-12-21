@@ -87,3 +87,12 @@ func TestRolloutRestartBlockNode_ScalesDownAndUp(t *testing.T) {
 		WaitForBlockNodeStepId,
 	}, ids)
 }
+
+func TestUninstallBlockNode_ReleaseStepHasItsOwnId(t *testing.T) {
+	for _, operatorManaged := range []bool{true, false} {
+		inputs := bnCapsuleInputs()
+		inputs.OperatorManaged = operatorManaged
+
+		assert.Equal(t, []string{UninstallBlockNodeReleaseStepId}, buildStepIDs(t, UninstallBlockNode(inputs)), "operatorManaged=%t", operatorManaged)
+	}
+}

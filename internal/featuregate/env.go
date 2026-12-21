@@ -94,3 +94,11 @@ func EnvDisabled(f gatekit.Feature) bool {
 	b, err := strconv.ParseBool(v)
 	return err == nil && !b
 }
+
+// OptInHint tells the operator how to enable f, naming the env kill switch when it is set.
+func OptInHint(f gatekit.Feature) string {
+	if EnvDisabled(f) {
+		return fmt.Sprintf("Unset %s: a false value disables the feature and overrides --experimental", OverrideEnvVar(f))
+	}
+	return fmt.Sprintf("Run this command with --experimental (or %s=1)", OverrideEnvVar(f))
+}

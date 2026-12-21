@@ -36,7 +36,8 @@ adds first (see the prerequisite below).
 > `block-node-server` chart itself, with Helm. The **operator-managed** path is
 > experimental and off by default: pass the hidden `--experimental` flag, or set
 > `SOLO_PROVISIONER_ENABLE_BLOCK_NODE_OPERATOR_MANAGED=1` (under `sudo`, use the flag,
-> because `sudo` drops the environment), to apply a **`HelmCapsule`** custom resource
+> because `sudo` drops the environment; setting it to `0` disables the path and makes
+> `--experimental` fail), to apply a **`HelmCapsule`** custom resource
 > (component `block-node`) and let **solo-operator** install and reconcile the chart.
 > The rest of this page describes that path. Without the opt-in, every command runs the
 > direct Helm path and ignores the solo-operator notes below.
@@ -75,7 +76,11 @@ adds first (see the prerequisite below).
 > namespace and Orbit. Use the same `--namespace` for both and set the consensus
 > `--orbit-name` to that namespace (block node uses the namespace as its Orbit name).
 > The Orbit is filled in cooperatively: whichever installs first creates it, and the
-> other adds its own settings — so either install order works.
+> other adds its own settings — so either install order works. Block node `uninstall`
+> (and a failed `install`) leaves the Orbit, because it may be shared and an empty Orbit
+> is harmless; the next install reuses it. The last consensus node `uninstall` deletes
+> it only when no block node references it. To remove a leftover Orbit:
+> `kubectl delete orbit <namespace>`.
 
 ## Lifecycle
 
@@ -108,7 +113,9 @@ The short version of the difference between the three middle rows:
 
 ## `check` — is this machine ready?
 
-Read-only preflight. Run it before `install` to find problems early.
+Read-only preflight. Run it before `install` to find problems early. If the deployed
+block node is managed by solo-operator and `--experimental` is not set, it also warns
+that the lifecycle commands need `--experimental`.
 
 ```bash
 # Basic check
@@ -594,10 +601,11 @@ sudo solo-provisioner block node reconfigure --profile=mainnet \
 > The `block-node-server` chart has no checksum/config annotation, so a ConfigMap-only
 > change would not restart the pod on its own — solo-provisioner injects an
 > `operator.solo.hiero.org/config-hash` pod annotation (a hash of the effective
-> values) so the pod **rolls when the config changes**, and a reconfigure that changes
-> nothing is a no-op (idempotent). `--no-restart` preserves the deployed config-hash so
-> the pod is **not** rolled (the new config still lands in the ConfigMap and takes
-> effect on the next restart). `--reuse-values` behaves as on `upgrade`. A **legacy**
+> values) so the pod **rolls when the config changes**. When the change does not roll
+> the pod (or nothing changed), reconfigure restarts it, as on the direct Helm path.
+> `--no-restart` preserves the deployed config-hash and skips that restart, so the pod
+> is **not** rolled (the new config still lands in the ConfigMap and takes effect on
+> the next restart). `--reuse-values` behaves as on `upgrade`. A **legacy**
 > (pre-operator) release is **adopted** in place, as on `upgrade`.
 
 > **Changing the Service shape.** Normal install/upgrade/reconfigure keep the Service
@@ -768,7 +776,8 @@ Which one to pick:
 ## `reconcile-shaper` — sync policy sets from statusz
 
 Reads the block node's statusz endpoints and rewrites the workload policy sets whose
-membership changed. The daemon runs this for you; run it by hand to debug.
+membership changed. The daemon runs this for you; run it by hand to debug. It works the
+same whether or not the block node is managed by solo-operator; `--experimental` changes nothing.
 
 ```bash
 # Dry run — print the desired membership, touch nothing. No privilege needed.

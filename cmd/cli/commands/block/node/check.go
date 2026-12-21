@@ -3,7 +3,9 @@
 package node
 
 import (
+	"context"
 	"strings"
+	"time"
 
 	"github.com/automa-saga/logx"
 	"github.com/joomcode/errorx"
@@ -11,12 +13,17 @@ import (
 
 	"github.com/hashgraph/solo-weaver/cmd/cli/commands/common"
 	blocknode "github.com/hashgraph/solo-weaver/internal/blocknode"
+	"github.com/hashgraph/solo-weaver/internal/featuregate"
 	"github.com/hashgraph/solo-weaver/internal/rsl"
+	"github.com/hashgraph/solo-weaver/internal/state"
 	"github.com/hashgraph/solo-weaver/internal/workflows"
+	"github.com/hashgraph/solo-weaver/internal/workflows/steps"
 	"github.com/hashgraph/solo-weaver/pkg/config"
 	"github.com/hashgraph/solo-weaver/pkg/hardware"
 	"github.com/hashgraph/solo-weaver/pkg/models"
 )
+
+const operatorManagedNoticeTimeout = 10 * time.Second
 
 var checkCmd = &cobra.Command{
 	Use:   "check",
@@ -77,8 +84,25 @@ var checkCmd = &cobra.Command{
 		}
 
 		logx.As().Info().Msg("Node preflight checks completed successfully for block node")
+		warnIfOperatorManaged(cmd.Context(), steps.DefaultCapsuleKubeProvider)
 		return nil
 	},
+}
+
+// warnIfOperatorManaged says, best effort, that the deployed block node needs --experimental.
+func warnIfOperatorManaged(ctx context.Context, provider steps.CapsuleKubeProvider) {
+	if gate, err := featuregate.Gate(ctx); err != nil || gate.Enabled(featuregate.BlockNodeOperatorManaged) {
+		return
+	}
+	defaults, err := state.ReadPromptDefaultsFromDisk()
+	if err != nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(ctx, operatorManagedNoticeTimeout)
+	defer cancel()
+	if notice := steps.BlockNodeOperatorManagedNotice(ctx, defaults.BlockNode.Namespace, defaults.BlockNode.ReleaseName, provider); notice != "" {
+		logx.As().Warn().Msg(notice)
+	}
 }
 
 // splitPlugins splits a comma-separated plugin list string into a []string slice.

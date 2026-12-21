@@ -84,3 +84,14 @@ func TestEnvOverride_NonBooleanErrorsWithHint(t *testing.T) {
 	require.True(t, ok)
 	require.Contains(t, strings.Join(hints, " "), name)
 }
+
+func TestOptInHint_NamesTheKillSwitch(t *testing.T) {
+	env := featuregate.OverrideEnvVar(featuregate.BlockNodeOperatorManaged)
+
+	require.Equal(t, "Run this command with --experimental (or "+env+"=1)", featuregate.OptInHint(featuregate.BlockNodeOperatorManaged))
+
+	t.Setenv(env, "0")
+	hint := featuregate.OptInHint(featuregate.BlockNodeOperatorManaged)
+	require.Contains(t, hint, "Unset "+env)
+	require.NotContains(t, hint, env+"=1")
+}

@@ -395,6 +395,28 @@ func TestDeleteOrbitIfLast_DeletesWhenOnlyThisNodeListed(t *testing.T) {
 	assert.Equal(t, "true", rpt.Metadata[OrbitDeletedByThisStep])
 }
 
+func TestDeleteOrbitIfLast_KeepsOrbitABlockNodeReferences(t *testing.T) {
+	blockNode := unstructured.Unstructured{Object: map[string]interface{}{"spec": map[string]interface{}{"orbitRef": map[string]interface{}{"name": "orbit"}}}}
+	other := unstructured.Unstructured{Object: map[string]interface{}{"spec": map[string]interface{}{"orbitRef": map[string]interface{}{"name": "other"}}}}
+	fake := &fakeCapsuleClient{existing: map[string]string{"orbit": "deployed"}, helmCapsules: []unstructured.Unstructured{blockNode, other}}
+
+	rpt := runUninstallStep(t, DeleteOrbitIfLast(uninstallInputs(), fake.provider()))
+
+	require.Equal(t, automa.StatusSuccess, rpt.Status, rpt.Error)
+	assert.Empty(t, fake.deleted)
+	assert.Equal(t, "false", rpt.Metadata[OrbitDeletedByThisStep])
+}
+
+func TestDeleteOrbitIfLast_HelmCapsuleOnAnotherOrbitDoesNotKeepIt(t *testing.T) {
+	other := unstructured.Unstructured{Object: map[string]interface{}{"spec": map[string]interface{}{"orbitRef": map[string]interface{}{"name": "other"}}}}
+	fake := &fakeCapsuleClient{existing: map[string]string{"orbit": "deployed"}, helmCapsules: []unstructured.Unstructured{other}}
+
+	rpt := runUninstallStep(t, DeleteOrbitIfLast(uninstallInputs(), fake.provider()))
+
+	require.Equal(t, automa.StatusSuccess, rpt.Status, rpt.Error)
+	assert.Equal(t, []string{"orbit"}, fake.deleted)
+}
+
 func TestDeleteOrbitIfLast_TimesOutWhenOrbitStays(t *testing.T) {
 	origInterval, origTimeout := resourceDeletePollInterval, resourceDeleteTimeout
 	resourceDeletePollInterval, resourceDeleteTimeout = 5*time.Millisecond, 20*time.Millisecond

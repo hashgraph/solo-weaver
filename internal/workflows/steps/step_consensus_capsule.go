@@ -54,6 +54,8 @@ type CapsuleKubeClient interface {
 	List(ctx context.Context, kind kube.ResourceKind, namespace string, opts kube.WaitOptions) (*unstructured.UnstructuredList, error)
 	DeleteResource(ctx context.Context, apiVersion, kind, namespace, name string) (bool, error)
 	RemoveOwnerReference(ctx context.Context, kind kube.ResourceKind, namespace, name, ownerKind, ownerName string) (bool, error)
+	RolloutRestart(ctx context.Context, kind kube.ResourceKind, namespace, name string) error
+	WaitForResource(ctx context.Context, kind kube.ResourceKind, namespace, name string, checkFn kube.CheckFunc, timeout time.Duration) error
 }
 
 // CapsuleKubeProvider resolves a CapsuleKubeClient at step-execution time,

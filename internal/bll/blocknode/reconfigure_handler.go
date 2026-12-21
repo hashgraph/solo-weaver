@@ -128,9 +128,20 @@ func (h *ReconfigureHandler) BuildWorkflow(
 			steps.UpgradeBlockNode(ins),
 		)
 	case ins.OperatorManaged:
-		// The operator rolls the pod on a values change, so there is no restart step; --no-restart has no effect.
-		workflowId = "block-node-reconfigure"
-		stepList = append(stepList, steps.UpgradeBlockNode(ins))
+		switch {
+		case ins.NoRestart:
+			// The capsule keeps the deployed config-hash, so the pod is not rolled.
+			workflowId = "block-node-reconfigure-no-restart"
+			stepList = append(stepList, steps.UpgradeBlockNode(ins))
+		case ins.LeaveScaledDown:
+			workflowId = "block-node-reconfigure-scaled-down"
+			stepList = append(stepList, steps.UpgradeBlockNode(ins))
+		default:
+			// The operator rolls the pod only on a config change; restart it when it did not.
+			workflowId = "block-node-reconfigure"
+			record, restart := steps.BlockNodePodRestartGuard(ins, steps.DefaultCapsuleKubeProvider)
+			stepList = append(stepList, record, steps.UpgradeBlockNode(ins), restart)
+		}
 	default:
 		stepList = append(stepList, steps.UpgradeBlockNode(ins))
 		switch {

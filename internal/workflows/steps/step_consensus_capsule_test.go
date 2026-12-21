@@ -6,6 +6,7 @@ import (
 	"context"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/automa-saga/automa"
 	operatorv1alpha1 "github.com/hashgraph/solo-operator/api/v1alpha1"
@@ -45,6 +46,19 @@ type fakeCapsuleClient struct {
 	storageClasses []unstructured.Unstructured
 	scListErr      error
 	scListCalls    int
+	helmCapsules   []unstructured.Unstructured
+	// restarted records "<namespace>/<name>" per RolloutRestart; restartErr fails it.
+	restarted  []string
+	restartErr error
+}
+
+func (f *fakeCapsuleClient) RolloutRestart(_ context.Context, _ kube.ResourceKind, namespace, name string) error {
+	f.restarted = append(f.restarted, namespace+"/"+name)
+	return f.restartErr
+}
+
+func (f *fakeCapsuleClient) WaitForResource(context.Context, kube.ResourceKind, string, string, kube.CheckFunc, time.Duration) error {
+	return nil
 }
 
 func (f *fakeCapsuleClient) ResourceExists(_ context.Context, _, _, _, name string) (bool, error) {
@@ -94,6 +108,9 @@ func (f *fakeCapsuleClient) ApplyTyped(_ context.Context, obj runtime.Object, op
 func (f *fakeCapsuleClient) List(_ context.Context, kind kube.ResourceKind, _ string, _ kube.WaitOptions) (*unstructured.UnstructuredList, error) {
 	if kind == kube.KindPVC {
 		return &unstructured.UnstructuredList{Items: f.pvcs}, nil
+	}
+	if kind == kube.KindHelmCapsule {
+		return &unstructured.UnstructuredList{Items: f.helmCapsules}, nil
 	}
 	if kind == kube.KindStorageClass {
 		f.scListCalls++
