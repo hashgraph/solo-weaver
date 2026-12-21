@@ -10,7 +10,6 @@ import (
 	"github.com/automa-saga/automa"
 	"github.com/automa-saga/errx"
 	"github.com/automa-saga/logx"
-	operatorv1alpha1 "github.com/hashgraph/solo-operator/api/v1alpha1"
 	"github.com/hashgraph/solo-weaver/internal/blocknode"
 	"github.com/hashgraph/solo-weaver/internal/kube"
 	"github.com/hashgraph/solo-weaver/pkg/models"
@@ -18,7 +17,6 @@ import (
 
 	"github.com/hashgraph/solo-weaver/internal/workflows/notify"
 	"helm.sh/helm/v3/pkg/release"
-	"sigs.k8s.io/yaml"
 )
 
 const (
@@ -426,6 +424,9 @@ func deployBlockNodeCapsule(inputs models.BlockNodeInputs, getManager func() (*b
 		EnsureBlockNodeOrbit(inputs, DefaultCapsuleKubeProvider),
 		CreateBlockNodeCapsule(inputs, valuesFn, reuseValues, legacy, restore, DefaultCapsuleKubeProvider),
 		WaitForBlockNodeCapsuleReady(inputs, restore, DefaultCapsuleKubeProvider),
+		// The operator skips an unchanged release, so restore 1 replica explicitly.
+		scaleUpBlockNode(getManager),
+		waitForBlockNode(getManager),
 	}
 }
 
@@ -446,9 +447,9 @@ func newBlockNodeManagerProvider(inputs models.BlockNodeInputs) func() (*blockno
 }
 
 // purgeBlockNodeStorageSteps returns the steps to scale down, wait for termination, and clear storage
-func purgeBlockNodeStorageSteps(inputs models.BlockNodeInputs, managerProvider func() (*blocknode.Manager, error), capsuleProvider CapsuleKubeProvider) []automa.Builder {
+func purgeBlockNodeStorageSteps(managerProvider func() (*blocknode.Manager, error)) []automa.Builder {
 	return []automa.Builder{
-		scaleDownBlockNode(inputs, managerProvider, capsuleProvider, ScaleDownBlockNodeStepId),
+		scaleDownBlockNode(managerProvider, ScaleDownBlockNodeStepId),
 		waitForBlockNodeTerminated(managerProvider),
 		clearBlockNodeStorage(managerProvider),
 	}
@@ -469,13 +470,13 @@ func ResetBlockNode(deployedStorage models.BlockNodeStorage, inputs models.Block
 
 	managerProvider := newBlockNodeManagerProvider(inputs)
 
-	stepList := purgeBlockNodeStorageSteps(deployedIns, newBlockNodeManagerProvider(deployedIns), DefaultCapsuleKubeProvider)
+	stepList := purgeBlockNodeStorageSteps(newBlockNodeManagerProvider(deployedIns))
 	if inputs.PurgeStorage {
 		stepList = append(stepList, RecreateBlockNodeStorage(inputs))
 	}
 	if !inputs.LeaveScaledDown {
 		stepList = append(stepList,
-			scaleUpBlockNode(inputs, managerProvider, DefaultCapsuleKubeProvider),
+			scaleUpBlockNode(managerProvider),
 			waitForBlockNode(managerProvider),
 		)
 	}
@@ -513,7 +514,7 @@ func PurgeBlockNodeStorage(inputs models.BlockNodeInputs) *automa.WorkflowBuilde
 	managerProvider := newBlockNodeManagerProvider(inputs)
 
 	return automa.NewWorkflowBuilder().WithId(PurgeBlockNodeStorageStepId).Steps(
-		purgeBlockNodeStorageSteps(inputs, managerProvider, DefaultCapsuleKubeProvider)...,
+		purgeBlockNodeStorageSteps(managerProvider)...,
 	).
 		WithPrepare(func(ctx context.Context, stp automa.Step) (context.Context, error) {
 			notify.As().StepStart(ctx, stp, "Purging Block Node storage")
@@ -527,55 +528,8 @@ func PurgeBlockNodeStorage(inputs models.BlockNodeInputs) *automa.WorkflowBuilde
 		})
 }
 
-// setBlockNodeReplicas re-applies the capsule with the new replicaCount when operator-managed, otherwise scales the StatefulSet.
-func setBlockNodeReplicas(ctx context.Context, inputs models.BlockNodeInputs, manager *blocknode.Manager, capsuleProvider CapsuleKubeProvider, scaledDown bool) error {
-	replicas := int32(1)
-	if scaledDown {
-		replicas = 0
-	}
-	if !inputs.OperatorManaged {
-		return manager.ScaleStatefulSet(ctx, replicas)
-	}
-
-	kc, err := capsuleProvider(ctx)
-	if err != nil {
-		return err
-	}
-	apiVersion := kube.SoloOperatorGroup + "/" + kube.SoloOperatorVersion
-	name := blockNodeCapsuleName(inputs)
-
-	exists, err := kc.ResourceExists(ctx, apiVersion, string(kube.KindHelmCapsule), inputs.Namespace, name)
-	if err != nil {
-		return err
-	}
-
-	if !exists {
-		// Legacy release: no operator to fight, scale the StatefulSet directly.
-		return manager.ScaleStatefulSet(ctx, replicas)
-	}
-
-	// Read-modify-write of the live spec.values: keeps other values and does not re-render config.
-	deployed, _, err := kc.GetResourceNestedMap(ctx, apiVersion, string(kube.KindHelmCapsule), inputs.Namespace, name, "spec", "values")
-	if err != nil {
-		return err
-	}
-	if deployed == nil {
-		deployed = map[string]interface{}{}
-	}
-	deployed["replicaCount"] = replicas
-	valuesYAML, err := yaml.Marshal(deployed)
-	if err != nil {
-		return err
-	}
-	capsule, err := buildBlockNodeHelmCapsule(inputs, valuesYAML, operatorv1alpha1.HelmValuesModeReset)
-	if err != nil {
-		return err
-	}
-	return kc.ApplyTyped(ctx, capsule)
-}
-
-// scaleDownBlockNode scales to 0; stepId avoids id collisions when used twice in a workflow.
-func scaleDownBlockNode(inputs models.BlockNodeInputs, getManager func() (*blocknode.Manager, error), capsuleProvider CapsuleKubeProvider, stepId string) automa.Builder {
+// scaleDownBlockNode scales the StatefulSet directly: the chart ignores replicaCount: 0.
+func scaleDownBlockNode(getManager func() (*blocknode.Manager, error), stepId string) automa.Builder {
 	return automa.NewStepBuilder().WithId(stepId).
 		WithExecute(func(ctx context.Context, stp automa.Step) *automa.Report {
 			manager, err := getManager()
@@ -583,7 +537,7 @@ func scaleDownBlockNode(inputs models.BlockNodeInputs, getManager func() (*block
 				return automa.StepFailureReport(stp.Id(), automa.WithError(err))
 			}
 
-			if err := setBlockNodeReplicas(ctx, inputs, manager, capsuleProvider, true); err != nil {
+			if err := manager.ScaleStatefulSet(ctx, 0); err != nil {
 				return automa.StepFailureReport(stp.Id(), automa.WithError(err))
 			}
 
@@ -600,7 +554,7 @@ func scaleDownBlockNode(inputs models.BlockNodeInputs, getManager func() (*block
 			if err != nil {
 				return automa.StepFailureReport(stp.Id(), automa.WithError(err))
 			}
-			if err := setBlockNodeReplicas(ctx, inputs, manager, capsuleProvider, false); err != nil {
+			if err := manager.ScaleStatefulSet(ctx, 1); err != nil {
 				return automa.StepFailureReport(stp.Id(), automa.WithError(err))
 			}
 			return automa.StepSuccessReport(stp.Id())
@@ -678,7 +632,7 @@ func clearBlockNodeStorage(getManager func() (*blocknode.Manager, error)) automa
 }
 
 // scaleUpBlockNode scales up the block node StatefulSet to 1 replica
-func scaleUpBlockNode(inputs models.BlockNodeInputs, getManager func() (*blocknode.Manager, error), capsuleProvider CapsuleKubeProvider) automa.Builder {
+func scaleUpBlockNode(getManager func() (*blocknode.Manager, error)) automa.Builder {
 	return automa.NewStepBuilder().WithId(ScaleUpBlockNodeStepId).
 		WithExecute(func(ctx context.Context, stp automa.Step) *automa.Report {
 			manager, err := getManager()
@@ -686,7 +640,7 @@ func scaleUpBlockNode(inputs models.BlockNodeInputs, getManager func() (*blockno
 				return automa.StepFailureReport(stp.Id(), automa.WithError(err))
 			}
 
-			if err := setBlockNodeReplicas(ctx, inputs, manager, capsuleProvider, false); err != nil {
+			if err := manager.ScaleStatefulSet(ctx, 1); err != nil {
 				return automa.StepFailureReport(stp.Id(), automa.WithError(err))
 			}
 
@@ -703,7 +657,7 @@ func scaleUpBlockNode(inputs models.BlockNodeInputs, getManager func() (*blockno
 			if err != nil {
 				return automa.StepFailureReport(stp.Id(), automa.WithError(err))
 			}
-			if err := setBlockNodeReplicas(ctx, inputs, manager, capsuleProvider, true); err != nil {
+			if err := manager.ScaleStatefulSet(ctx, 0); err != nil {
 				return automa.StepFailureReport(stp.Id(), automa.WithError(err))
 			}
 			return automa.StepSuccessReport(stp.Id())

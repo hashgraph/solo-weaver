@@ -528,8 +528,12 @@ sudo solo-provisioner block node upgrade --profile=mainnet \
 > not render are preserved; `--no-reuse-values` uses `Reset` and applies only the
 > freshly-rendered values. The capsule is applied with `atomic` and `maxAttempts: 1`: one
 > attempt, rolled back on failure, never retried by the operator. If it fails,
-> solo-provisioner restores the previous spec. `--timeout` is the operator's Helm budget. `--no-scale-up` is expressed declaratively (`replicaCount: 0`
-> in the applied values), not an out-of-band `kubectl scale`. A **legacy**
+> solo-provisioner restores the previous spec. `--timeout` is the operator's Helm budget. The
+> `block-node-server` chart ignores `replicaCount: 0`, so after the capsule is ready
+> solo-provisioner scales the StatefulSet to 1 replica itself (solo-operator skips an
+> unchanged release, so a node left stopped would otherwise stay down), and
+> `--no-scale-up` scales it to 0 afterwards. solo-operator does not watch the
+> StatefulSet, so it does not revert either scale. A **legacy**
 > (pre-operator, direct-Helm) release is **adopted** in place: the `HelmCapsule` is
 > created for the existing release and solo-operator upgrades it in place (with
 > `--reuse-values`, Helm keeps the release's own values, as `helm get values` shows them). Upgrade
@@ -663,12 +667,11 @@ What happens, in order:
 4. Scale back up to 1 replica.
 5. Wait for the pod to become ready.
 
-> **How scaling works.** For an operator-managed node, steps 1 and 4 toggle
-> `replicaCount` on the `HelmCapsule` (a read-modify-write of the deployed values, so
-> every other value is preserved) rather than an out-of-band `kubectl scale`, which the
-> operator would revert. A legacy (direct-Helm) release is scaled through the
-> StatefulSet directly. Either way reset changes neither the chart version nor the
-> rendered config — only the replica count.
+> **How scaling works.** Steps 1 and 4 scale the StatefulSet directly, for an
+> operator-managed node as well as a direct-Helm one. The `HelmCapsule` is left
+> untouched: the `block-node-server` chart ignores `replicaCount: 0`, and solo-operator
+> does not watch the StatefulSet, so it does not revert the scale. Reset changes neither
+> the chart version nor the rendered config — only the replica count.
 
 > **This deletes all block data.** There is no undo. Think twice on `mainnet`.
 

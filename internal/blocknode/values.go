@@ -112,12 +112,6 @@ func (m *Manager) ComputeValues(ctx context.Context, profile string, valuesFile 
 		return valuesContent, nil
 	}
 
-	// Pin replicaCount: 0 for --no-scale-up; the operator would revert an out-of-band scale.
-	valuesContent, err = m.injectReplicaCount(valuesContent)
-	if err != nil {
-		return nil, errorx.InternalError.Wrap(err, "failed to inject replicaCount into values file")
-	}
-
 	// Config-hash annotation, computed last; --no-restart preserves the deployed hash at apply time.
 	hash := configHash(valuesContent)
 	valuesContent, err = SetConfigHash(valuesContent, hash)
@@ -164,28 +158,6 @@ func SetConfigHash(valuesContent []byte, hash string) ([]byte, error) {
 	out, err := yaml.Marshal(vals)
 	if err != nil {
 		return nil, errorx.InternalError.Wrap(err, "failed to re-marshal values after config-hash annotation")
-	}
-	return out, nil
-}
-
-// injectReplicaCount always sets replicaCount (0 for --no-scale-up, else 1) so a Reuse merge can override a deployed value.
-func (m *Manager) injectReplicaCount(valuesContent []byte) ([]byte, error) {
-	var vals map[string]interface{}
-	if err := yaml.Unmarshal(valuesContent, &vals); err != nil {
-		return nil, errorx.IllegalFormat.Wrap(err, "failed to parse values YAML for replicaCount injection")
-	}
-	if vals == nil {
-		vals = make(map[string]interface{})
-	}
-	if m.blockNodeInputs.LeaveScaledDown {
-		vals["replicaCount"] = 0
-	} else {
-		vals["replicaCount"] = 1
-	}
-
-	out, err := yaml.Marshal(vals)
-	if err != nil {
-		return nil, errorx.InternalError.Wrap(err, "failed to re-marshal values after replicaCount injection")
 	}
 	return out, nil
 }
