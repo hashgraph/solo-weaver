@@ -15,6 +15,7 @@ import (
 	operatorv1alpha1 "github.com/hashgraph/solo-operator/api/v1alpha1"
 	"github.com/hashgraph/solo-weaver/internal/blocknode"
 	"github.com/hashgraph/solo-weaver/internal/kube"
+	"github.com/hashgraph/solo-weaver/internal/migration"
 	"github.com/hashgraph/solo-weaver/internal/testutil"
 	"github.com/hashgraph/solo-weaver/pkg/helm"
 	"github.com/hashgraph/solo-weaver/pkg/models"
@@ -170,6 +171,13 @@ func TestUpgradeBlockNode_LegacyAcrossBreakingVersion(t *testing.T) {
 	}
 
 	const fromVersion, toVersion = "0.26.2", "0.37.1"
+
+	// The CLI registers these at startup (RegisterMigrations); the test binary does not.
+	migration.ClearRegistry()
+	migration.Register(migration.ScopeBlockNode, blocknode.NewVerificationStorageMigration())
+	migration.Register(migration.ScopeBlockNode, blocknode.NewPluginsStorageMigration())
+	migration.Register(migration.ScopeBlockNode, blocknode.NewApplicationStateMigration())
+	t.Cleanup(migration.ClearRegistry)
 
 	testutil.Reset(t)
 	SetupPrerequisitesToLevel(t, SetupMetalLBLevel)
