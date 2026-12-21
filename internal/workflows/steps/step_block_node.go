@@ -328,14 +328,22 @@ func UpgradeBlockNode(inputs models.BlockNodeInputs) *automa.WorkflowBuilder {
 	// Restart Cilium if the Service shape changed.
 	recordShape, healCilium := BlockNodeServiceShapeGuard(inputs, DefaultCapsuleKubeProvider)
 
+	mig := &blockNodeMigration{orphanStatefulSet: func(ctx context.Context) error {
+		manager, err := blockNodeManagerProvider()
+		if err != nil {
+			return err
+		}
+		return manager.DeleteStatefulSetForUpgrade(ctx)
+	}}
+
 	return automa.NewWorkflowBuilder().WithId(UpgradeBlockNodeStepId).Steps(slices.Concat(
 		[]automa.Builder{
 			EnsureHederaOwnerStep(),
 			// Create PV/PVCs for storage a newer chart requires; no-op without such a boundary.
-			EnsureBlockNodeStorageMigrations(inputs),
+			ensureBlockNodeStorageMigrations(inputs, mig),
 			recordShape,
 		},
-		deployBlockNodeCapsule(inputs, blockNodeManagerProvider, inputs.ReuseValues),
+		deployBlockNodeCapsule(inputs, blockNodeManagerProvider, inputs.ReuseValues, mig),
 		[]automa.Builder{
 			healCilium,
 			verifyBlockNodeReachable(blockNodeManagerProvider),
@@ -353,8 +361,8 @@ func UpgradeBlockNode(inputs models.BlockNodeInputs) *automa.WorkflowBuilder {
 		})
 }
 
-// EnsureBlockNodeStorageMigrations creates the PV/PVCs a newer chart needs before the capsule is applied; no-op otherwise.
-func EnsureBlockNodeStorageMigrations(inputs models.BlockNodeInputs) automa.Builder {
+// ensureBlockNodeStorageMigrations creates the PV/PVCs a newer chart needs before the capsule is applied; no-op otherwise.
+func ensureBlockNodeStorageMigrations(inputs models.BlockNodeInputs, mig *blockNodeMigration) automa.Builder {
 	managerProvider := newBlockNodeManagerProvider(inputs)
 	return automa.NewStepBuilder().WithId(EnsureStorageMigrationsStepId).
 		WithExecute(func(ctx context.Context, stp automa.Step) *automa.Report {
@@ -379,6 +387,7 @@ func EnsureBlockNodeStorageMigrations(inputs models.BlockNodeInputs) automa.Buil
 			if report := workflow.Execute(ctx); report.Error != nil {
 				return automa.StepFailureReport(stp.Id(), automa.WithError(report.Error))
 			}
+			mig.applied = true
 			return automa.StepSuccessReport(stp.Id())
 		}).
 		WithPrepare(func(ctx context.Context, stp automa.Step) (context.Context, error) {
@@ -396,7 +405,7 @@ func EnsureBlockNodeStorageMigrations(inputs models.BlockNodeInputs) automa.Buil
 // deployBlockNode installs the block node: the capsule path never reuses values (a --force re-apply is a clean render), the Helm path installs and waits for the pod.
 func deployBlockNode(inputs models.BlockNodeInputs, getManager func() (*blocknode.Manager, error)) []automa.Builder {
 	if inputs.OperatorManaged {
-		return deployBlockNodeCapsule(inputs, getManager, false)
+		return deployBlockNodeCapsule(inputs, getManager, false, nil)
 	}
 	return []automa.Builder{
 		installBlockNode(inputs.Profile, inputs.ValuesFile, getManager),
@@ -405,7 +414,7 @@ func deployBlockNode(inputs models.BlockNodeInputs, getManager func() (*blocknod
 }
 
 // deployBlockNodeCapsule ensures the Orbit, applies the HelmCapsule, and waits for it to be ready.
-func deployBlockNodeCapsule(inputs models.BlockNodeInputs, getManager func() (*blocknode.Manager, error), reuseValues bool) []automa.Builder {
+func deployBlockNodeCapsule(inputs models.BlockNodeInputs, getManager func() (*blocknode.Manager, error), reuseValues bool, mig *blockNodeMigration) []automa.Builder {
 	valuesFn := func(ctx context.Context) ([]byte, error) {
 		manager, err := getManager()
 		if err != nil {
@@ -423,7 +432,7 @@ func deployBlockNodeCapsule(inputs models.BlockNodeInputs, getManager func() (*b
 	restore := &blockNodeCapsuleRestore{}
 	return []automa.Builder{
 		EnsureBlockNodeOrbit(inputs, DefaultCapsuleKubeProvider),
-		CreateBlockNodeCapsule(inputs, valuesFn, reuseValues, legacy, restore, DefaultCapsuleKubeProvider),
+		CreateBlockNodeCapsule(inputs, valuesFn, reuseValues, legacy, restore, mig, DefaultCapsuleKubeProvider),
 		WaitForBlockNodeCapsuleReady(inputs, restore, DefaultCapsuleKubeProvider),
 		// The operator skips an unchanged release, so restore 1 replica explicitly.
 		scaleUpBlockNode(getManager),

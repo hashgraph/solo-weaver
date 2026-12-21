@@ -43,9 +43,26 @@ func staticValues(yamlDoc string) func(context.Context) ([]byte, error) {
 
 func runCreateBlockNodeCapsule(t *testing.T, fake *fakeCapsuleClient, reuse bool, legacy func() (*release.Release, error), restore *blockNodeCapsuleRestore) *automa.Report {
 	t.Helper()
-	step, err := CreateBlockNodeCapsule(bnCapsuleInputs(), staticValues("replicaCount: 1\n"), reuse, legacy, restore, fake.provider()).Build()
+	return runCreateBlockNodeCapsuleWith(t, fake, reuse, legacy, restore, nil)
+}
+
+func runCreateBlockNodeCapsuleWith(t *testing.T, fake *fakeCapsuleClient, reuse bool, legacy func() (*release.Release, error), restore *blockNodeCapsuleRestore, mig *blockNodeMigration) *automa.Report {
+	t.Helper()
+	step, err := CreateBlockNodeCapsule(bnCapsuleInputs(), staticValues("replicaCount: 1\n"), reuse, legacy, restore, mig, fake.provider()).Build()
 	require.NoError(t, err)
 	return step.Execute(context.Background())
+}
+
+// orphanRecorder records how many capsules were applied at each orphan-delete.
+type orphanRecorder struct {
+	fake        *fakeCapsuleClient
+	appliedSeen []int
+	err         error
+}
+
+func (o *orphanRecorder) orphan(context.Context) error {
+	o.appliedSeen = append(o.appliedSeen, len(o.fake.appliedObjs))
+	return o.err
 }
 
 func legacyRelease(version string, config map[string]any) func() (*release.Release, error) {
@@ -109,7 +126,8 @@ func TestCreateBlockNodeCapsule_AdoptsLegacyReleaseValues(t *testing.T) {
 
 	require.Equal(t, automa.StatusSuccess, rpt.Status, "%v", rpt.Error)
 	assert.JSONEq(t, `{"replicaCount":1}`, appliedCapsuleValues(t, fake), "Helm merges the release values; weaver applies only its render")
-	assert.Equal(t, operatorv1alpha1.HelmValuesModeReuse, appliedCapsule(t, fake).Spec.ValuesMode)
+	assert.Equal(t, operatorv1alpha1.HelmValuesModeResetThenReuse, appliedCapsule(t, fake).Spec.ValuesMode,
+		"Reuse would take the old chart's defaults and drop keys a newer chart adds")
 	require.True(t, restore.captured)
 	require.NotNil(t, restore.spec)
 	assert.Equal(t, "0.40.0", restore.spec.Chart.Version, "restore must target the legacy chart version")
@@ -142,6 +160,42 @@ func TestCreateBlockNodeCapsule_NoReuseResetsValues(t *testing.T) {
 	assert.Equal(t, operatorv1alpha1.HelmValuesModeReset, appliedCapsule(t, fake).Spec.ValuesMode)
 	require.NotNil(t, restore.spec, "restore still needs the legacy spec under --no-reuse-values")
 	assert.JSONEq(t, `{"operatorExtra":"kept"}`, string(restore.spec.Values.Raw))
+}
+
+func TestCreateBlockNodeCapsule_BreakingMigrationOrphansStatefulSetAndResets(t *testing.T) {
+	fake := &fakeCapsuleClient{existing: map[string]string{}}
+	restore := &blockNodeCapsuleRestore{}
+	rec := &orphanRecorder{fake: fake}
+
+	rpt := runCreateBlockNodeCapsuleWith(t, fake, true, legacyRelease("0.26.2", nil), restore, &blockNodeMigration{applied: true, orphanStatefulSet: rec.orphan})
+
+	require.Equal(t, automa.StatusSuccess, rpt.Status, "%v", rpt.Error)
+	assert.Equal(t, []int{0}, rec.appliedSeen, "the StatefulSet is orphan-deleted once, before the capsule is applied")
+	assert.Equal(t, operatorv1alpha1.HelmValuesModeReset, appliedCapsule(t, fake).Spec.ValuesMode, "a breaking version starts from a clean render")
+	assert.NotNil(t, restore.orphanStatefulSet, "a restore must orphan-delete the StatefulSet again")
+}
+
+func TestCreateBlockNodeCapsule_NoMigrationKeepsStatefulSet(t *testing.T) {
+	fake := &fakeCapsuleClient{existing: map[string]string{}}
+	restore := &blockNodeCapsuleRestore{}
+	rec := &orphanRecorder{fake: fake}
+
+	rpt := runCreateBlockNodeCapsuleWith(t, fake, true, legacyRelease("0.40.0", nil), restore, &blockNodeMigration{orphanStatefulSet: rec.orphan})
+
+	require.Equal(t, automa.StatusSuccess, rpt.Status, "%v", rpt.Error)
+	assert.Empty(t, rec.appliedSeen)
+	assert.Equal(t, operatorv1alpha1.HelmValuesModeResetThenReuse, appliedCapsule(t, fake).Spec.ValuesMode)
+	assert.Nil(t, restore.orphanStatefulSet)
+}
+
+func TestCreateBlockNodeCapsule_OrphanFailureAppliesNothing(t *testing.T) {
+	fake := &fakeCapsuleClient{existing: map[string]string{}}
+	rec := &orphanRecorder{fake: fake, err: errorx.ExternalError.New("delete refused")}
+
+	rpt := runCreateBlockNodeCapsuleWith(t, fake, true, legacyRelease("0.26.2", nil), &blockNodeCapsuleRestore{}, &blockNodeMigration{applied: true, orphanStatefulSet: rec.orphan})
+
+	assert.Equal(t, automa.StatusFailed, rpt.Status)
+	assert.Empty(t, fake.applied)
 }
 
 func TestCreateBlockNodeCapsule_SingleAttemptWithFreshRetryToken(t *testing.T) {
@@ -263,6 +317,20 @@ func TestWaitForBlockNodeCapsuleReady_FailureRestoresPreviousSpec(t *testing.T) 
 	want := *previous
 	want.ValuesMode = operatorv1alpha1.HelmValuesModeReset
 	assert.Equal(t, want, capsule.Spec, "restore resets values: Reuse would merge the failed release's values back in")
+}
+
+func TestWaitForBlockNodeCapsuleReady_FailureOrphansStatefulSetBeforeRestore(t *testing.T) {
+	fake := capsuleStatus(string(operatorv1alpha1.PhaseFailed), "False", 2, 2)
+	rec := &orphanRecorder{fake: fake, err: errorx.ExternalError.New("delete refused")}
+	previous := &operatorv1alpha1.HelmCapsuleSpec{Chart: operatorv1alpha1.HelmChartSpec{Chart: "block-node-server", Version: "0.26.2"}}
+	restore := &blockNodeCapsuleRestore{captured: true, spec: previous, orphanStatefulSet: rec.orphan}
+	provider := func(context.Context) (CapsuleKubeClient, error) { return readyOnApply{fake}, nil }
+
+	rpt := runWaitReadyWith(t, provider, restore)
+
+	assert.Equal(t, automa.StatusFailed, rpt.Status)
+	assert.Equal(t, []int{0}, rec.appliedSeen, "the StatefulSet is orphan-deleted before the previous spec is applied")
+	assert.Len(t, fake.appliedObjs, 1, "a failed orphan-delete does not block the restore")
 }
 
 func TestWaitForBlockNodeCapsuleReady_FailureWithoutPreviousDeletesCapsule(t *testing.T) {

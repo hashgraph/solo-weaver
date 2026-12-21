@@ -293,9 +293,14 @@ func EnsureBlockNodeOrbit(inputs models.BlockNodeInputs, provider CapsuleKubePro
 		})
 }
 
-// CreateBlockNodeCapsule applies the HelmCapsule; reuseValues picks valuesMode Reuse over Reset.
-// legacy returns the Helm release being adopted; restore records the pre-apply spec.
-func CreateBlockNodeCapsule(inputs models.BlockNodeInputs, valuesFn func(context.Context) ([]byte, error), reuseValues bool, legacy func() (*release.Release, error), restore *blockNodeCapsuleRestore, provider CapsuleKubeProvider) automa.Builder {
+// blockNodeMigration marks an upgrade that ran a breaking-version storage migration.
+type blockNodeMigration struct {
+	applied           bool
+	orphanStatefulSet func(context.Context) error
+}
+
+// CreateBlockNodeCapsule applies the HelmCapsule; legacy is the release being adopted, restore records the pre-apply spec.
+func CreateBlockNodeCapsule(inputs models.BlockNodeInputs, valuesFn func(context.Context) ([]byte, error), reuseValues bool, legacy func() (*release.Release, error), restore *blockNodeCapsuleRestore, mig *blockNodeMigration, provider CapsuleKubeProvider) automa.Builder {
 	return automa.NewStepBuilder().WithId(CreateBlockNodeCapsuleStepId).
 		WithExecute(func(ctx context.Context, stp automa.Step) *automa.Report {
 			kc, err := provider(ctx)
@@ -337,9 +342,11 @@ func CreateBlockNodeCapsule(inputs models.BlockNodeInputs, valuesFn func(context
 				}
 			}
 
+			breaking := mig != nil && mig.applied
+			// Reuse drops keys the new chart adds.
 			valuesMode := operatorv1alpha1.HelmValuesModeReset
-			if reuseValues {
-				valuesMode = operatorv1alpha1.HelmValuesModeReuse
+			if reuseValues && !breaking {
+				valuesMode = operatorv1alpha1.HelmValuesModeResetThenReuse
 			}
 			capsule, err := buildBlockNodeHelmCapsule(inputs, valuesYAML, valuesMode)
 			if err != nil {
@@ -349,6 +356,17 @@ func CreateBlockNodeCapsule(inputs models.BlockNodeInputs, valuesFn func(context
 			}
 
 			capsule.Annotations = freshRetryAnnotation()
+
+			// volumeClaimTemplates are immutable.
+			if breaking {
+				if err := mig.orphanStatefulSet(ctx); err != nil {
+					return automa.StepFailureReport(stp.Id(), automa.WithError(errx.Decorate(err, reasons.PreconditionNotMet,
+						fmt.Sprintf("Check the StatefulSet: kubectl -n %s get statefulset %s%s", inputs.Namespace, blockNodeCapsuleName(inputs), blocknode.ResourceNameSuffix))))
+				}
+				if restore != nil {
+					restore.orphanStatefulSet = mig.orphanStatefulSet
+				}
+			}
 
 			if err := kc.ApplyTyped(ctx, capsule); err != nil {
 				return automa.StepFailureReport(stp.Id(), automa.WithError(errx.Decorate(
@@ -436,8 +454,9 @@ func previousBlockNodeCapsuleSpec(ctx context.Context, kc CapsuleKubeClient, inp
 
 // blockNodeCapsuleRestore passes the pre-apply spec from Create to Wait.
 type blockNodeCapsuleRestore struct {
-	captured bool
-	spec     *operatorv1alpha1.HelmCapsuleSpec
+	captured          bool
+	spec              *operatorv1alpha1.HelmCapsuleSpec
+	orphanStatefulSet func(context.Context) error
 }
 
 // apply restores the pre-apply spec, or deletes the capsule if none existed, so the operator stops retrying.
@@ -448,6 +467,12 @@ func (r *blockNodeCapsuleRestore) apply(ctx context.Context, kc CapsuleKubeClien
 			return err
 		}
 		return waitForResourceGone(ctx, kc, kube.SoloOperatorAPIVersion, string(kube.KindHelmCapsule), inputs.Namespace, name, nil)
+	}
+
+	if r.orphanStatefulSet != nil {
+		if err := r.orphanStatefulSet(ctx); err != nil {
+			logx.As().Warn().Err(err).Str("name", name).Msg("Failed to delete the StatefulSet before restoring the previous chart, continuing")
+		}
 	}
 
 	capsule := &operatorv1alpha1.HelmCapsule{
