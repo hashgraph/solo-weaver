@@ -752,8 +752,6 @@ func TestEnsureOrbit_ExistingOrbitMustMatchTheInstall(t *testing.T) {
 		Namespace: "ns", OrbitName: "orbit", LedgerId: "0x00", ChainId: "295", ProvisionerDaemonEnabled: true,
 	}
 
-	// daemonInputs is `in` with the daemon flag off, used to test a real daemon
-	// conflict (a live true the install wants false — a live false is fillable).
 	daemonOff := in
 	daemonOff.ProvisionerDaemonEnabled = false
 
@@ -765,9 +763,9 @@ func TestEnsureOrbit_ExistingOrbitMustMatchTheInstall(t *testing.T) {
 		wantFill  bool   // true = expect a fill-in (success that re-applies the Orbit)
 	}{
 		{name: "matches", live: orbitSpec(true, "0x00", "295", nil), inputs: in},
-		// A live daemon=true the install wants off is a conflict; a live daemon=false
-		// is indistinguishable from unset and is filled in, not a conflict.
 		{name: "daemon mode conflicts (live true, want false)", live: orbitSpec(true, "0x00", "295", nil), inputs: daemonOff, wantField: "provisionerDaemonEnabled"},
+		// The CRD defaults a present consensus section's daemon flag, so a live false is set.
+		{name: "daemon mode conflicts (live false, want true)", live: orbitSpec(false, "0x00", "295", nil), inputs: in, wantField: "provisionerDaemonEnabled"},
 		{name: "ledgerId differs", live: orbitSpec(true, "0x01", "295", nil), inputs: in, wantField: "ledgerId"},
 		{name: "chainId differs", live: orbitSpec(true, "0x00", "296", nil), inputs: in, wantField: "chainId"},
 		{name: "orbit has a deploymentModel the install does not request", live: orbitSpec(true, "0x00", "295",
@@ -778,7 +776,7 @@ func TestEnsureOrbit_ExistingOrbitMustMatchTheInstall(t *testing.T) {
 			inputs: models.ConsensusNodeInputs{Namespace: "ns", OrbitName: "orbit", LedgerId: "0x00"}},
 		// A minimal Orbit (empty genesis, e.g. created by a block node install) is
 		// adopted: no conflict, and the install fills in its consensus settings.
-		{name: "minimal Orbit is filled in", live: orbitSpec(false, "", "", nil), inputs: in, wantFill: true},
+		{name: "minimal Orbit is filled in", live: map[string]interface{}{}, inputs: in, wantFill: true},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {

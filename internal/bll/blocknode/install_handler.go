@@ -92,7 +92,6 @@ func (h *InstallHandler) BuildWorkflow(
 		daemonConfigStep = []automa.Builder{workflows.BlockNodeDaemonConfigWorkflow(ins.Namespace, daemon.StatuszConfig{BaseURL: ins.StatuszBaseURL, PollInterval: ins.StatuszPollInterval})}
 	}
 
-	// Checked before any host change. solo-operator is installed separately (kube operator install).
 	prechecks := blockNodePrechecks(ins)
 	if ins.OperatorManaged {
 		// A legacy release reaches here only with --force; the capsule apply adopts it.
@@ -102,7 +101,9 @@ func (h *InstallHandler) BuildWorkflow(
 
 	var wb *automa.WorkflowBuilder
 	if currentState.ClusterState.Created {
-		stepList := []automa.Builder{
+		// Prechecks read only the cluster, so they run before any host change.
+		stepList := append([]automa.Builder{}, prechecks...)
+		stepList = append(stepList,
 			// Backwards-compat guard: older released binaries did not create
 			// weaver:2500 during self-install, so the account may be absent on
 			// machines upgraded from an old binary. The global pre-run check only
@@ -111,9 +112,6 @@ func (h *InstallHandler) BuildWorkflow(
 			steps.EnsureWeaverOwnerStep(),
 			// Warn (never block) on non-local storage, before the long install runs.
 			steps.BlockNodeStorageMediaStep(ins.Storage, ins.ChartVersion, managesPlugins),
-		}
-		stepList = append(stepList, prechecks...)
-		stepList = append(stepList,
 			// Static network plane (host firewall + weaver policy persistence +
 			// $EGRESS/$VETH tc shape config), grouped as the "Network Setup" phase.
 			// The host firewall is owned by the block-node workflow (not the generic
@@ -124,6 +122,14 @@ func (h *InstallHandler) BuildWorkflow(
 		stepList = append(stepList, deploySteps...)
 		wb = automa.NewWorkflowBuilder().WithId("block-node-install").Steps(stepList...)
 	} else {
+		// solo-operator needs a running cluster, so the operator path cannot bootstrap one.
+		if ins.OperatorManaged {
+			return nil, errx.Decorate(
+				errorx.IllegalState.New("found no Kubernetes cluster; --experimental installs the block node through solo-operator, which needs one"),
+				reasons.PreconditionNotMet,
+				"Run 'solo-provisioner kube cluster install', then 'solo-provisioner kube operator install', then re-run this command.",
+				"Or drop --experimental to set up the cluster and install the block node with Helm.")
+		}
 		// Standing up Kubernetes writes the system record. ForAction picked
 		// the owned set from /etc/kubernetes/admin.conf before the locks were
 		// taken; this branch follows the refreshed ClusterState.Created. When

@@ -166,10 +166,10 @@ func EnsureOrbit(inputs models.ConsensusNodeInputs, provider CapsuleKubeProvider
 						reasons.PreconditionNotMet,
 						"Verify cluster connectivity and that your kubeconfig has RBAC to read the cluster-scoped solo-operator Orbit CR")))
 				}
-				live := state.ConsensusOrbitStateFromSpec(spec)
+				live := state.LiveConsensusOrbitFromSpec(spec)
 				desired := DesiredOrbitState(inputs)
 
-				// A non-empty live value that differs is a conflict; empty live fields are filled in.
+				// A set live value that differs is a conflict; unset live fields are filled in.
 				if conflicts := desired.Conflicts(live); len(conflicts) > 0 {
 					parts := make([]string, 0, len(conflicts))
 					for _, d := range conflicts {
@@ -184,7 +184,7 @@ func EnsureOrbit(inputs models.ConsensusNodeInputs, provider CapsuleKubeProvider
 						"To change the Orbit, uninstall every consensus node on it (the last uninstall deletes the Orbit)")))
 				}
 
-				if len(desired.Diff(live)) == 0 {
+				if len(desired.Diff(live.ConsensusOrbitState)) == 0 {
 					l.Info().Str("orbit", inputs.OrbitName).Msg("Orbit already matches this install, skipping creation")
 					return automa.StepSuccessReport(stp.Id(), automa.WithMetadata(map[string]string{
 						AlreadyInstalled: "true",

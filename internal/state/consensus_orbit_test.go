@@ -80,42 +80,60 @@ func TestConsensusOrbitState_YAMLRoundTrip(t *testing.T) {
 	assert.Equal(t, in, out)
 }
 
-// TestConsensusOrbitState_Conflicts covers the fill-in semantics: an empty/zero
-// live field is adoptable (not a conflict), only a live value that is set and
-// differs from the desired one conflicts.
+// TestConsensusOrbitState_Conflicts covers the fill-in semantics: a live field
+// the Orbit does not hold is adoptable, only a held value that differs conflicts.
 func TestConsensusOrbitState_Conflicts(t *testing.T) {
 	desired := ConsensusOrbitState{ProvisionerDaemonEnabled: true, LedgerId: "0x00", ChainId: "295"}
+	network := map[string]interface{}{"ledgerId": "0x00", "chainId": "295", "realmId": int64(0), "shardId": int64(0)}
 
-	t.Run("minimal live orbit has no conflicts (all fillable)", func(t *testing.T) {
-		assert.Empty(t, desired.Conflicts(ConsensusOrbitState{}))
-	})
+	tests := []struct {
+		name    string
+		desired ConsensusOrbitState
+		spec    map[string]interface{}
+		want    []string
+	}{
+		{name: "empty spec (block-node Orbit) is all fillable", desired: desired, spec: map[string]interface{}{}},
+		{name: "nil spec is all fillable", desired: desired, spec: nil},
+		{name: "matching live Orbit", desired: desired, spec: map[string]interface{}{
+			"network": network, "consensus": map[string]interface{}{"provisionerDaemonEnabled": true},
+		}},
+		{name: "different ledgerId", desired: desired, spec: map[string]interface{}{
+			"network": map[string]interface{}{"ledgerId": "0x01"},
+		}, want: []string{"ledgerId"}},
+		{name: "live daemon true, desired false", desired: ConsensusOrbitState{LedgerId: "0x00", ChainId: "295"}, spec: map[string]interface{}{
+			"network": network, "consensus": map[string]interface{}{"provisionerDaemonEnabled": true},
+		}, want: []string{"provisionerDaemonEnabled"}},
+		{name: "live daemon false, desired true", desired: desired, spec: map[string]interface{}{
+			"network": network, "consensus": map[string]interface{}{"provisionerDaemonEnabled": false},
+		}, want: []string{"provisionerDaemonEnabled"}},
+		{name: "consensus section with defaulted daemon key omitted", desired: desired, spec: map[string]interface{}{
+			"network": network, "consensus": map[string]interface{}{},
+		}, want: []string{"provisionerDaemonEnabled"}},
+		{name: "no consensus section leaves daemon fillable", desired: desired, spec: map[string]interface{}{"network": network}},
+		{name: "live realm 0, desired realm 1", desired: ConsensusOrbitState{LedgerId: "0x00", ChainId: "295", RealmId: 1, ShardId: 1}, spec: map[string]interface{}{
+			"network": map[string]interface{}{"ledgerId": "0x00"},
+		}, want: []string{"realmId", "shardId"}},
+		{name: "no network section leaves realm and shard fillable", desired: ConsensusOrbitState{RealmId: 1, ShardId: 1}, spec: map[string]interface{}{}},
+		{name: "live requireDigestOnDeploy false, desired true", desired: ConsensusOrbitState{RequireDigestOnDeploy: true}, spec: map[string]interface{}{
+			"requireDigestOnDeploy": false,
+		}, want: []string{"requireDigestOnDeploy"}},
+		{name: "live requireDigestOnDeploy true, desired false", desired: ConsensusOrbitState{}, spec: map[string]interface{}{
+			"requireDigestOnDeploy": true,
+		}, want: []string{"requireDigestOnDeploy"}},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			var got []string
+			for _, d := range tc.desired.Conflicts(LiveConsensusOrbitFromSpec(tc.spec)) {
+				got = append(got, d.Field)
+			}
+			assert.Equal(t, tc.want, got)
+		})
+	}
 
-	t.Run("empty live fields are fillable even when desired sets them", func(t *testing.T) {
-		live := ConsensusOrbitState{} // empty ledger/chain, daemon false
+	t.Run("fillable fields still show in Diff so EnsureOrbit applies", func(t *testing.T) {
+		live := LiveConsensusOrbitFromSpec(map[string]interface{}{})
 		assert.Empty(t, desired.Conflicts(live))
-		// Diff still reports them so EnsureOrbit knows to apply (fill in).
-		assert.NotEmpty(t, desired.Diff(live))
-	})
-
-	t.Run("live ledgerId set and different is a conflict", func(t *testing.T) {
-		live := ConsensusOrbitState{LedgerId: "0x01"}
-		c := desired.Conflicts(live)
-		require.Len(t, c, 1)
-		assert.Equal(t, "ledgerId", c[0].Field)
-	})
-
-	t.Run("live daemon true the desired wants false is a conflict", func(t *testing.T) {
-		d := ConsensusOrbitState{LedgerId: "0x00", ChainId: "295"} // daemon false
-		c := d.Conflicts(ConsensusOrbitState{ProvisionerDaemonEnabled: true, LedgerId: "0x00", ChainId: "295"})
-		require.Len(t, c, 1)
-		assert.Equal(t, "provisionerDaemonEnabled", c[0].Field)
-	})
-
-	t.Run("live daemon false is fillable (not a conflict) even when desired true", func(t *testing.T) {
-		assert.Empty(t, desired.Conflicts(ConsensusOrbitState{LedgerId: "0x00", ChainId: "295"}))
-	})
-
-	t.Run("matching live orbit has no conflicts", func(t *testing.T) {
-		assert.Empty(t, desired.Conflicts(desired))
+		assert.NotEmpty(t, desired.Diff(live.ConsensusOrbitState))
 	})
 }

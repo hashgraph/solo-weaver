@@ -68,6 +68,8 @@ adds first (see the prerequisite below).
 > is **not** installed by `kube cluster install`. Install it first with
 > `sudo solo-provisioner kube operator install`. Each command fails fast with that
 > guidance, before any network or storage change, if the operator (or its CRDs) is missing.
+> On a host with no cluster, `install --experimental` refuses before any change: run
+> `kube cluster install` and `kube operator install` first.
 >
 > **Co-locating with a consensus node.** A block node and a consensus node can share a
 > namespace and Orbit. Use the same `--namespace` for both and set the consensus
