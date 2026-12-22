@@ -180,6 +180,20 @@ func TestResolveStartPolicy(t *testing.T) {
 	})
 }
 
+// flattenStepIDs lists the leaf step IDs of a workflow, in order, descending into phases.
+func flattenStepIDs(t *testing.T, stp automa.Step) []string {
+	t.Helper()
+	wf, ok := stp.(automa.Workflow)
+	if !ok {
+		return []string{stp.Id()}
+	}
+	var ids []string
+	for _, s := range wf.Steps() {
+		ids = append(ids, flattenStepIDs(t, s)...)
+	}
+	return ids
+}
+
 // The reconcile wait runs after the apply and before the status report.
 func TestInstall_BuildWorkflow_WaitsForReconcileAfterCreate(t *testing.T) {
 	h := &InstallHandler{}

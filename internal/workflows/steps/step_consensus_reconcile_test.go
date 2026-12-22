@@ -228,17 +228,3 @@ func runReport(t *testing.T, fake *fakeCapsuleClient) *automa.Report {
 	require.NoError(t, err)
 	return step.Execute(context.Background())
 }
-
-// captureStepDetails records the StepDetail lines for the test.
-func captureStepDetails(t *testing.T) *[]string {
-	t.Helper()
-	orig := notify.As().StepDetail
-	t.Cleanup(func() { notify.SetDefault(&notify.Handler{StepDetail: orig}) })
-	var lines []string
-	notify.SetDefault(&notify.Handler{
-		StepDetail: func(_ context.Context, _ automa.Step, msg string, _ ...interface{}) {
-			lines = append(lines, msg)
-		},
-	})
-	return &lines
-}
