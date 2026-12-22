@@ -4,10 +4,13 @@ package steps
 
 import (
 	"context"
+	"encoding/json"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/automa-saga/automa"
+	"github.com/automa-saga/errx"
 	operatorv1alpha1 "github.com/hashgraph/solo-operator/api/v1alpha1"
 	"github.com/hashgraph/solo-weaver/internal/kube"
 	"github.com/hashgraph/solo-weaver/pkg/models"
@@ -16,6 +19,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"helm.sh/helm/v3/pkg/chart"
 	"helm.sh/helm/v3/pkg/release"
+	apiextv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 )
 
@@ -175,6 +179,30 @@ func TestCreateBlockNodeCapsule_BreakingMigrationOrphansStatefulSetAndResets(t *
 	assert.NotNil(t, restore.orphanStatefulSet, "a restore must orphan-delete the StatefulSet again")
 }
 
+func TestCreateBlockNodeCapsule_RejectedCapsuleKeepsStatefulSet(t *testing.T) {
+	fake := &fakeCapsuleClient{existing: map[string]string{}, dryRunErr: errorx.IllegalArgument.New("admission denied")}
+	rec := &orphanRecorder{fake: fake}
+
+	rpt := runCreateBlockNodeCapsuleWith(t, fake, true, legacyRelease("0.26.2", nil), &blockNodeCapsuleRestore{}, &blockNodeMigration{applied: true, orphanStatefulSet: rec.orphan})
+
+	assert.Equal(t, automa.StatusFailed, rpt.Status)
+	assert.Equal(t, []string{"block-node"}, fake.dryRuns)
+	assert.Empty(t, rec.appliedSeen, "a capsule the server rejects must not cost the StatefulSet")
+	assert.Empty(t, fake.applied)
+}
+
+func TestCreateBlockNodeCapsule_ApplyFailureAfterOrphanSaysToRerun(t *testing.T) {
+	fake := &fakeCapsuleClient{existing: map[string]string{}, applyErrs: []error{errorx.ExternalError.New("connection refused")}}
+	rec := &orphanRecorder{fake: fake}
+
+	rpt := runCreateBlockNodeCapsuleWith(t, fake, true, legacyRelease("0.26.2", nil), &blockNodeCapsuleRestore{}, &blockNodeMigration{applied: true, orphanStatefulSet: rec.orphan})
+
+	assert.Equal(t, automa.StatusFailed, rpt.Status)
+	assert.Equal(t, []int{0}, rec.appliedSeen)
+	hints, _ := errx.Hints(rpt.Error)
+	assert.Contains(t, strings.Join(hints, "\n"), "re-run this command to recreate it")
+}
+
 func TestCreateBlockNodeCapsule_NoMigrationKeepsStatefulSet(t *testing.T) {
 	fake := &fakeCapsuleClient{existing: map[string]string{}}
 	restore := &blockNodeCapsuleRestore{}
@@ -331,6 +359,50 @@ func TestWaitForBlockNodeCapsuleReady_FailureOrphansStatefulSetBeforeRestore(t *
 	assert.Equal(t, automa.StatusFailed, rpt.Status)
 	assert.Equal(t, []int{0}, rec.appliedSeen, "the StatefulSet is orphan-deleted before the previous spec is applied")
 	assert.Len(t, fake.appliedObjs, 1, "a failed orphan-delete does not block the restore")
+}
+
+func runOrphanedRestore(t *testing.T, statefulSetBack bool) (*fakeCapsuleClient, *automa.Report, *bool) {
+	t.Helper()
+	fake := capsuleStatus(string(operatorv1alpha1.PhaseFailed), "False", 2, 2)
+	fake.existing = map[string]string{}
+	if statefulSetBack {
+		fake.existing["block-node-block-node-server"] = ""
+	}
+	cleaned := false
+	previous := &operatorv1alpha1.HelmCapsuleSpec{
+		Chart:  operatorv1alpha1.HelmChartSpec{Chart: "block-node-server", Version: "0.26.2"},
+		Values: &apiextv1.JSON{Raw: []byte(`{"replicaCount":1}`)},
+	}
+	restore := &blockNodeCapsuleRestore{
+		captured: true, spec: previous,
+		orphanStatefulSet: func(context.Context) error { return nil },
+		cleanupStorage:    func(context.Context) { cleaned = true },
+	}
+	provider := func(context.Context) (CapsuleKubeClient, error) { return readyOnApply{fake}, nil }
+	return fake, runWaitReadyWith(t, provider, restore), &cleaned
+}
+
+func TestWaitForBlockNodeCapsuleReady_OrphanedRestoreForcesAHelmRun(t *testing.T) {
+	fake, rpt, cleaned := runOrphanedRestore(t, true)
+
+	assert.Equal(t, automa.StatusFailed, rpt.Status)
+	require.Len(t, fake.appliedObjs, 1)
+	values := map[string]any{}
+	require.NoError(t, json.Unmarshal(fake.appliedObjs[0].(*operatorv1alpha1.HelmCapsule).Spec.Values.Raw, &values))
+	assert.NotEmpty(t, values[restoreNonceKey], "an unchanged values hash would make the operator skip Helm and leave no StatefulSet")
+	assert.EqualValues(t, 1, values["replicaCount"])
+	assert.True(t, *cleaned, "the migration PV/PVCs go once the previous chart is back")
+	hints, _ := errx.Hints(rpt.Error)
+	assert.Contains(t, strings.Join(hints, "\n"), "previous block node spec was restored")
+}
+
+func TestWaitForBlockNodeCapsuleReady_OrphanedRestoreWithoutStatefulSetFails(t *testing.T) {
+	_, rpt, cleaned := runOrphanedRestore(t, false)
+
+	assert.Equal(t, automa.StatusFailed, rpt.Status)
+	assert.False(t, *cleaned, "storage stays while the restore is incomplete")
+	hints, _ := errx.Hints(rpt.Error)
+	assert.Contains(t, strings.Join(hints, "\n"), "Restoring the previous block node spec also failed")
 }
 
 func TestWaitForBlockNodeCapsuleReady_FailureWithoutPreviousDeletesCapsule(t *testing.T) {

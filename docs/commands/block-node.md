@@ -529,7 +529,9 @@ sudo solo-provisioner block node upgrade --profile=mainnet \
 > freshly-rendered values. An upgrade that adds storage always uses `Reset` and first
 > orphan-deletes the StatefulSet, as the direct-Helm path does. The capsule is applied with `atomic` and `maxAttempts: 1`: one
 > attempt, rolled back on failure, never retried by the operator. If it fails,
-> solo-provisioner restores the previous spec. `--timeout` is the operator's Helm budget, and
+> solo-provisioner restores the previous spec. After a storage migration the restore forces a
+> Helm run to recreate the StatefulSet, checks that it exists, and then deletes the PV/PVCs
+> the migration created. `--timeout` is the operator's Helm budget, and
 > also bounds the wait for the pod to become ready afterwards (at least 5m). The capsule always
 > sets `replicaCount: 1`, so a `0` reused from an older `--no-scale-up` never stops the node.
 > After the capsule is ready solo-provisioner scales the StatefulSet to 1 replica itself

@@ -371,7 +371,7 @@ func ensureBlockNodeStorageMigrations(inputs models.BlockNodeInputs, mig *blockN
 				return automa.StepFailureReport(stp.Id(), automa.WithError(err))
 			}
 
-			wf, err := blocknode.BuildStorageMigrationWorkflow(manager, inputs.Profile, inputs.ValuesFile)
+			wf, cleanup, err := blocknode.BuildStorageMigrationWorkflow(manager, inputs.Profile, inputs.ValuesFile)
 			if err != nil {
 				return automa.StepFailureReport(stp.Id(), automa.WithError(err))
 			}
@@ -387,7 +387,7 @@ func ensureBlockNodeStorageMigrations(inputs models.BlockNodeInputs, mig *blockN
 			if report := workflow.Execute(ctx); report.Error != nil {
 				return automa.StepFailureReport(stp.Id(), automa.WithError(report.Error))
 			}
-			mig.applied = true
+			mig.applied, mig.cleanupStorage = true, cleanup
 			return automa.StepSuccessReport(stp.Id())
 		}).
 		WithPrepare(func(ctx context.Context, stp automa.Step) (context.Context, error) {
