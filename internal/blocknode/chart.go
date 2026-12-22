@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/automa-saga/logx"
 	"github.com/hashgraph/solo-weaver/internal/kube"
 	"github.com/hashgraph/solo-weaver/pkg/helm"
 	"github.com/joomcode/errorx"
@@ -335,24 +336,28 @@ func (m *Manager) GetInstalledVersion() (string, error) {
 	return "", nil
 }
 
-// PodDiagnostics returns a slice of human-readable lines describing the current
-// state of block-node pods and their recent Warning events. Intended to be
-// appended to a Helm timeout error so operators see live cluster state rather
-// than static kubectl hints. All internal errors are suppressed — the caller
-// always receives a slice (possibly nil on total failure).
+// PodLister lists cluster resources; *kube.Client satisfies it.
+type PodLister interface {
+	List(ctx context.Context, kind kube.ResourceKind, namespace string, opts kube.WaitOptions) (*unstructured.UnstructuredList, error)
+}
+
+// PodDiagnostics describes the block-node pods and their recent Warning events, for a timeout error.
 func (m *Manager) PodDiagnostics(ctx context.Context) []string {
-	pods, err := m.kubeClient.List(ctx, kube.KindPod, m.blockNodeInputs.Namespace, kube.WaitOptions{
-		LabelSelector: PodLabelSelector,
-	})
-	if err != nil {
-		m.logger.Warn().Err(err).Msg("pod diagnostics: failed to list pods")
+	return PodDiagnostics(ctx, m.kubeClient, m.blockNodeInputs.Namespace, PodLabelSelector)
+}
+
+// PodDiagnostics describes the pods matching selector and their recent Warning events; errors are logged, never returned.
+func PodDiagnostics(ctx context.Context, kc PodLister, namespace, selector string) []string {
+	pods, err := kc.List(ctx, kube.KindPod, namespace, kube.WaitOptions{LabelSelector: selector})
+	if err != nil || pods == nil {
+		logx.As().Warn().Err(err).Msg("pod diagnostics: failed to list pods")
 		return nil
 	}
 
 	var lines []string
 
 	if len(pods.Items) == 0 {
-		lines = append(lines, fmt.Sprintf("  no block-node pods found in namespace %s", m.blockNodeInputs.Namespace))
+		lines = append(lines, fmt.Sprintf("  no block-node pods found in namespace %s", namespace))
 		return lines
 	}
 
@@ -360,6 +365,9 @@ func (m *Manager) PodDiagnostics(ctx context.Context) []string {
 		pod := &pods.Items[i]
 		phase, _, _ := unstructured.NestedString(pod.Object, "status", "phase")
 		lines = append(lines, fmt.Sprintf("  pod/%s  phase=%s", pod.GetName(), phase))
+		if unschedulable := unschedulableReason(pod.Object); unschedulable != "" {
+			lines = append(lines, "    "+unschedulable)
+		}
 
 		for _, statusKey := range []string{"initContainerStatuses", "containerStatuses"} {
 			statuses, _, _ := unstructured.NestedSlice(pod.Object, "status", statusKey)
@@ -388,11 +396,11 @@ func (m *Manager) PodDiagnostics(ctx context.Context) []string {
 		}
 	}
 
-	events, err := m.kubeClient.List(ctx, kube.KindEvent, m.blockNodeInputs.Namespace, kube.WaitOptions{
+	events, err := kc.List(ctx, kube.KindEvent, namespace, kube.WaitOptions{
 		FieldSelector: "involvedObject.kind=Pod",
 	})
-	if err != nil {
-		m.logger.Warn().Err(err).Msg("pod diagnostics: failed to list pod events")
+	if err != nil || events == nil {
+		logx.As().Warn().Err(err).Msg("pod diagnostics: failed to list pod events")
 		return lines
 	}
 
@@ -419,6 +427,17 @@ func (m *Manager) PodDiagnostics(ctx context.Context) []string {
 	}
 
 	return lines
+}
+
+func unschedulableReason(pod map[string]any) string {
+	conditions, _, _ := unstructured.NestedSlice(pod, "status", "conditions")
+	for _, c := range conditions {
+		cond, _ := c.(map[string]any)
+		if cond["type"] == "PodScheduled" && cond["status"] == "False" {
+			return strings.TrimSpace(fmt.Sprintf("unscheduled: %v: %v", cond["reason"], cond["message"]))
+		}
+	}
+	return ""
 }
 
 // GetReleaseValues returns the user-supplied values from the currently installed release.

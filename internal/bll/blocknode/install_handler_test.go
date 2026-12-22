@@ -189,7 +189,9 @@ func TestInstallHandler_BuildWorkflow_NoClusterOperatorManagedIsRefused(t *testi
 			h := newMinimalInstallHandler(managed...)
 			noCluster := state.State{StateRecord: state.StateRecord{ClusterState: state.ClusterState{Created: false}}}
 
-			wb, err := h.BuildWorkflow(noCluster, installInputs("/mnt/storage", false))
+			ins := installInputs("/mnt/storage", false)
+			ins.Custom.Profile = models.ProfileLocal
+			wb, err := h.BuildWorkflow(noCluster, ins)
 			require.Nil(t, wb)
 			require.ErrorContains(t, err, "found no Kubernetes cluster; --experimental")
 			reason, ok := errx.ReasonOf(err)
@@ -198,8 +200,8 @@ func TestInstallHandler_BuildWorkflow_NoClusterOperatorManagedIsRefused(t *testi
 			hints, ok := errx.Hints(err)
 			require.True(t, ok, "no hints attached")
 			require.Len(t, hints, 2)
-			require.Contains(t, hints[0], "kube cluster install")
-			require.Contains(t, hints[0], "kube operator install")
+			require.Contains(t, hints[0], "sudo solo-provisioner kube cluster install --profile local --node-type block")
+			require.Contains(t, hints[0], "sudo solo-provisioner kube operator install")
 			require.Contains(t, hints[1], "drop --experimental")
 		})
 	}

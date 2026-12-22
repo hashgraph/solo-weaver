@@ -21,6 +21,7 @@ import (
 	"helm.sh/helm/v3/pkg/release"
 	apiextv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
 	kerrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
@@ -165,7 +166,27 @@ func TestCreateBlockNodeCapsule_RecordsAttemptBeforeApply(t *testing.T) {
 	rpt := runCreateBlockNodeCapsule(t, fake, true, mustNotReadLegacy(t, "legacy release must not be read when the HelmCapsule exists"), restore)
 
 	require.Equal(t, automa.StatusSuccess, rpt.Status, "%v", rpt.Error)
-	assert.Equal(t, capsuleAttempt{generation: 3, failedHash: "h/t1", failedAttempts: 1}, restore.before)
+	assert.Equal(t, capsuleAttempt{
+		token:          appliedCapsule(t, fake).Annotations[operatorv1alpha1.HelmCapsuleRetryAnnotation],
+		failedHash:     "h/t1",
+		failedAttempts: 1,
+		ready:          "RetriesExhausted giving up after 1 failed attempt(s); see status.lastFailure",
+	}, restore.before)
+}
+
+func TestCreateBlockNodeCapsule_ReadsTheCapsuleOnceBeforeOrphaning(t *testing.T) {
+	fake := &fakeCapsuleClient{objects: map[string]map[string]interface{}{
+		"block-node": bnCapsuleObj(string(operatorv1alpha1.PhaseSucceeded), "True", 2, 2, attemptState{}),
+	}}
+	s := &scriptedCapsule{fakeCapsuleClient: fake, gets: []scriptedGet{{obj: fake.objects["block-node"]}}}
+	rec := &orphanRecorder{fake: fake}
+	step, err := CreateBlockNodeCapsule(bnCapsuleInputs(), staticValues("replicaCount: 1\n"), true, mustNotReadLegacy(t, "the capsule exists"), &blockNodeCapsuleRestore{}, &blockNodeMigration{applied: true, orphanStatefulSet: rec.orphan}, s.provider()).Build()
+	require.NoError(t, err)
+
+	rpt := step.Execute(context.Background())
+
+	require.Equal(t, automa.StatusSuccess, rpt.Status, "%v", rpt.Error)
+	assert.Equal(t, 1, s.calls, "the restore target and the attempt baseline come from one read, taken before the StatefulSet is orphaned")
 }
 
 func TestCreateBlockNodeCapsule_NoReuseResetsValues(t *testing.T) {
@@ -303,6 +324,24 @@ func runWaitReadyFor(t *testing.T, provider CapsuleKubeProvider, restore *blockN
 	return step.Execute(context.Background())
 }
 
+// startedFrom is the restore state of an apply with token over live.
+func startedFrom(live map[string]interface{}, token string) *blockNodeCapsuleRestore {
+	applied := &operatorv1alpha1.HelmCapsule{ObjectMeta: metav1.ObjectMeta{Annotations: map[string]string{operatorv1alpha1.HelmCapsuleRetryAnnotation: token}}}
+	return &blockNodeCapsuleRestore{before: capsuleAttemptOf(live, applied)}
+}
+
+func withReady(obj map[string]interface{}, reason, message string) map[string]interface{} {
+	status := obj["status"].(map[string]interface{})
+	status["conditions"] = []interface{}{map[string]interface{}{"type": "Ready", "status": "False", "reason": reason, "message": message}}
+	return obj
+}
+
+func runWaitHints(t *testing.T, rpt *automa.Report) string {
+	t.Helper()
+	hints, _ := errx.Hints(rpt.Error)
+	return strings.Join(hints, "\n")
+}
+
 func capsuleStatus(phase, ready string, generation, observed int64) *fakeCapsuleClient {
 	return &fakeCapsuleClient{objects: map[string]map[string]interface{}{"block-node": bnCapsuleObj(phase, ready, generation, observed, attemptState{})}}
 }
@@ -366,11 +405,53 @@ func TestWaitForBlockNodeCapsuleReady_FailedShowsLastFailure(t *testing.T) {
 		"block-node": bnCapsuleObj(string(operatorv1alpha1.PhaseFailed), "False", 2, 2, attemptState{failedHash: "h/t", failedAttempts: 1, lastFailure: helmTemplateError}),
 	}}
 
-	rpt := runWaitReady(t, fake)
+	rpt := runWaitReadyWith(t, fake.provider(), startedFrom(nil, "t"))
 
 	assert.Equal(t, automa.StatusFailed, rpt.Status)
 	assert.Contains(t, rpt.Error.Error(), helmTemplateError)
 	assert.NotContains(t, rpt.Error.Error(), "see status.lastFailure", "the restore clears status.lastFailure, so the error must carry it")
+}
+
+func TestWaitForBlockNodeCapsuleReady_OlderAttemptFailureIsNotOurs(t *testing.T) {
+	stale := bnCapsuleObj(string(operatorv1alpha1.PhaseFailed), "False", 2, 2, failedAttempt)
+	s := &scriptedCapsule{fakeCapsuleClient: &fakeCapsuleClient{}, gets: []scriptedGet{
+		{obj: bnCapsuleObj(string(operatorv1alpha1.PhaseFailed), "False", 3, 3, attemptState{failedHash: "h/t1", failedAttempts: 2, lastFailure: "the in-flight older attempt"})},
+		{obj: bnCapsuleObj(string(operatorv1alpha1.PhaseFailed), "False", 3, 3, attemptState{failedHash: "h2/t2", failedAttempts: 1, lastFailure: helmTemplateError})},
+	}}
+
+	rpt := runWaitReadyFor(t, s.provider(), startedFrom(stale, "t2"), time.Minute)
+
+	assert.Equal(t, automa.StatusFailed, rpt.Status)
+	assert.Equal(t, 2, s.calls, "a failure under another retry token must not end the wait")
+	assert.Contains(t, rpt.Error.Error(), helmTemplateError)
+	assert.NotContains(t, rpt.Error.Error(), "the in-flight older attempt")
+}
+
+func TestWaitForBlockNodeCapsuleReady_FailureBeforeHelmEndsTheWait(t *testing.T) {
+	stale := withReady(bnCapsuleObj(string(operatorv1alpha1.PhaseFailed), "False", 2, 2, failedAttempt), "HelmFailed", "an older failure")
+	s := &scriptedCapsule{fakeCapsuleClient: &fakeCapsuleClient{}, gets: []scriptedGet{
+		{obj: stale},
+		{obj: withReady(bnCapsuleObj(string(operatorv1alpha1.PhaseFailed), "False", 2, 2, failedAttempt), "ValuesBuildFailed", "building release values: configmap not found")},
+	}}
+
+	rpt := runWaitReadyFor(t, s.provider(), startedFrom(stale, "t2"), time.Minute)
+
+	assert.Equal(t, automa.StatusFailed, rpt.Status)
+	assert.Equal(t, 2, s.calls, "a new Ready condition without a Helm run fails at once")
+	assert.Contains(t, rpt.Error.Error(), "ValuesBuildFailed building release values: configmap not found")
+	assert.NotContains(t, rpt.Error.Error(), "an older failure")
+}
+
+func TestWaitForBlockNodeCapsuleReady_TimeoutNamesTheReadyCondition(t *testing.T) {
+	fake := &fakeCapsuleClient{objects: map[string]map[string]interface{}{
+		"block-node": withReady(bnCapsuleObj(string(operatorv1alpha1.PhaseFailed), "False", 2, 2, failedAttempt), "ValuesBuildFailed", "configmap not found"),
+	}}
+
+	rpt := runWaitReadyWith(t, fake.provider(), startedFrom(fake.objects["block-node"], "t2"))
+
+	assert.Equal(t, automa.StatusFailed, rpt.Status)
+	assert.Contains(t, rpt.Error.Error(), "timed out")
+	assert.Contains(t, rpt.Error.Error(), "ready condition: ValuesBuildFailed configmap not found", "an unchanged pre-Helm failure still reaches the timeout text")
 }
 
 func TestWaitForBlockNodeCapsuleReady_IdenticalReapplyWaitsForNewAttempt(t *testing.T) {
@@ -380,7 +461,7 @@ func TestWaitForBlockNodeCapsuleReady_IdenticalReapplyWaitsForNewAttempt(t *test
 		{obj: bnCapsuleObj(string(operatorv1alpha1.PhaseFailed), "False", 2, 2, attemptState{failedHash: "h/t2", failedAttempts: 1, lastFailure: helmTemplateError})},
 	}}
 
-	rpt := runWaitReadyFor(t, s.provider(), &blockNodeCapsuleRestore{before: capsuleAttemptOf(stale)}, time.Minute)
+	rpt := runWaitReadyFor(t, s.provider(), startedFrom(stale, "t2"), time.Minute)
 
 	assert.Equal(t, automa.StatusFailed, rpt.Status)
 	assert.Equal(t, 3, s.calls, "the stale Failed phase must not end the wait")
@@ -395,7 +476,7 @@ func TestWaitForBlockNodeCapsuleReady_IdenticalReapplySucceeds(t *testing.T) {
 		{obj: bnCapsuleObj(string(operatorv1alpha1.PhaseSucceeded), "True", 2, 2, failedAttempt)},
 	}}
 
-	rpt := runWaitReadyFor(t, s.provider(), &blockNodeCapsuleRestore{before: capsuleAttemptOf(stale)}, time.Minute)
+	rpt := runWaitReadyFor(t, s.provider(), startedFrom(stale, "t2"), time.Minute)
 
 	assert.Equal(t, automa.StatusSuccess, rpt.Status, "%v", rpt.Error)
 }
@@ -404,7 +485,7 @@ func TestWaitForBlockNodeCapsuleReady_IdenticalReapplyOnHealthyIsReady(t *testin
 	healthy := bnCapsuleObj(string(operatorv1alpha1.PhaseSucceeded), "True", 2, 2, attemptState{})
 	s := &scriptedCapsule{fakeCapsuleClient: &fakeCapsuleClient{}, gets: []scriptedGet{{obj: healthy}}}
 
-	rpt := runWaitReadyFor(t, s.provider(), &blockNodeCapsuleRestore{before: capsuleAttemptOf(healthy)}, time.Minute)
+	rpt := runWaitReadyFor(t, s.provider(), startedFrom(healthy, "t2"), time.Minute)
 
 	assert.Equal(t, automa.StatusSuccess, rpt.Status, "%v", rpt.Error)
 	assert.Equal(t, 1, s.calls)
@@ -468,7 +549,9 @@ func TestWaitForBlockNodeCapsuleReady_TimeoutNamesThePodProblem(t *testing.T) {
 	rpt := runWaitReady(t, fake)
 
 	assert.Equal(t, automa.StatusFailed, rpt.Status)
-	assert.Contains(t, rpt.Error.Error(), `pod block-node-block-node-server-0: Unschedulable: 0/1 nodes are available: persistentvolumeclaim "application-state-storage-pvc" not found.`)
+	hints := runWaitHints(t, rpt)
+	assert.Contains(t, hints, "pod/block-node-block-node-server-0")
+	assert.Contains(t, hints, `unscheduled: Unschedulable: 0/1 nodes are available: persistentvolumeclaim "application-state-storage-pvc" not found.`)
 }
 
 func TestWaitForBlockNodeCapsuleReady_TimeoutNamesTheContainerProblem(t *testing.T) {
@@ -484,7 +567,9 @@ func TestWaitForBlockNodeCapsuleReady_TimeoutNamesTheContainerProblem(t *testing
 
 	rpt := runWaitReady(t, fake)
 
-	assert.Contains(t, rpt.Error.Error(), "container block-node-server ImagePullBackOff: Back-off pulling image")
+	hints := runWaitHints(t, rpt)
+	assert.Contains(t, hints, "container/block-node-server  ready=false  waiting=ImagePullBackOff")
+	assert.Contains(t, hints, "Back-off pulling image")
 }
 
 func TestWaitForBlockNodeCapsuleReady_SucceededCurrentGeneration(t *testing.T) {
@@ -524,7 +609,8 @@ func TestWaitForBlockNodeCapsuleReady_FailureRestoresPreviousSpec(t *testing.T) 
 		"block-node": bnCapsuleObj(string(operatorv1alpha1.PhaseFailed), "False", 2, 2, attemptState{failedHash: "h/t", failedAttempts: 1, lastFailure: helmTemplateError}),
 	}}
 	previous := &operatorv1alpha1.HelmCapsuleSpec{Chart: operatorv1alpha1.HelmChartSpec{Chart: "block-node-server", Version: "0.40.0"}, ValuesMode: operatorv1alpha1.HelmValuesModeReuse}
-	restore := &blockNodeCapsuleRestore{captured: true, spec: previous}
+	restore := startedFrom(nil, "t")
+	restore.captured, restore.spec = true, previous
 	provider := func(context.Context) (CapsuleKubeClient, error) { return readyOnApply{fake}, nil }
 
 	rpt := runWaitReadyWith(t, provider, restore)
@@ -595,6 +681,19 @@ func TestWaitForBlockNodeCapsuleReady_OrphanedRestoreWithoutStatefulSetFails(t *
 	assert.False(t, *cleaned, "storage stays while the restore is incomplete")
 	hints, _ := errx.Hints(rpt.Error)
 	assert.Contains(t, strings.Join(hints, "\n"), "Restoring the previous block node spec also failed")
+}
+
+func TestWaitForBlockNodeCapsuleReady_TimeoutWhileRunningSkipsTheRestore(t *testing.T) {
+	fake := capsuleStatus(string(operatorv1alpha1.PhaseRunning), "False", 2, 2)
+	fake.existing = map[string]string{"block-node": ""}
+	previous := &operatorv1alpha1.HelmCapsuleSpec{Chart: operatorv1alpha1.HelmChartSpec{Chart: "block-node-server", Version: "0.40.0"}}
+
+	rpt := runWaitReadyWith(t, fake.provider(), &blockNodeCapsuleRestore{captured: true, spec: previous})
+
+	assert.Equal(t, automa.StatusFailed, rpt.Status)
+	assert.Empty(t, fake.applied, "the operator may still be rolling back, so the previous spec is not applied over it")
+	assert.Empty(t, fake.deleted)
+	assert.Contains(t, runWaitHints(t, rpt), "still applying the change")
 }
 
 func TestWaitForBlockNodeCapsuleReady_FailureWithoutPreviousDeletesCapsule(t *testing.T) {

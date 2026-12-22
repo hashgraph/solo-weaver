@@ -533,8 +533,10 @@ sudo solo-provisioner block node upgrade --profile=mainnet \
 > attempt, rolled back on failure, never retried by the operator. If it fails,
 > solo-provisioner restores the previous spec. After a storage migration the restore forces a
 > Helm run to recreate the StatefulSet, checks that it exists, and then deletes the PV/PVCs
-> the migration created. `--timeout` is the operator's Helm budget, and
-> also bounds the wait for the pod to become ready afterwards (at least 5m). The capsule always
+> the migration created. `--timeout` is the operator's Helm budget; solo-provisioner waits up
+> to twice that, plus a minute, to cover the rollback, and does not restore while the operator
+> is still applying the change. `--timeout` also bounds the wait for the pod to become ready
+> afterwards (at least 5m). The capsule always
 > sets `replicaCount: 1`, so a `0` reused from an older `--no-scale-up` never stops the node.
 > After the capsule is ready solo-provisioner scales the StatefulSet to 1 replica itself
 > (solo-operator skips an unchanged release, so a node left stopped would otherwise stay down),

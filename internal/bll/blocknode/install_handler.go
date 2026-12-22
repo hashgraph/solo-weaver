@@ -4,6 +4,7 @@ package blocknode
 
 import (
 	"context"
+	"fmt"
 
 	"github.com/automa-saga/automa"
 	"github.com/automa-saga/errx"
@@ -127,7 +128,7 @@ func (h *InstallHandler) BuildWorkflow(
 			return nil, errx.Decorate(
 				errorx.IllegalState.New("found no Kubernetes cluster; --experimental installs the block node through solo-operator, which needs one"),
 				reasons.PreconditionNotMet,
-				"Run 'solo-provisioner kube cluster install', then 'solo-provisioner kube operator install', then re-run this command.",
+				fmt.Sprintf("Run 'sudo solo-provisioner kube cluster install --profile %s --node-type block', then 'sudo solo-provisioner kube operator install', then re-run this command.", ins.Profile),
 				"Or drop --experimental to set up the cluster and install the block node with Helm.")
 		}
 		// Standing up Kubernetes writes the system record. ForAction picked
