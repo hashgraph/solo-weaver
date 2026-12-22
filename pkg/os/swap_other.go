@@ -11,7 +11,11 @@
 
 package os
 
-import "github.com/joomcode/errorx"
+import (
+	"context"
+
+	"github.com/joomcode/errorx"
+)
 
 // SwapOn flags, kept in parity with the Linux implementation.
 const (
@@ -31,14 +35,11 @@ func SwapOffAll() error { return errSwapUnsupported }
 // SwapOn is unsupported on non-Linux platforms.
 func SwapOn(_ string, _ int) error { return errSwapUnsupported }
 
-// SwapOnAll is unsupported on non-Linux platforms.
-func SwapOnAll() error { return errSwapUnsupported }
-
 // SwapInUse is unsupported on non-Linux platforms.
 func SwapInUse() (bool, error) { return false, errSwapUnsupported }
 
 // DisableSwap is unsupported on non-Linux platforms.
-func DisableSwap() error { return errSwapUnsupported }
+func DisableSwap(_ context.Context) (SwapChanges, error) { return SwapChanges{}, errSwapUnsupported }
 
-// EnableSwap is unsupported on non-Linux platforms.
-func EnableSwap() error { return errSwapUnsupported }
+// RestoreSwap is unsupported on non-Linux platforms.
+func RestoreSwap(_ context.Context, _ SwapChanges) error { return errSwapUnsupported }

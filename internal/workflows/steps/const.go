@@ -29,7 +29,6 @@ const (
 	// only when it is set.
 	KubeadmInitSucceeded = "steps.kubeadm-init-succeeded"
 
-	SwapDisabledByThisStep       = "swapDisabled"
 	SysctlFilesCreatedByThisStep = "sysctlFilesCreated"
 
 	// FirewallCreatedByThisStep records whether NetworkFirewallCreate actually
