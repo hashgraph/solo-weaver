@@ -79,8 +79,8 @@ var (
 			// the persisted install-time traffic-shaping decision. When that decision
 			// was "enabled", ensure the daemon service is running so the block-node
 			// traffic-shaper monitor (re-asserted in daemon.yaml by the workflow)
-			// actually runs. It is a no-op when the daemon is already up, which is the
-			// normal case for an already-shaped block node.
+			// actually runs. When the daemon is already up, the normal case for an
+			// already-shaped block node, it only checks that the daemon runs block-node.
 			//
 			// If the persisted decision can't be read, skip activation rather than
 			// guessing. The workflow already re-asserted daemon.yaml from the
