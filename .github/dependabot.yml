@@ -24,6 +24,12 @@ updates:
       # Bump it manually with `task bump:solo-operator VERSION=X.Y.Z`.
       # The match is on the module path: update it if the repo moves to hiero.
       - dependency-name: "github.com/hashgraph/solo-operator"
+      # Helm v3 does not build against a newer k8s.io minor until a Helm
+      # release adopts it. Patch updates still come through. Remove this rule
+      # when a Helm v3 release builds against the next minor, and bump Helm
+      # and k8s.io/* together.
+      - dependency-name: "k8s.io/*"
+        update-types: ["version-update:semver-minor"]
     groups:
       kubernetes:
         patterns:
