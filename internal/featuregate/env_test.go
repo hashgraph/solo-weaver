@@ -91,7 +91,5 @@ func TestOptInHint_NamesTheKillSwitch(t *testing.T) {
 	require.Equal(t, "Run this command with --experimental (or "+env+"=1)", featuregate.OptInHint(featuregate.BlockNodeOperatorManaged))
 
 	t.Setenv(env, "0")
-	hint := featuregate.OptInHint(featuregate.BlockNodeOperatorManaged)
-	require.Contains(t, hint, "Unset "+env)
-	require.NotContains(t, hint, env+"=1")
+	require.Equal(t, "Unset "+env+" (a false value disables the feature), then run this command with --experimental", featuregate.OptInHint(featuregate.BlockNodeOperatorManaged))
 }

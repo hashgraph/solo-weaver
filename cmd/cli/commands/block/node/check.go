@@ -4,6 +4,7 @@ package node
 
 import (
 	"context"
+	"io"
 	"strings"
 	"time"
 
@@ -14,6 +15,7 @@ import (
 	"github.com/hashgraph/solo-weaver/cmd/cli/commands/common"
 	blocknode "github.com/hashgraph/solo-weaver/internal/blocknode"
 	"github.com/hashgraph/solo-weaver/internal/featuregate"
+	"github.com/hashgraph/solo-weaver/internal/kube"
 	"github.com/hashgraph/solo-weaver/internal/rsl"
 	"github.com/hashgraph/solo-weaver/internal/state"
 	"github.com/hashgraph/solo-weaver/internal/workflows"
@@ -84,24 +86,26 @@ var checkCmd = &cobra.Command{
 		}
 
 		logx.As().Info().Msg("Node preflight checks completed successfully for block node")
-		warnIfOperatorManaged(cmd.Context(), steps.DefaultCapsuleKubeProvider)
+		if defaults, err := state.ReadPromptDefaultsFromDisk(); err == nil {
+			warnIfOperatorManaged(cmd.Context(), cmd.ErrOrStderr(), defaults.BlockNode.Namespace, defaults.BlockNode.ReleaseName, operatorManagedNoticeClient)
+		}
 		return nil
 	},
 }
 
+func operatorManagedNoticeClient(context.Context) (steps.CapsuleKubeClient, error) {
+	return kube.NewClient(kube.WithRequestTimeout(operatorManagedNoticeTimeout))
+}
+
 // warnIfOperatorManaged says, best effort, that the deployed block node needs --experimental.
-func warnIfOperatorManaged(ctx context.Context, provider steps.CapsuleKubeProvider) {
+func warnIfOperatorManaged(ctx context.Context, w io.Writer, namespace, release string, provider steps.CapsuleKubeProvider) {
 	if gate, err := featuregate.Gate(ctx); err != nil || gate.Enabled(featuregate.BlockNodeOperatorManaged) {
-		return
-	}
-	defaults, err := state.ReadPromptDefaultsFromDisk()
-	if err != nil {
 		return
 	}
 	ctx, cancel := context.WithTimeout(ctx, operatorManagedNoticeTimeout)
 	defer cancel()
-	if notice := steps.BlockNodeOperatorManagedNotice(ctx, defaults.BlockNode.Namespace, defaults.BlockNode.ReleaseName, provider); notice != "" {
-		logx.As().Warn().Msg(notice)
+	if notice := steps.BlockNodeOperatorManagedNotice(ctx, namespace, release, provider); notice != "" {
+		common.PrintWarnings(w, []string{notice})
 	}
 }
 
