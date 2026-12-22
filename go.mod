@@ -39,7 +39,7 @@ require (
 	golang.org/x/text v0.45.0
 	gopkg.in/natefinch/lumberjack.v2 v2.2.1
 	gopkg.in/yaml.v3 v3.0.1
-	helm.sh/helm/v3 v3.22.1
+	helm.sh/helm/v3 v3.22.2
 	howett.net/plist v1.0.2-0.20250314012144-ee69052608d9
 	k8s.io/api v0.37.4
 	k8s.io/apiextensions-apiserver v0.37.4
