@@ -97,7 +97,7 @@ func (f *fakeSource) source(t *testing.T) chartSource {
 		},
 		values: func(chart, version string) (*values.Options, bool, error) {
 			if err := f.values[chart]; err != nil {
-				return nil, true, err
+				return nil, chart != "cilium", err
 			}
 			if chart == "cilium" {
 				return nil, false, nil
@@ -202,6 +202,36 @@ func TestCheckCharts_Findings(t *testing.T) {
 			},
 		},
 		{
+			name: "a version that is not semver is reported, not skipped",
+			edits: []edit{
+				{"cluster.yaml", "    0.16.1:\n", "    latest:\n      algorithm: 'sha256'\n      checksum: 'm3'\n    0.16.1:\n"},
+				{"host-k8s-1.35.yaml", "charts: {}", "charts: {metallb: '0.16.1'}"},
+			},
+			want: []string{"chart: metallb latest: version is not semver: common.illegal_format: failed to parse major part \"latest\", cause: strconv.ParseUint: parsing \"latest\": invalid syntax"},
+		},
+		{
+			name: "a minimum that is not semver",
+			edits: []edit{
+				{"cluster.yaml", "    0.16.1:\n", "    latest:\n      algorithm: 'sha256'\n      checksum: 'm3'\n    0.16.1:\n"},
+				{"host-k8s-1.34.yaml", "charts: {}", "charts: {metallb: 'latest'}"},
+			},
+			want: []string{
+				"chart: metallb latest: version is not semver: common.illegal_format: failed to parse major part \"latest\", cause: strconv.ParseUint: parsing \"latest\": invalid syntax",
+				"chart: kubernetes 1.34: common.illegal_format: metallb minimum latest, cause: common.illegal_format: failed to parse major part \"latest\", cause: strconv.ParseUint: parsing \"latest\": invalid syntax",
+			},
+		},
+		{
+			name: "a values error for a chart with no recipe",
+			setup: func(_ *testing.T, f *fakeSource) {
+				f.values = map[string]error{"cilium": errorx.IllegalArgument.New("bad version")}
+			},
+			want: []string{
+				"chart: cilium: values: common.illegal_argument: bad version",
+				"chart: cilium 1.20.2 on 1.34.2: values: common.illegal_argument: bad version",
+				"chart: cilium 1.20.2 on 1.35.1: values: common.illegal_argument: bad version",
+			},
+		},
+		{
 			name:  "pull failure",
 			setup: func(_ *testing.T, f *fakeSource) { delete(f.charts, "metallb 0.15.2") },
 			want:  []string{"chart: metallb 0.15.2: pull: common.external_error: not found"},
@@ -234,7 +264,9 @@ func TestCheckCharts_Findings(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			f := newFakeSource()
-			tt.setup(t, f)
+			if tt.setup != nil {
+				tt.setup(t, f)
+			}
 			findings, _ := chartCheck(t, fixtureWith(t, tt.edits...), f)
 			if len(tt.want) == 0 {
 				assert.Empty(t, findings)

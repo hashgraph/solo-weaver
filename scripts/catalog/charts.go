@@ -46,6 +46,11 @@ func checkCharts(cat *software.InfrastructureCatalog, src chartSource) ([]findin
 			continue
 		}
 		for _, v := range sortedVersions(meta.Versions) {
+			// The loader does not parse chart version keys.
+			if _, err := semver.NewSemver(v); err != nil {
+				findings = append(findings, finding{checkChart, name + " " + v, "version is not semver: " + err.Error()})
+				continue
+			}
 			path, err := src.pull(*meta, v)
 			if err != nil {
 				findings = append(findings, finding{checkChart, name + " " + v, "pull: " + err.Error()})
@@ -53,7 +58,12 @@ func checkCharts(cat *software.InfrastructureCatalog, src chartSource) ([]findin
 			}
 			pulled[name+" "+v] = path
 		}
-		if _, ok, err := src.values(name, string(meta.Default)); err == nil && !ok {
+		// A recipe's error for one version is reported per minor below.
+		_, hasRecipe, err := src.values(name, string(meta.Default))
+		switch {
+		case err != nil && !hasRecipe:
+			findings = append(findings, finding{checkChart, name, "values: " + err.Error()})
+		case !hasRecipe:
 			notes = append(notes, name+": not rendered, no values recipe; kubeVersion checked only")
 		}
 		if src.reusesRelease(name) {
@@ -83,7 +93,12 @@ func checkCharts(cat *software.InfrastructureCatalog, src chartSource) ([]findin
 			if err != nil {
 				continue // reported above
 			}
-			for _, v := range allowedVersions(meta, k) {
+			versions, err := allowedVersions(meta, k)
+			if err != nil {
+				findings = append(findings, finding{checkChart, "kubernetes " + k.Minor, err.Error()})
+				continue
+			}
+			for _, v := range versions {
 				path, ok := pulled[name+" "+v]
 				if !ok {
 					continue // reported above
@@ -140,29 +155,29 @@ func checkChartOn(meta software.ChartMetadata, version, path string, kubelets []
 
 // allowedVersions are the chart versions at or above minor k's minimum whose
 // own Kubernetes range, where the catalog records one, includes k; ascending.
-// A chart k does not name has no minimum.
-func allowedVersions(meta *software.ChartMetadata, k software.KubernetesMinor) []string {
+// A chart k does not name has no minimum. Versions that are not semver are
+// left out; checkCharts reports them.
+func allowedVersions(meta *software.ChartMetadata, k software.KubernetesMinor) ([]string, error) {
 	var floor *semver.Semver
 	if minimum, ok := k.Charts[meta.Name]; ok {
 		f, err := semver.NewSemver(string(minimum))
-		if err == nil { // the loader rejects a bad minimum
-			floor = &f
+		if err != nil {
+			return nil, errorx.IllegalFormat.Wrap(err, "%s minimum %s", meta.Name, minimum)
 		}
+		floor = &f
 	}
 	var out []string
 	for _, v := range sortedVersions(meta.Versions) {
-		if floor != nil {
-			sv, err := semver.NewSemver(v)
-			if err != nil || !sv.GreaterOrEqual(*floor) {
-				continue
-			}
+		sv, err := semver.NewSemver(v)
+		if err != nil || (floor != nil && !sv.GreaterOrEqual(*floor)) {
+			continue
 		}
 		if r := meta.Versions[software.Version(v)].Kubernetes; r != nil && !minorWithin(k.Minor, r.Min, r.Max) {
 			continue
 		}
 		out = append(out, v)
 	}
-	return out
+	return out, nil
 }
 
 // minorWithin reports whether minor is in the inclusive range lo to hi. The
