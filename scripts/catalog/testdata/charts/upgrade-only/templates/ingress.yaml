@@ -1,0 +1,8 @@
+# SPDX-License-Identifier: Apache-2.0
+
+{{- if .Release.IsUpgrade }}
+apiVersion: extensions/v1beta1
+kind: Ingress
+metadata:
+  name: {{ .Release.Name }}
+{{- end }}

@@ -188,7 +188,7 @@ tasks:
       - "go run ./scripts/host-checksums {{.CLI_ARGS}}"
 
   catalog:check:
-    desc: "Check the catalog files in pkg/software/catalog/ for missed update steps: the loader's rules, empty host checksums, kubeadm/kubectl/cri-o versions that do not match kubelet, and an upgrade step no Cilium version covers. Changes nothing. Runs in CI when the catalog changes. See docs/dev/catalog-updates.md."
+    desc: "Check the catalog files in pkg/software/catalog/ for missed update steps: the loader's rules, empty host checksums, kubeadm/kubectl/cri-o versions that do not match kubelet, and an upgrade step no Cilium version covers. With -- -charts, also pulls every chart version and checks it on every Kubernetes minor (needs the network). Changes nothing. Runs in CI, with -charts, when the catalog changes. See docs/dev/catalog-updates.md."
     cmds:
       - "go run ./scripts/catalog check {{.CLI_ARGS}}"
 
