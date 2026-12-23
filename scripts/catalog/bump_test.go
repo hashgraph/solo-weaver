@@ -23,6 +23,11 @@ func noNetwork(t *testing.T) bumpDeps {
 		crioPatch:         fail,
 		fillHostChecksums: func(string, string) error { t.Fatal("filled before the arguments were checked"); return nil },
 		openCharts:        noCharts,
+		chartDigest: func(software.ChartMetadata, string) (string, error) {
+			t.Fatal("pulled a chart before the arguments were checked")
+			return "", nil
+		},
+		ciliumRequirements: fail,
 	}
 }
 
@@ -50,7 +55,7 @@ func TestRunBump_RejectsBadArguments(t *testing.T) {
 		want string
 	}{
 		{"no kind", nil, "no bump kind"},
-		{"unknown kind", []string{"chart"}, `unknown bump kind "chart"`},
+		{"unknown kind", []string{"helm"}, `unknown bump kind "helm"`},
 		{"no minor", []string{"kubernetes"}, "want one MINOR"},
 		{"two minors", []string{"kubernetes", "1.36", "1.37"}, "want one MINOR"},
 		{"dir flag", []string{"kubernetes", "-dir", "x", "1.36"}, "flag provided but not defined: -dir"},
@@ -62,6 +67,22 @@ func TestRunBump_RejectsBadArguments(t *testing.T) {
 		{"letters", []string{"kubernetes", "1.x"}, "is not MAJOR.MINOR"},
 		{"gap", []string{"kubernetes", "1.37"}, "not the next minor 1.36"},
 		{"below the lowest", []string{"kubernetes", "1.33"}, "below the lowest catalog minor 1.34"},
+		{"chart: no arguments", []string{"chart"}, "want NAME and VERSION"},
+		{"chart: no version", []string{"chart", "metallb"}, "want NAME and VERSION"},
+		{"chart: three arguments", []string{"chart", "metallb", "0.16.2", "0.16.3"}, "want NAME and VERSION"},
+		{"chart: empty version", []string{"chart", "metallb", ""}, "is not MAJOR.MINOR.PATCH"},
+		{"chart: v prefix", []string{"chart", "metallb", "v0.16.2"}, "is not MAJOR.MINOR.PATCH"},
+		{"chart: minor only", []string{"chart", "metallb", "0.16"}, "is not MAJOR.MINOR.PATCH"},
+		{"chart: pre-release", []string{"chart", "metallb", "0.16.2-rc.1"}, "is not MAJOR.MINOR.PATCH"},
+		{"chart: leading zero", []string{"chart", "metallb", "0.016.2"}, "is not MAJOR.MINOR.PATCH"},
+		{"chart: unknown", []string{"chart", "nginx", "1.0.0"}, `"nginx" is not a catalog chart; the charts are cilium, metallb`},
+		{"chart: cilium", []string{"chart", "cilium", "1.20.3"}, "use task bump:cilium"},
+		{"chart: solo-operator", []string{"chart", "solo-operator", "0.13.0"}, "use task bump:solo-operator"},
+		{"cilium: no version", []string{"cilium"}, "want one VERSION"},
+		{"cilium: two versions", []string{"cilium", "1.20.3", "1.20.4"}, "want one VERSION"},
+		{"cilium: pre-release", []string{"cilium", "1.21.0-pre.5"}, "is not MAJOR.MINOR.PATCH"},
+		{"cilium: v prefix", []string{"cilium", "v1.21.0"}, "is not MAJOR.MINOR.PATCH"},
+		{"cilium: minor only", []string{"cilium", "1.21"}, "is not MAJOR.MINOR.PATCH"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

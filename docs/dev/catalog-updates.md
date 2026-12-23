@@ -12,8 +12,12 @@ The file format and the rules the loader checks are in
   [Finding a minor's chart minimums](#finding-a-minors-chart-minimums)), and check
   each Cilium version's range. To make it the default for new installs, also update
   `defaults.yaml`.
-- **A new version of any other component:** add it under the component's
-  `versions:`. A new version does not change the default.
+- **A new chart version:** run `task bump:chart -- <chart> <version>` (see
+  [Bumping a chart](#bumping-a-chart)). It does not change the default.
+- **A new Cilium version:** run `task bump:cilium -- <version>` (see
+  [Bumping Cilium](#bumping-cilium)).
+- **A new version of a host tool:** add it under the component's `versions:`.
+  A new version does not change the default.
 - **Host checksums:** write the new block with empty checksums and run
   `task host-checksums -- -write`. See [host-checksums.md](host-checksums.md).
 - **Chart checksums:** see [chart-checksums.md](chart-checksums.md).
@@ -60,6 +64,58 @@ stopped run left empty.
 
 It does not write chart minimums, the defaults for a new minor, or a Cilium version,
 and it does not read release notes. The report lists these steps with exact versions.
+
+## Bumping a chart
+
+Run from the repository root, with a chart in `cluster.yaml` and the version:
+
+```bash
+task bump:chart -- metallb 0.16.2
+```
+
+It needs the network and `helm` on PATH. It:
+
+1. Refuses a version that is not `MAJOR.MINOR.PATCH` (so no pre-release), a name that is
+   not a catalog chart, `cilium` (use `task bump:cilium`), `solo-operator` (use
+   `task bump:solo-operator`), and any chart whose versions record a `kubernetes:` range.
+2. Gets the version's digest with `go run ./scripts/chart-checksums -name <chart> -version <version>`.
+   A private OCI chart needs `task registry:login:ghcr` first.
+3. Adds the version to the file that lists the chart, after the highest version below it.
+   A version already listed with the same digest changes nothing; with another digest it
+   is an error, and the file is not touched.
+4. Runs the checks of `task catalog:check`, and the chart checks of `-charts` for this
+   chart on every catalog minor. The chart checks pull the version again and verify the
+   written digest.
+5. Prints a report: each minor's results for the chart, the minors the new version works
+   on, the minimums the results suggest, and the steps left for a person.
+
+It does not change `defaults.yaml` or a minor's `charts:` minimums. When the version is
+above the default, the report gives the line to set and lists the release notes to
+read. It exits non-zero when the report lists a problem; the file it wrote stays, and a
+re-run carries on.
+
+## Bumping Cilium
+
+Run from the repository root, with the version:
+
+```bash
+task bump:cilium -- 1.21.0
+```
+
+It works like `task bump:chart` on the `cilium` chart in `cilium.yaml`, and also:
+
+- reads the version's tested Kubernetes minors from
+  `Documentation/network/kubernetes/requirements.rst` at tag `v<version>`, and writes
+  them as `kubernetes: {min, max}`. The list must go up one minor at a time; anything
+  else stops the bump before it writes, and the range is then a person's call. A version
+  already listed with another range is an error;
+- moves the Cilium default in `defaults.yaml` when the version is a newer patch of the
+  default's minor. The upgrade planner takes the newest Cilium of each minor as its
+  rung, so a newer patch left beside the default would send upgrades to it while new
+  installs stay on the default;
+- for a Cilium minor new to the catalog, lists the steps to check the cilium CLI that
+  `kube cluster upgrade` runs (`host-tools.yaml`), read the upgrade notes, and make it
+  the default. A new minor never becomes the default on its own.
 
 ## Checking the catalog
 
@@ -152,4 +208,4 @@ raise the chart's default to at least that version. Clusters being upgraded move
 the chart to its minimum just before they move to that minor.
 
 Upgrades also need a Cilium version whose range covers both the old and the new
-minor. If none does, add a newer Cilium to `cilium.yaml` first.
+minor. If none does, add a newer Cilium with `task bump:cilium` first.

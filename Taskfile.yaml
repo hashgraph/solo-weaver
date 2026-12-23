@@ -197,6 +197,16 @@ tasks:
     cmds:
       - "go run ./scripts/catalog bump kubernetes {{.CLI_ARGS}}"
 
+  bump:chart:
+    desc: "Add a version of a catalog chart: 'task bump:chart -- metallb 0.16.2'. Gets its digest with task chart-checksums (needs 'helm' on PATH; a private OCI chart needs 'task registry:login:ghcr' first), writes it, runs the catalog checks and the chart's checks on every Kubernetes minor, and prints the minors it works on, any minimum to change, and the steps left for a person. Cilium and solo-operator have their own bump. Run from the repo root. A re-run changes nothing; a listed version with another digest is an error. See docs/dev/catalog-updates.md."
+    cmds:
+      - "go run ./scripts/catalog bump chart {{.CLI_ARGS}}"
+
+  bump:cilium:
+    desc: "Add a Cilium version: 'task bump:cilium -- 1.21.0'. Reads its tested Kubernetes minors from Documentation/network/kubernetes/requirements.rst at the release tag, gets its digest with task chart-checksums (needs 'helm' on PATH), writes both, and moves the Cilium default when the version is a newer patch of the default's minor. Then it runs the catalog and chart checks and prints the steps left for a person. Run from the repo root. A re-run changes nothing. See docs/dev/catalog-updates.md."
+    cmds:
+      - "go run ./scripts/catalog bump cilium {{.CLI_ARGS}}"
+
   bump:solo-operator:
     desc: "Bump solo-operator to VERSION in ONE command: the Go API module (go.mod + vendor, the CRD types), the SOLO_OPERATOR_VERSION constant (single source of truth for the chart + operator image + UC sidecar), and the catalog checksum — then it re-compiles and verifies the invariants. Host-only; needs 'helm' on PATH (the module and the ghcr chart are public; GITHUB_USER/GITHUB_ACCESS_TOKEN from the root .env are optional and used only when both are set). A breaking CRD change in the new version surfaces here as a compile error — fix the code and re-run. After it succeeds, run 'task vm:sync' to push vendor/ into the VM. Accepts 0.6.1 or v0.6.1."
     cmds:
