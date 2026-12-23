@@ -208,6 +208,7 @@ func TestWriteCiliumValues(t *testing.T) {
 	opts, err := writeCiliumValues(dir, "catalog-1-36-1-control-plane")
 	require.NoError(t, err)
 	require.Len(t, opts.ValueFiles, 1)
+	assert.Equal(t, []string{"operator.replicas=1"}, opts.Values)
 	raw, err := os.ReadFile(opts.ValueFiles[0])
 	require.NoError(t, err)
 	assert.Contains(t, string(raw), "k8sServiceHost: catalog-1-36-1-control-plane")

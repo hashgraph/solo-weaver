@@ -188,6 +188,12 @@ func podProblem(p unstructured.Unstructured) (string, bool) {
 	return line, true
 }
 
+// ciliumCLIValues are what `cilium install` and `cilium upgrade` add on a
+// weaver host (cilium-cli install/helm.go). The chart's own default of two
+// operators deadlocks an upgrade on one node: the new operator pod cannot
+// get the old one's host port.
+var ciliumCLIValues = []string{"operator.replicas=1"}
+
 // writeCiliumValues renders weaver's Cilium values for an API server at host
 // into workdir. An empty sandbox dir gives the kind node's standard CNI paths.
 func writeCiliumValues(workdir, host string) (*values.Options, error) {
@@ -199,5 +205,5 @@ func writeCiliumValues(workdir, host string) (*values.Options, error) {
 	if err := os.WriteFile(path, []byte(rendered), 0o600); err != nil {
 		return nil, errorx.ExternalError.Wrap(err, "write %s", path)
 	}
-	return &values.Options{ValueFiles: []string{path}}, nil
+	return &values.Options{ValueFiles: []string{path}, Values: ciliumCLIValues}, nil
 }

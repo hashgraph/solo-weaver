@@ -100,8 +100,9 @@ node image at the minor's newest catalog `kubelet`, then:
   version with the values in `internal/templates/files/cilium/cilium-config.yaml`
   and upgrades it the way `kube cluster upgrade` does: an older patch to the
   newest patch of its minor, and a minor's newest patch to the next minor's
-  newest patch. The last cluster keeps the newest Cilium for the other charts. Hosts install Cilium with `cilium-cli`;
-  this uses the Helm SDK with the same chart and values.
+  newest patch. The last cluster keeps the newest Cilium for the other charts.
+  Hosts install Cilium with `cilium-cli`; this uses the Helm SDK with the same
+  chart and values, plus the `operator.replicas=1` that `cilium-cli` adds.
 - **Every other chart with a values recipe.** Each allowed version on a fresh
   install, and an upgrade from each allowed version to each higher one, with
   the values a charts hop gives it. CRD charts go first and keep their newest
