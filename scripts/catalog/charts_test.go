@@ -5,6 +5,7 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -63,6 +64,7 @@ func swaggerJSON(t *testing.T, gvks ...string) []byte {
 // fakeSource serves local test charts: charts maps "name version" to a dir
 // under testdata/charts.
 type fakeSource struct {
+	root    string // absolute testdata/charts, so a test may change dir
 	charts  map[string]string
 	swagger map[string][]byte // by kube version; missing means baseAPIs
 	values  map[string]error  // by chart name; an entry makes values fail
@@ -70,7 +72,11 @@ type fakeSource struct {
 }
 
 func newFakeSource() *fakeSource {
-	return &fakeSource{charts: map[string]string{
+	root, err := filepath.Abs(filepath.Join("testdata", "charts"))
+	if err != nil {
+		panic(err)
+	}
+	return &fakeSource{root: root, charts: map[string]string{
 		"metallb 0.15.2": "good",
 		"metallb 0.16.1": "good",
 		"cilium 1.20.2":  "good",
@@ -84,7 +90,7 @@ func (f *fakeSource) source(t *testing.T) chartSource {
 			if !ok {
 				return "", errorx.ExternalError.New("not found")
 			}
-			return filepath.Join("testdata", "charts", dir), nil
+			return filepath.Join(f.root, dir), nil
 		},
 		swagger: func(kubeVersion string) ([]byte, error) {
 			if raw, ok := f.swagger[kubeVersion]; ok {
@@ -202,25 +208,6 @@ func TestCheckCharts_Findings(t *testing.T) {
 			},
 		},
 		{
-			name: "a version that is not semver is reported, not skipped",
-			edits: []edit{
-				{"cluster.yaml", "    0.16.1:\n", "    latest:\n      algorithm: 'sha256'\n      checksum: 'm3'\n    0.16.1:\n"},
-				{"host-k8s-1.35.yaml", "charts: {}", "charts: {metallb: '0.16.1'}"},
-			},
-			want: []string{"chart: metallb latest: version is not semver: common.illegal_format: failed to parse major part \"latest\", cause: strconv.ParseUint: parsing \"latest\": invalid syntax"},
-		},
-		{
-			name: "a minimum that is not semver",
-			edits: []edit{
-				{"cluster.yaml", "    0.16.1:\n", "    latest:\n      algorithm: 'sha256'\n      checksum: 'm3'\n    0.16.1:\n"},
-				{"host-k8s-1.34.yaml", "charts: {}", "charts: {metallb: 'latest'}"},
-			},
-			want: []string{
-				"chart: metallb latest: version is not semver: common.illegal_format: failed to parse major part \"latest\", cause: strconv.ParseUint: parsing \"latest\": invalid syntax",
-				"chart: kubernetes 1.34: common.illegal_format: metallb minimum latest, cause: common.illegal_format: failed to parse major part \"latest\", cause: strconv.ParseUint: parsing \"latest\": invalid syntax",
-			},
-		},
-		{
 			name: "a values error for a chart with no recipe",
 			setup: func(_ *testing.T, f *fakeSource) {
 				f.values = map[string]error{"cilium": errorx.IllegalArgument.New("bad version")}
@@ -273,6 +260,47 @@ func TestCheckCharts_Findings(t *testing.T) {
 				return
 			}
 			assert.Equal(t, tt.want, findings)
+		})
+	}
+}
+
+// pkg/semver accepts all of these, so the checks must not rely on it.
+var badVersions = []string{"latest", "", "1.16", "v0.16.1"}
+
+func TestCheckCharts_VersionKeyMustBeStrict(t *testing.T) {
+	for _, bad := range badVersions {
+		t.Run(bad, func(t *testing.T) {
+			dir := fixtureWith(t,
+				edit{"cluster.yaml", "    0.16.1:\n", "    '" + bad + "':\n      algorithm: 'sha256'\n      checksum: 'm3'\n    0.16.1:\n"},
+				edit{"host-k8s-1.35.yaml", "charts: {}", "charts: {metallb: '0.16.1'}"},
+			)
+			findings, _ := chartCheck(t, dir, newFakeSource())
+			assert.Equal(t, []string{
+				fmt.Sprintf("chart: metallb %s: common.illegal_format: version %q is not MAJOR.MINOR.PATCH", bad, bad),
+			}, findings)
+		})
+	}
+}
+
+func TestCheckCharts_MinimumMustBeStrict(t *testing.T) {
+	for _, bad := range badVersions {
+		t.Run(bad, func(t *testing.T) {
+			dir := fixtureWith(t,
+				edit{"cluster.yaml", "    0.16.1:\n", "    '" + bad + "':\n      algorithm: 'sha256'\n      checksum: 'm3'\n    0.16.1:\n"},
+				edit{"host-k8s-1.34.yaml", "charts: {}", "charts: {metallb: '" + bad + "'}"},
+			)
+			findings, _ := chartCheck(t, dir, newFakeSource())
+			assert.Equal(t, []string{
+				fmt.Sprintf("chart: metallb %s: common.illegal_format: version %q is not MAJOR.MINOR.PATCH", bad, bad),
+				fmt.Sprintf("chart: kubernetes 1.34: common.illegal_format: metallb minimum %s, cause: common.illegal_format: version %q is not MAJOR.MINOR.PATCH", bad, bad),
+			}, findings)
+
+			cat, err := software.LoadCatalogDir(dir)
+			require.NoError(t, err)
+			meta, err := cat.GetClusterComponent("metallb")
+			require.NoError(t, err)
+			_, err = allowedVersions(meta, software.KubernetesMinor{Minor: "1.34", Charts: map[string]software.Version{"metallb": software.Version(bad)}})
+			assert.True(t, errorx.IsOfType(err, errorx.IllegalFormat), "%v", err)
 		})
 	}
 }

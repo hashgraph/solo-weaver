@@ -239,7 +239,7 @@ func TestRun_RejectsBadArguments(t *testing.T) {
 		want string
 	}{
 		{"no subcommand", nil, "no subcommand"},
-		{"unknown subcommand", []string{"bump"}, `unknown subcommand "bump"`},
+		{"unknown subcommand", []string{"frob"}, `unknown subcommand "frob"`},
 		{"unknown flag", []string{"check", "-x"}, "usage: catalog check"},
 		{"extra argument", []string{"check", "1.36"}, "unexpected arguments"},
 		{"missing dir", []string{"check", "-dir", filepath.Join(t.TempDir(), "nope")}, "run from the repo root"},

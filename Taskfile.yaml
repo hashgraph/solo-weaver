@@ -192,6 +192,11 @@ tasks:
     cmds:
       - "go run ./scripts/catalog check {{.CLI_ARGS}}"
 
+  bump:kubernetes:
+    desc: "Add the latest patch of a Kubernetes minor to the catalog, or the next minor as a new host-k8s-<minor>.yaml: 'task bump:kubernetes -- 1.37'. Fetches the latest Kubernetes and cri-o patch, fills the checksums with task host-checksums, moves the host defaults that are on that minor to its newest patch, runs the catalog and chart checks, and prints the steps left for a person. Needs the network; run from the repo root. A re-run with nothing new changes nothing. See docs/dev/catalog-updates.md."
+    cmds:
+      - "go run ./scripts/catalog bump kubernetes {{.CLI_ARGS}}"
+
   bump:solo-operator:
     desc: "Bump solo-operator to VERSION in ONE command: the Go API module (go.mod + vendor, the CRD types), the SOLO_OPERATOR_VERSION constant (single source of truth for the chart + operator image + UC sidecar), and the catalog checksum — then it re-compiles and verifies the invariants. Host-only; needs 'helm' on PATH (the module and the ghcr chart are public; GITHUB_USER/GITHUB_ACCESS_TOKEN from the root .env are optional and used only when both are set). A breaking CRD change in the new version surfaces here as a compile error — fix the code and re-run. After it succeeds, run 'task vm:sync' to push vendor/ into the VM. Accepts 0.6.1 or v0.6.1."
     cmds:
