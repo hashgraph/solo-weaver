@@ -306,23 +306,7 @@ func moveCiliumDefault(dir string) (string, error) {
 	if err != nil {
 		return "", errorx.IllegalFormat.Wrap(err, "the default %s", software.CiliumComponentName)
 	}
-	newest := def
-	for _, v := range sortedVersions(cilium.Versions) {
-		m, err := minorOf(v)
-		if err != nil {
-			return "", errorx.IllegalFormat.Wrap(err, "%s version", software.CiliumComponentName)
-		}
-		if m != defMinor {
-			continue
-		}
-		c, err := compareVersions(v, newest)
-		if err != nil {
-			return "", err
-		}
-		if c > 0 {
-			newest = v
-		}
-	}
+	newest := newestOfMinor(cilium, defMinor)
 	if newest == def {
 		return "", nil
 	}
@@ -457,19 +441,12 @@ func chartBumpChecks(r *report, cat *software.InfrastructureCatalog, dir string,
 			continue
 		}
 		current := string(minimums[m])
-		// NoneWorks means the newest checked version fails; older ones may pass.
-		var passing []string
-		for _, res := range byMinor[m] {
-			if res.Skipped == "" && len(res.Problems) == 0 {
-				passing = append(passing, res.Version)
-			}
-		}
 		switch {
-		case p.NoneWorks && len(passing) > 0:
+		case p.NewestFails:
 			newest := p.Failing[len(p.Failing)-1]
-			proposals = append(proposals, fmt.Sprintf("%s: no minimum fits; the newest checked version %s fails, while %s pass", m, newest, strings.Join(passing, ", ")))
+			proposals = append(proposals, fmt.Sprintf("%s: no minimum fits; the newest checked version %s fails, while %s pass", m, newest, strings.Join(p.Passing, ", ")))
 			steps = append(steps, fmt.Sprintf("%s %s fails on %s while %s pass there. A minimum cannot leave out a version above it: fix or drop %s before it is used on %s.",
-				name, newest, m, strings.Join(passing, ", "), newest, m))
+				name, newest, m, strings.Join(p.Passing, ", "), newest, m))
 		case p.NoneWorks:
 			proposals = append(proposals, fmt.Sprintf("%s: none; every checked version fails (%s)", m, strings.Join(p.Failing, ", ")))
 			steps = append(steps, fmt.Sprintf("No catalog version of %s passes on %s (failing: %s). Add a newer one (task bump:chart) and set it as the %s minimum in %s.",
@@ -575,6 +552,7 @@ func newCiliumMinor(cilium *software.ChartMetadata, minor, v string) bool {
 	return true
 }
 
+// newestOfMinor returns the newest version of c on minor, or "" if none.
 func newestOfMinor(c *software.ChartMetadata, minor string) string {
 	newest := ""
 	for _, v := range sortedVersions(c.Versions) {

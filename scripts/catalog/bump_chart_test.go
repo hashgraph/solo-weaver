@@ -485,3 +485,15 @@ func TestBumpChart_NoVersionPasses(t *testing.T) {
 	assert.Contains(t, out, "1.34: none; every checked version fails (0.15.2, 0.16.1, 0.16.2)")
 	assert.Contains(t, out, "No catalog version of metallb passes on 1.34 (failing: 0.15.2, 0.16.1, 0.16.2).")
 }
+
+// A failure that stops a whole minor from being checked belongs to every
+// chart's bump, not only to the chart it was found on.
+func TestBumpChart_KeepsMinorWideProblems(t *testing.T) {
+	f := newChartFake(t)
+	f.charts.charts["metallb 0.16.2"] = "good"
+	f.charts.swagger = map[string][]byte{"1.34.2": nil} // a 404
+	out, err := f.chart("metallb", "0.16.2")
+	require.Error(t, err)
+	assert.Contains(t, out, "chart: kubernetes 1.34.2: swagger: common.external_error: 404 Not Found")
+	assert.Contains(t, out, "metallb 0.16.2 works on:\n  1.35\n")
+}
