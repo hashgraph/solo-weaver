@@ -109,11 +109,15 @@ node image at the minor's newest catalog `kubelet`, then:
   version. After each case it uninstalls the chart and deletes the CRDs and
   namespaces the chart left behind.
 
+An install or upgrade passes when Helm's wait passes, the node is Ready, and
+every pod in the chart's namespace is ready. Helm's wait alone counts a
+DaemonSet as ready with no pod running on a one-node cluster.
+
 The allowed versions are the ones `-charts` checks on the minor. Charts with no
 values recipe are skipped with a `note:` line. A failed install or upgrade
-prints the chart's pods that are not ready and its warning events; the other
-charts still run, and the task fails at the end. A Cilium failure stops the
-minor.
+prints the chart's pods that are not ready, its warning events and the last
+log lines of any restarted container; the other charts still run, and the task
+fails at the end. A Cilium failure stops the minor.
 
 Each cluster is deleted when the task ends; `-keep` keeps the last one. kind
 writes its kubeconfig to a temp dir, so `~/.kube/config` is not changed. A

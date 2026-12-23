@@ -7,25 +7,35 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/joomcode/errorx"
 	"helm.sh/helm/v3/pkg/cli/values"
+	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/client-go/kubernetes"
+	"k8s.io/client-go/tools/clientcmd"
 
 	"github.com/hashgraph/solo-weaver/internal/kube"
 	"github.com/hashgraph/solo-weaver/pkg/helm"
 	"github.com/hashgraph/solo-weaver/pkg/software"
 )
 
-// kindDiagnoseLimit caps the pods and events a failure report prints.
-const kindDiagnoseLimit = 20
+const (
+	// kindDiagnoseLimit caps the pods and events a failure report prints.
+	kindDiagnoseLimit = 20
+	// kindLogLines is how much of a restarted container's last log a failure
+	// report prints.
+	kindLogLines int64 = 20
+)
 
 // clusterOps installs charts with the Helm SDK and reads and cleans the
 // cluster through the kube client.
 type clusterOps struct {
 	hm helm.Manager
 	kc *kube.Client
+	cs kubernetes.Interface // container logs, which the dynamic client cannot read
 }
 
 // newClusterOps connects to the cluster at kubeconfig.
@@ -38,21 +48,86 @@ func newClusterOps(kubeconfig string) (chartOps, error) {
 	if err != nil {
 		return nil, err
 	}
-	return clusterOps{hm: hm, kc: kc}, nil
+	cfg, err := clientcmd.BuildConfigFromFlags("", kubeconfig)
+	if err != nil {
+		return nil, errorx.IllegalArgument.Wrap(err, "load kubeconfig %s", kubeconfig)
+	}
+	cs, err := kubernetes.NewForConfig(cfg)
+	if err != nil {
+		return nil, errorx.ExternalError.Wrap(err, "create a Kubernetes client")
+	}
+	return clusterOps{hm: hm, kc: kc, cs: cs}, nil
 }
 
 func (c clusterOps) install(meta software.ChartMetadata, version, path string, opts *values.Options, timeout time.Duration) error {
-	_, err := c.hm.InstallChart(context.Background(), meta.Release, path, version, meta.Namespace, helm.InstallChartOptions{
+	if _, err := c.hm.InstallChart(context.Background(), meta.Release, path, version, meta.Namespace, helm.InstallChartOptions{
 		ValueOpts: opts, Wait: true, Timeout: timeout, CreateNamespace: true,
-	})
-	return err
+	}); err != nil {
+		return err
+	}
+	return c.waitReady(meta.Namespace, timeout)
 }
 
 func (c clusterOps) upgrade(meta software.ChartMetadata, version, path string, opts *values.Options, reuse bool, timeout time.Duration) error {
-	_, err := c.hm.UpgradeChart(context.Background(), meta.Release, path, version, meta.Namespace, helm.UpgradeChartOptions{
+	if _, err := c.hm.UpgradeChart(context.Background(), meta.Release, path, version, meta.Namespace, helm.UpgradeChartOptions{
 		ValueOpts: opts, Wait: true, Timeout: timeout, ReuseValues: reuse,
-	})
-	return err
+	}); err != nil {
+		return err
+	}
+	return c.waitReady(meta.Namespace, timeout)
+}
+
+// waitReady waits until every node is Ready and every pod in namespace is
+// ready or finished. Helm's wait is not enough: it counts a DaemonSet as
+// ready once desired minus maxUnavailable pods are, which on one node is
+// none, so a crashing Cilium agent passes it.
+func (c clusterOps) waitReady(namespace string, timeout time.Duration) error {
+	ctx := context.Background()
+	if err := c.kc.WaitForResources(ctx, kube.KindNode, "", nodeReady, timeout, kube.WaitOptions{}); err != nil {
+		return errorx.Decorate(err, "the node is not Ready")
+	}
+	workloads := 0
+	for _, kind := range []kube.ResourceKind{kube.KindDeployment, kube.KindDaemonSet, kube.KindStatefulSet} {
+		list, err := c.kc.List(ctx, kind, namespace, kube.WaitOptions{})
+		if err != nil {
+			return errorx.ExternalError.Wrap(err, "list %s in %s", kind, namespace)
+		}
+		workloads += len(list.Items)
+	}
+	// A namespace with no workload, such as a CRD chart's, has no pods to wait for.
+	if workloads == 0 {
+		return nil
+	}
+	if err := c.kc.WaitForResources(ctx, kube.KindPod, namespace, podReadyOrDone, timeout, kube.WaitOptions{}); err != nil {
+		return errorx.Decorate(err, "pods in %s are not ready", namespace)
+	}
+	return nil
+}
+
+// nodeReady is a kube.CheckFunc for a node whose Ready condition is True.
+func nodeReady(obj *unstructured.Unstructured, err error) (bool, error) {
+	if ok, err := kube.IsPresent(obj, err); !ok || err != nil {
+		return ok, err
+	}
+	conditions, _, _ := unstructured.NestedSlice(obj.Object, "status", "conditions")
+	for _, c := range conditions {
+		if m, ok := c.(map[string]any); ok && m["type"] == "Ready" {
+			return m["status"] == "True", nil
+		}
+	}
+	return false, nil
+}
+
+// podReadyOrDone is kube.IsPodReady, except that a pod that ran to
+// completion, such as a hook job's, also counts.
+func podReadyOrDone(obj *unstructured.Unstructured, err error) (bool, error) {
+	if ok, err := kube.IsPresent(obj, err); !ok || err != nil {
+		return ok, err
+	}
+	if phase, _, _ := unstructured.NestedString(obj.Object, "status", "phase"); phase == "Succeeded" {
+		return true, nil
+	}
+	return kube.IsPodReady(obj, nil)
 }
 
 // uninstall removes the release if there is one: a case whose pull or values
@@ -135,6 +210,11 @@ func (c clusterOps) diagnose(namespace string) []string {
 				out = append(out, line)
 			}
 		}
+		for _, p := range pods.Items {
+			for _, container := range restartedContainers(p) {
+				out = append(out, c.lastLog(namespace, p.GetName(), container)...)
+			}
+		}
 	}
 	events, err := c.kc.List(context.Background(), kube.KindEvent, namespace, kube.WaitOptions{FieldSelector: "type=Warning"})
 	if err != nil {
@@ -150,6 +230,42 @@ func (c clusterOps) diagnose(namespace string) []string {
 		reason, _, _ := unstructured.NestedString(e.Object, "reason")
 		msg, _, _ := unstructured.NestedString(e.Object, "message")
 		out = append(out, fmt.Sprintf("event %s/%s: %s: %s", kind, name, reason, msg))
+	}
+	return out
+}
+
+// restartedContainers names the containers of p that have restarted, whose
+// previous log says why.
+func restartedContainers(p unstructured.Unstructured) []string {
+	statuses, _, _ := unstructured.NestedSlice(p.Object, "status", "containerStatuses")
+	var out []string
+	for _, s := range statuses {
+		m, ok := s.(map[string]any)
+		if !ok {
+			continue
+		}
+		if n, _, _ := unstructured.NestedInt64(m, "restartCount"); n > 0 {
+			name, _, _ := unstructured.NestedString(m, "name")
+			out = append(out, name)
+		}
+	}
+	return out
+}
+
+// lastLog returns the end of a restarted container's previous log, one line
+// per log line.
+func (c clusterOps) lastLog(namespace, pod, container string) []string {
+	subject := fmt.Sprintf("log %s/%s", pod, container)
+	tail := kindLogLines
+	raw, err := c.cs.CoreV1().Pods(namespace).GetLogs(pod, &corev1.PodLogOptions{
+		Container: container, Previous: true, TailLines: &tail,
+	}).DoRaw(context.Background())
+	if err != nil {
+		return []string{fmt.Sprintf("%s: %v", subject, err)}
+	}
+	var out []string
+	for _, line := range strings.Split(strings.TrimRight(string(raw), "\n"), "\n") {
+		out = append(out, subject+": "+line)
 	}
 	return out
 }

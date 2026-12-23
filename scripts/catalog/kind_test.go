@@ -16,7 +16,10 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"helm.sh/helm/v3/pkg/cli/values"
+	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	k8sfake "k8s.io/client-go/kubernetes/fake"
 
 	"github.com/hashgraph/solo-weaver/pkg/helm"
 	"github.com/hashgraph/solo-weaver/pkg/software"
@@ -252,4 +255,69 @@ func TestClusterOpsUninstall(t *testing.T) {
 			require.NoError(t, err)
 		})
 	}
+}
+
+func TestNodeReady(t *testing.T) {
+	node := func(conditions ...any) *unstructured.Unstructured {
+		u := &unstructured.Unstructured{Object: map[string]any{}}
+		require.NoError(t, unstructured.SetNestedSlice(u.Object, conditions, "status", "conditions"))
+		return u
+	}
+	ok, err := nodeReady(node(map[string]any{"type": "MemoryPressure", "status": "False"}, map[string]any{"type": "Ready", "status": "True"}), nil)
+	require.NoError(t, err)
+	assert.True(t, ok)
+
+	ok, err = nodeReady(node(map[string]any{"type": "Ready", "status": "False"}), nil)
+	require.NoError(t, err)
+	assert.False(t, ok, "a NotReady node, such as one with no CNI")
+
+	ok, err = nodeReady(node(), nil)
+	require.NoError(t, err)
+	assert.False(t, ok, "no Ready condition yet")
+
+	_, err = nodeReady(nil, errorx.ExternalError.New("api down"))
+	require.ErrorContains(t, err, "api down")
+}
+
+func TestPodReadyOrDone(t *testing.T) {
+	pod := func(phase string, ready bool) *unstructured.Unstructured {
+		status := "False"
+		if ready {
+			status = "True"
+		}
+		return &unstructured.Unstructured{Object: map[string]any{"status": map[string]any{
+			"phase":      phase,
+			"conditions": []any{map[string]any{"type": "Ready", "status": status}},
+		}}}
+	}
+	for _, tt := range []struct {
+		name  string
+		pod   *unstructured.Unstructured
+		ready bool
+	}{
+		{"running and ready", pod("Running", true), true},
+		{"finished job", pod("Succeeded", false), true},
+		{"running, not ready", pod("Running", false), false},
+		{"pending", pod("Pending", false), false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			ok, err := podReadyOrDone(tt.pod, nil)
+			require.NoError(t, err)
+			assert.Equal(t, tt.ready, ok)
+		})
+	}
+	_, err := podReadyOrDone(pod("Failed", false), nil)
+	require.Error(t, err, "a failed pod stops the wait")
+}
+
+func TestRestartedContainersAndLastLog(t *testing.T) {
+	p := unstructured.Unstructured{Object: map[string]any{"status": map[string]any{"containerStatuses": []any{
+		map[string]any{"name": "cilium-agent", "restartCount": int64(3)},
+		map[string]any{"name": "sidecar", "restartCount": int64(0)},
+	}}}}
+	assert.Equal(t, []string{"cilium-agent"}, restartedContainers(p))
+
+	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "cilium-x", Namespace: "kube-system"}}
+	ops := clusterOps{cs: k8sfake.NewSimpleClientset(pod)}
+	assert.Equal(t, []string{"log cilium-x/cilium-agent: fake logs"}, ops.lastLog("kube-system", "cilium-x", "cilium-agent"))
 }
