@@ -440,10 +440,47 @@ func TestBumpKubernetes_ChartSourceFailureIsAProblem(t *testing.T) {
 	assert.Contains(t, out.String(), "chart: source: common.external_error: no temp dir")
 }
 
+// newestBlocksOnly drops every host version block but the newest of each
+// component, the way a new minor's file is built.
+func newestBlocksOnly(t *testing.T, data []byte) []byte {
+	t.Helper()
+	components, err := componentNames(data, sectionHost)
+	require.NoError(t, err)
+	for _, name := range components {
+		blocks, err := versionBlocks(data, sectionHost, name)
+		require.NoError(t, err)
+		newest, _, err := newestAndLast(blocks)
+		require.NoError(t, err)
+		for i := len(blocks) - 1; i >= 0; i-- {
+			if blocks[i].Version == newest.Version {
+				continue
+			}
+			lines := splitLines(data)
+			data = []byte(strings.Join(append(lines[:blocks[i].Start:blocks[i].Start], lines[blocks[i].End:]...), "\n"))
+		}
+	}
+	return data
+}
+
 // The new minor's file is the previous one with only versions, checksums, the
 // header and the minor changed; the chart minimums and their comments stay.
 func TestNewMinorFile_RealCatalog(t *testing.T) {
-	src := filepath.Join("..", "..", catalogDir)
+	testNewMinorFile(t, filepath.Join("..", "..", catalogDir))
+}
+
+// After a patch bump the highest minor's file has two blocks per component;
+// the new minor's file still copies only the newest.
+func TestNewMinorFile_AfterAPatchBump(t *testing.T) {
+	dir := fixtureWith(t)
+	f := newFakeBump(t, dir)
+	f.kube["1.35"], f.crio["1.35"] = "v1.35.3\n", "v1.35.4\n"
+	out, err := f.run("1.35")
+	require.NoError(t, err, out)
+	testNewMinorFile(t, dir)
+}
+
+func testNewMinorFile(t *testing.T, src string) {
+	t.Helper()
 	dir := t.TempDir()
 	files, err := filepath.Glob(filepath.Join(src, "*.yaml"))
 	require.NoError(t, err)
@@ -458,16 +495,16 @@ func TestNewMinorFile_RealCatalog(t *testing.T) {
 	prev := minors[len(minors)-1]
 	next, err := nextMinor(prev)
 	require.NoError(t, err)
-	target := minorTarget{minor: next, file: "host-k8s-" + next + ".yaml", isNew: true, prevMinor: prev, prevFile: byMinor[prev]}
+	target := minorTarget{minor: next, file: fmt.Sprintf(minorFileFormat, next), isNew: true, prevMinor: prev, prevFile: byMinor[prev]}
 	patches := map[string]string{"cri-o": next + ".5", "kubelet": next + ".4", "kubeadm": next + ".4", "kubectl": next + ".4"}
 
 	data, added, err := newMinorFile(dir, target, patches)
 	require.NoError(t, err)
 	assert.Equal(t, []string{"cri-o " + next + ".5", "kubelet " + next + ".4", "kubeadm " + next + ".4", "kubectl " + next + ".4"}, added)
 
-	oldLines := splitLines([]byte(readFile(t, filepath.Join(dir, byMinor[prev]))))
+	oldLines := splitLines(newestBlocksOnly(t, []byte(readFile(t, filepath.Join(dir, byMinor[prev])))))
 	newLines := splitLines(data)
-	require.Len(t, newLines, len(oldLines), "one block per component, as in %s", byMinor[prev])
+	require.Len(t, newLines, len(oldLines), "one block per component, as the newest of %s", byMinor[prev])
 	for i := range oldLines {
 		if oldLines[i] == newLines[i] {
 			continue

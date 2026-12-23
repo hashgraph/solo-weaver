@@ -20,6 +20,9 @@ const (
 	checkDefaults = "defaults"
 )
 
+// minorFileFormat names the file a bump writes for a new Kubernetes minor.
+const minorFileFormat = "host-k8s-%s.yaml"
+
 // minorTarget says where a bump of one Kubernetes minor writes.
 type minorTarget struct {
 	minor string
@@ -87,7 +90,7 @@ func bumpKubernetes(dir, minor string, d bumpDeps, out io.Writer) error {
 		r.changed = append(r.changed, fmt.Sprintf("%s: %s", filepath.Join(dir, t.file), what))
 	}
 
-	filled, fillFindings := fillChecksums(dir, t.file, d.fillHostChecksums)
+	filled, fillFindings := fillEmptyBlocks(dir, t.file, d.fillHostChecksums)
 	if len(filled) > 0 {
 		r.changed = append(r.changed, "checksums filled: "+strings.Join(filled, ", "))
 	}
@@ -109,7 +112,7 @@ func bumpKubernetes(dir, minor string, d bumpDeps, out io.Writer) error {
 		r.print(out)
 		return errorx.IllegalState.New("%d problem(s) after the bump; see the report", len(r.findings))
 	}
-	minimumSteps := chartChecks(&r, cat, t, d.openCharts)
+	minimumSteps := reportChartChecks(&r, cat, t, d.openCharts)
 	r.steps = append(r.steps, ciliumSteps(&r, cat, t)...)
 	r.steps = append(r.steps, minimumSteps...)
 	r.steps = append(r.steps, personSteps(&r, cat, t, kube, crio, union(added, filled))...)
@@ -158,13 +161,17 @@ func targetFor(dir string, cat *software.InfrastructureCatalog, minor string) (m
 		}
 		return minorTarget{}, errorx.IllegalArgument.New("minor %s is not in the catalog and is not the next minor %s; the upgrade ladder cannot skip a minor", minor, next)
 	}
-	file := "host-k8s-" + minor + ".yaml"
+	prevFile, ok := byMinor[highest]
+	if !ok {
+		return minorTarget{}, errorx.IllegalState.New("minor %s is in the catalog but in no file's kubernetes: list", highest)
+	}
+	file := fmt.Sprintf(minorFileFormat, minor)
 	if _, err := os.Stat(filepath.Join(dir, file)); err == nil {
 		return minorTarget{}, errorx.IllegalState.New("%s exists but does not list minor %s under kubernetes:", file, minor)
 	} else if !os.IsNotExist(err) {
 		return minorTarget{}, errorx.ExternalError.Wrap(err, "stat %s", file)
 	}
-	return minorTarget{minor: minor, file: file, isNew: true, prevMinor: highest, prevFile: byMinor[highest]}, nil
+	return minorTarget{minor: minor, file: file, isNew: true, prevMinor: highest, prevFile: prevFile}, nil
 }
 
 // minorFiles maps each minor a component file lists under kubernetes: to the
@@ -436,11 +443,11 @@ func newestAndLast(blocks []versionBlock) (versionBlock, versionBlock, error) {
 	return newest, last, nil
 }
 
-// fillChecksums runs fill for every block of file that has an empty checksum,
+// fillEmptyBlocks runs fill for every block of file that has an empty checksum,
 // not only the blocks this run added, so a stopped run finishes on a re-run.
 // Each failure, and each block still empty after its fill claimed success, is
 // a finding.
-func fillChecksums(dir, file string, fill func(name, version string) error) ([]string, []finding) {
+func fillEmptyBlocks(dir, file string, fill func(name, version string) error) ([]string, []finding) {
 	pending, err := emptyBlocks(dir, file)
 	if err != nil {
 		return nil, []finding{{checkFill, file, err.Error()}}
@@ -571,9 +578,9 @@ func newestOn(artifact *software.ArtifactMetadata, minor string) (string, error)
 	return on[len(on)-1], nil
 }
 
-// chartChecks runs the chart checks on t's minor, adds their results and
+// reportChartChecks runs the chart checks on t's minor, adds their results and
 // problems to r, and returns the steps for chart minimums.
-func chartChecks(r *report, cat *software.InfrastructureCatalog, t minorTarget, open sourceFactory) []string {
+func reportChartChecks(r *report, cat *software.InfrastructureCatalog, t minorTarget, open sourceFactory) []string {
 	src, cleanup, err := open()
 	if err != nil {
 		r.findings = append(r.findings, finding{checkChart, "source", err.Error()})
