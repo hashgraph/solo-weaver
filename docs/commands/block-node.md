@@ -528,11 +528,12 @@ sudo solo-provisioner block node upgrade --profile=mainnet \
 > not render are preserved; `--no-reuse-values` uses `Reset` and applies only the
 > freshly-rendered values. The capsule is applied with `atomic` and `maxAttempts: 1`: one
 > attempt, rolled back on failure, never retried by the operator. If it fails,
-> solo-provisioner restores the previous spec. `--timeout` is the operator's Helm budget. The
-> `block-node-server` chart ignores `replicaCount: 0`, so after the capsule is ready
-> solo-provisioner scales the StatefulSet to 1 replica itself (solo-operator skips an
-> unchanged release, so a node left stopped would otherwise stay down), and
-> `--no-scale-up` scales it to 0 afterwards. solo-operator does not watch the
+> solo-provisioner restores the previous spec. `--timeout` is the operator's Helm budget, and
+> also bounds the wait for the pod to become ready afterwards (at least 5m). The capsule always
+> sets `replicaCount: 1`, so a `0` reused from an older `--no-scale-up` never stops the node.
+> After the capsule is ready solo-provisioner scales the StatefulSet to 1 replica itself
+> (solo-operator skips an unchanged release, so a node left stopped would otherwise stay down),
+> and `--no-scale-up` scales it to 0 afterwards. solo-operator does not watch the
 > StatefulSet, so it does not revert either scale. A **legacy**
 > (pre-operator, direct-Helm) release is **adopted** in place: the `HelmCapsule` is
 > created for the existing release and solo-operator upgrades it in place (with

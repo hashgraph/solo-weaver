@@ -112,6 +112,12 @@ func (m *Manager) ComputeValues(ctx context.Context, profile string, valuesFile 
 		return valuesContent, nil
 	}
 
+	// Always 1, so a reused replicaCount: 0 from an older --no-scale-up never stops the node; --no-scale-up scales the StatefulSet instead.
+	valuesContent, err = injectReplicaCount(valuesContent)
+	if err != nil {
+		return nil, errorx.InternalError.Wrap(err, "failed to inject replicaCount into values file")
+	}
+
 	// Config-hash annotation, computed last; --no-restart preserves the deployed hash at apply time.
 	hash := configHash(valuesContent)
 	valuesContent, err = SetConfigHash(valuesContent, hash)
@@ -158,6 +164,22 @@ func SetConfigHash(valuesContent []byte, hash string) ([]byte, error) {
 	out, err := yaml.Marshal(vals)
 	if err != nil {
 		return nil, errorx.InternalError.Wrap(err, "failed to re-marshal values after config-hash annotation")
+	}
+	return out, nil
+}
+
+func injectReplicaCount(valuesContent []byte) ([]byte, error) {
+	var vals map[string]interface{}
+	if err := yaml.Unmarshal(valuesContent, &vals); err != nil {
+		return nil, errorx.IllegalFormat.Wrap(err, "failed to parse values YAML for replicaCount injection")
+	}
+	if vals == nil {
+		vals = make(map[string]interface{})
+	}
+	vals["replicaCount"] = 1
+	out, err := yaml.Marshal(vals)
+	if err != nil {
+		return nil, errorx.InternalError.Wrap(err, "failed to re-marshal values after replicaCount injection")
 	}
 	return out, nil
 }

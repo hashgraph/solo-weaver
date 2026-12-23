@@ -64,3 +64,16 @@ func TestSetConfigHash_PreservesOtherAnnotations(t *testing.T) {
 	assert.Equal(t, "yes", ann["example.com/keep"])
 	assert.NotContains(t, ann, ConfigHashAnnotation)
 }
+
+func TestInjectReplicaCount_AlwaysOne(t *testing.T) {
+	for name, in := range map[string]string{
+		"absent":           "service:\n  type: LoadBalancer\n",
+		"zero from a file": "replicaCount: 0\n",
+	} {
+		t.Run(name, func(t *testing.T) {
+			out, err := injectReplicaCount([]byte(in))
+			require.NoError(t, err)
+			assert.Equal(t, 1, parseValues(t, out)["replicaCount"], "a reused replicaCount: 0 must never reach the chart")
+		})
+	}
+}

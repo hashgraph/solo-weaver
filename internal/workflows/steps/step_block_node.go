@@ -6,6 +6,7 @@ import (
 	"context"
 	"fmt"
 	"slices"
+	"strconv"
 
 	"github.com/automa-saga/automa"
 	"github.com/automa-saga/errx"
@@ -640,16 +641,20 @@ func scaleUpBlockNode(getManager func() (*blocknode.Manager, error)) automa.Buil
 				return automa.StepFailureReport(stp.Id(), automa.WithError(err))
 			}
 
+			replicas, found, readErr := manager.StatefulSetReplicas(ctx)
+			if readErr != nil {
+				logx.As().Debug().Err(readErr).Msg("Could not read the block node replicas; the scale-up will not be rolled back")
+			}
 			if err := manager.ScaleStatefulSet(ctx, 1); err != nil {
 				return automa.StepFailureReport(stp.Id(), automa.WithError(err))
 			}
 
-			meta := map[string]string{ConfiguredByThisStep: "true"}
-			stp.State().Local().Set(ConfiguredByThisStep, true)
-			return automa.StepSuccessReport(stp.Id(), automa.WithMetadata(meta))
+			// Roll back only a scale-up from 0, never stop a node that was already running.
+			startedIt := readErr == nil && found && replicas == 0
+			stp.State().Local().Set(ConfiguredByThisStep, startedIt)
+			return automa.StepSuccessReport(stp.Id(), automa.WithMetadata(map[string]string{ConfiguredByThisStep: strconv.FormatBool(startedIt)}))
 		}).
 		WithRollback(func(ctx context.Context, stp automa.Step) *automa.Report {
-			// On rollback, scale back down (though this is an unusual case).
 			if v, _ := stp.State().Local().Bool(ConfiguredByThisStep); v == false {
 				return automa.StepSkippedReport(stp.Id())
 			}
