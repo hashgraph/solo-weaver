@@ -205,9 +205,43 @@ func TestPlanKind_NoCiliumChart(t *testing.T) {
 	assert.Contains(t, err.Error(), "the catalog has no cilium chart")
 }
 
-func TestPairAndConsecutiveCases_OneVersion(t *testing.T) {
+func TestPairCases_OneVersion(t *testing.T) {
 	assert.Equal(t, []kindCase{{install: "1.0.0"}}, pairCases([]string{"1.0.0"}))
-	assert.Equal(t, []kindCase{{install: "1.0.0"}}, consecutiveCases([]string{"1.0.0"}))
+}
+
+func TestCiliumCases(t *testing.T) {
+	tests := []struct {
+		name     string
+		versions []string
+		want     []kindCase
+	}{
+		{"one version", []string{"1.20.2"}, []kindCase{{install: "1.20.2"}}},
+		{
+			"one patch per minor", []string{"1.19.10", "1.20.2", "1.21.0"},
+			[]kindCase{{"1.19.10", "1.20.2"}, {"1.20.2", "1.21.0"}, {install: "1.21.0"}},
+		},
+		{
+			"two patches of a minor: the planner moves to the newest patch", []string{"1.19.10", "1.20.2", "1.20.3", "1.21.0"},
+			[]kindCase{{"1.19.10", "1.20.3"}, {"1.20.2", "1.20.3"}, {"1.20.3", "1.21.0"}, {install: "1.21.0"}},
+		},
+		{
+			"two patches of the last minor", []string{"1.20.2", "1.20.3"},
+			[]kindCase{{"1.20.2", "1.20.3"}, {install: "1.20.3"}},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := ciliumCases(tt.versions)
+			require.NoError(t, err)
+			assert.Equal(t, tt.want, got)
+		})
+	}
+}
+
+func TestCiliumCases_NotSemver(t *testing.T) {
+	_, err := ciliumCases([]string{"latest"})
+	require.Error(t, err)
+	assert.True(t, errorx.IsOfType(err, errorx.IllegalFormat), err)
 }
 
 func TestKindCaseString(t *testing.T) {

@@ -98,8 +98,9 @@ node image at the minor's newest catalog `kubelet`, then:
 - **Cilium.** For each Cilium version that allows the minor, a new cluster
   with kind's CNI and kube-proxy off, as on a weaver host. It installs the
   version with the values in `internal/templates/files/cilium/cilium-config.yaml`
-  and upgrades it to the next allowed version. The last cluster keeps the
-  newest Cilium for the other charts. Hosts install Cilium with `cilium-cli`;
+  and upgrades it the way `kube cluster upgrade` does: an older patch to the
+  newest patch of its minor, and a minor's newest patch to the next minor's
+  newest patch. The last cluster keeps the newest Cilium for the other charts. Hosts install Cilium with `cilium-cli`;
   this uses the Helm SDK with the same chart and values.
 - **Every other chart with a values recipe.** Each allowed version on a fresh
   install, and an upgrade from each allowed version to each higher one, with

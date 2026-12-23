@@ -132,7 +132,10 @@ jobs:
 
       - name: List the catalog's Kubernetes minors
         id: matrix
-        run: echo "matrix=$(task --silent --output interleaved catalog:kind:matrix)" >> "$GITHUB_OUTPUT"
+        # The assignment, unlike a substitution inside echo, fails the step when the tool fails.
+        run: |
+          matrix="$(task --silent --output interleaved catalog:kind:matrix)"
+          echo "matrix=${matrix}" >> "$GITHUB_OUTPUT"
 
   catalog-kind:
     name: Catalog Kind (${{ matrix.kubernetes }})
@@ -179,10 +182,14 @@ jobs:
       - name: Delete this run's kind clusters
         if: always()
         env:
-          PREFIX: catalog-${{ github.run_id }}-${{ github.run_attempt }}-
+          RUN_PREFIX: catalog-${{ github.run_id }}-${{ github.run_attempt }}
+          MINOR: ${{ matrix.minor }}
+        # Only this minor's clusters: the other minors' jobs may share the Docker host.
         run: |
+          PREFIX="${RUN_PREFIX}-${MINOR//./-}-"
           command -v kind >/dev/null || exit 0
-          clusters="$(kind get clusters | grep "^${PREFIX}" || true)"
+          all="$(kind get clusters)"
+          clusters="$(grep "^${PREFIX}" <<<"${all}" || true)"
           for c in ${clusters}; do
             kind delete cluster --name "${c}" --kubeconfig "${RUNNER_TEMP}/kind-cleanup.kubeconfig"
           done

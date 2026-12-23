@@ -4,6 +4,7 @@ package main
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/joomcode/errorx"
@@ -66,8 +67,8 @@ type kindPlan struct {
 }
 
 // planKind builds the plan for minor from the catalog. Cilium gets each
-// version fresh and each consecutive upgrade, since the upgrade planner moves
-// Cilium one minor at a time. Every other chart with a recipe gets each
+// version fresh and each upgrade the upgrade planner makes (see ciliumCases).
+// Every other chart with a recipe gets each
 // version fresh and every upgrade from a lower allowed version to a higher
 // one, since the planner moves a chart straight to its target.
 func planKind(cat *software.InfrastructureCatalog, minor string, hasRecipe, isCRDChart func(string) bool) (kindPlan, error) {
@@ -106,7 +107,9 @@ func planKind(cat *software.InfrastructureCatalog, minor string, hasRecipe, isCR
 			if len(versions) == 0 {
 				return kindPlan{}, errorx.IllegalState.New("no cilium version allows Kubernetes %s, so the cluster has no CNI", minor)
 			}
-			plan.cilium = consecutiveCases(versions)
+			if plan.cilium, err = ciliumCases(versions); err != nil {
+				return kindPlan{}, err
+			}
 		case !hasRecipe(name):
 			plan.notes = append(plan.notes, name+": skipped, no values recipe")
 		case len(versions) == 0:
@@ -135,18 +138,37 @@ func allowedSemverVersions(meta *software.ChartMetadata, k software.KubernetesMi
 	return allowedVersions(meta, k)
 }
 
-// consecutiveCases installs each version and upgrades it to the next one;
-// the last version is installed only.
-func consecutiveCases(versions []string) []kindCase {
+// ciliumCases follows the upgrade planner's Cilium walk: an older patch goes
+// to the newest patch of its minor, and a minor's newest patch goes to the
+// next minor's newest patch. The newest version is installed only. versions
+// are ascending.
+func ciliumCases(versions []string) ([]kindCase, error) {
+	var minors []string
+	minorOf := map[string]string{}
+	newest := map[string]string{}
+	for _, v := range versions {
+		m, err := minorsOf([]string{v})
+		if err != nil {
+			return nil, err
+		}
+		minorOf[v] = m[0]
+		if _, ok := newest[m[0]]; !ok {
+			minors = append(minors, m[0])
+		}
+		newest[m[0]] = v
+	}
 	out := make([]kindCase, 0, len(versions))
-	for i, v := range versions {
+	for _, v := range versions {
+		m := minorOf[v]
 		c := kindCase{install: v}
-		if i+1 < len(versions) {
-			c.upgradeTo = versions[i+1]
+		if v != newest[m] {
+			c.upgradeTo = newest[m]
+		} else if i := slices.Index(minors, m); i+1 < len(minors) {
+			c.upgradeTo = newest[minors[i+1]]
 		}
 		out = append(out, c)
 	}
-	return out
+	return out, nil
 }
 
 // pairCases installs each version and upgrades it to each higher one, then

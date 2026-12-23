@@ -31,6 +31,7 @@ const defaultChartPullAttempts = 3
 type helmManager struct {
 	log               zerolog.Logger
 	chartPullAttempts int
+	kubeconfig        string
 }
 
 type Option func(*helmManager)
@@ -46,6 +47,14 @@ func WithChartPullAttempts(attempts int) Option {
 		if attempts > 0 {
 			h.chartPullAttempts = attempts
 		}
+	}
+}
+
+// WithKubeconfig makes every call use the kubeconfig at path instead of
+// $KUBECONFIG or ~/.kube/config.
+func WithKubeconfig(path string) Option {
+	return func(h *helmManager) {
+		h.kubeconfig = path
 	}
 }
 
@@ -68,6 +77,9 @@ func (h *helmManager) WithNamespace(namespace string) *cli.EnvSettings {
 	_ = os.Setenv("HELM_NAMESPACE", namespace)
 	settings := cli.New()
 	settings.SetNamespace(namespace) // set it just in case the env var is not picked up in SDK's future versions
+	if h.kubeconfig != "" {
+		settings.KubeConfig = h.kubeconfig
+	}
 
 	return settings
 }

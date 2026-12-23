@@ -28,14 +28,9 @@ type clusterOps struct {
 	kc *kube.Client
 }
 
-// newClusterOps connects to the cluster at kubeconfig. pkg/helm reads
-// KUBECONFIG on every call, so it is set for the whole process; the run uses
-// one cluster at a time.
+// newClusterOps connects to the cluster at kubeconfig.
 func newClusterOps(kubeconfig string) (chartOps, error) {
-	if err := os.Setenv("KUBECONFIG", kubeconfig); err != nil {
-		return nil, errorx.ExternalError.Wrap(err, "set KUBECONFIG")
-	}
-	hm, err := helm.NewManager()
+	hm, err := helm.NewManager(helm.WithKubeconfig(kubeconfig))
 	if err != nil {
 		return nil, err
 	}

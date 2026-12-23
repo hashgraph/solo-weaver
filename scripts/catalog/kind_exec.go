@@ -71,6 +71,15 @@ func parseKindVersion(out string) (string, error) {
 	return fields[1], nil
 }
 
+// list returns the names of every kind cluster on the Docker host.
+func (k kindCLI) list() ([]string, error) {
+	out, err := exec.Command(k.kind, "get", "clusters").Output()
+	if err != nil {
+		return nil, errorx.ExternalError.Wrap(err, "kind get clusters")
+	}
+	return strings.Fields(string(out)), nil
+}
+
 func (k kindCLI) imageExists(image string) (bool, error) {
 	out, err := exec.Command(k.docker, "image", "inspect", "--format", "{{.Id}}", image).CombinedOutput()
 	if err == nil {

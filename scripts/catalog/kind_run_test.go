@@ -21,10 +21,11 @@ import (
 // the order of cluster and chart operations together. fail makes the call
 // with that exact log line fail.
 type kindFakes struct {
-	calls   []string
-	fail    map[string]error
-	image   bool   // the node image exists
-	kindVer string // what `kind version` reports
+	calls     []string
+	fail      map[string]error
+	image     bool     // the node image exists
+	kindVer   string   // what `kind version` reports
+	leftovers []string // what `kind get clusters` lists
 }
 
 func newKindFakes() *kindFakes {
@@ -38,6 +39,7 @@ func (f *kindFakes) call(format string, args ...any) error {
 }
 
 func (f *kindFakes) version() (string, error) { return f.kindVer, f.fail["version"] }
+func (f *kindFakes) list() ([]string, error)  { return f.leftovers, f.call("list") }
 func (f *kindFakes) imageExists(image string) (bool, error) {
 	return f.image, f.call("image-exists %s", image)
 }
@@ -117,7 +119,7 @@ func TestKindRun_AllPass(t *testing.T) {
 	assert.Equal(t, []string{
 		"image-exists " + fixtureImage,
 		"build " + fixtureImage + " 1.35.1",
-		"delete catalog-1-35-1",
+		"list",
 		"create catalog-1-35-1 " + fixtureImage,
 		"install cilium 1.20.2 /charts/cilium-1.20.2 [host=catalog-1-35-1-control-plane]",
 		"snapshot",
@@ -297,11 +299,11 @@ func TestKindRun_CiliumClustersInOrder(t *testing.T) {
 		}
 	}
 	assert.Equal(t, []string{
-		"delete catalog-1-34-1", "create catalog-1-34-1 " + "solo-weaver/kind-node:v1.34.2-kind-v0.33.0",
+		"create catalog-1-34-1 " + "solo-weaver/kind-node:v1.34.2-kind-v0.33.0",
 		"install cilium 1.19.10", "upgrade cilium 1.20.2", "delete catalog-1-34-1",
-		"delete catalog-1-34-2", "create catalog-1-34-2 " + "solo-weaver/kind-node:v1.34.2-kind-v0.33.0",
+		"create catalog-1-34-2 " + "solo-weaver/kind-node:v1.34.2-kind-v0.33.0",
 		"install cilium 1.20.2", "upgrade cilium 1.21.0", "delete catalog-1-34-2",
-		"delete catalog-1-34-3", "create catalog-1-34-3 " + "solo-weaver/kind-node:v1.34.2-kind-v0.33.0",
+		"create catalog-1-34-3 " + "solo-weaver/kind-node:v1.34.2-kind-v0.33.0",
 		"install cilium 1.21.0", "delete catalog-1-34-3",
 	}, cilium)
 	assert.NotContains(t, strings.Join(f.calls, "\n"), "reuse=true")
@@ -311,7 +313,6 @@ func TestKindRun_ClusterErrors(t *testing.T) {
 	tests := []struct {
 		name, fail, want string
 	}{
-		{"leftover delete", "delete catalog-1-35-1", "delete leftover cluster catalog-1-35-1"},
 		{"create", "create catalog-1-35-1 " + fixtureImage, "create cluster catalog-1-35-1"},
 		{"connect", "connect", "boom"},
 		{"cilium values", "cilium-values", "cilium values: common.external_error: boom"},
@@ -333,12 +334,11 @@ func TestKindRun_ClusterErrors(t *testing.T) {
 func TestKindRun_FinalDeleteFailureIsReported(t *testing.T) {
 	f := newKindFakes()
 	cat, plan := fixturePlan(t, "1.35", noCRDCharts)
-	// The first delete removes a leftover; make only the last one fail.
 	deletes := 0
 	ops := f
 	runner := kindRun{
 		cat: cat, prefix: defaultClusterPrefix, src: f.source(), workdir: t.TempDir(), timeout: time.Minute, now: time.Now,
-		cluster: deleteFailsAfter{kindFakes: f, n: &deletes, after: 1},
+		cluster: deleteFailsAfter{kindFakes: f, n: &deletes, after: 0},
 		ops:     func(string) (chartOps, error) { return ops, nil },
 		ciliumValues: func(string) (*values.Options, error) {
 			return &values.Options{}, nil
@@ -372,7 +372,7 @@ func TestKindRun_KeepLeavesTheLastCluster(t *testing.T) {
 	out, err := f.run(t, cat, plan, true)
 	require.NoError(t, err)
 	calls := strings.Join(f.calls, "\n")
-	assert.Contains(t, calls, "delete catalog-1-34-2\ndelete catalog-1-34-3\ncreate", "earlier clusters are still deleted")
+	assert.Contains(t, calls, "delete catalog-1-34-2\ncreate catalog-1-34-3", "earlier clusters are still deleted")
 	assert.NotEqual(t, "delete catalog-1-34-3", f.calls[len(f.calls)-1])
 	assert.Contains(t, out, "kept cluster catalog-1-34-3")
 }
@@ -390,4 +390,34 @@ func TestKindClusterNameAndImage(t *testing.T) {
 	assert.Equal(t, "catalog-1-36-2", kindClusterName("catalog", "1.36", 2))
 	assert.Equal(t, "catalog-99-2-1-36-1", kindClusterName("catalog-99-2", "1.36", 1))
 	assert.Equal(t, "solo-weaver/kind-node:v1.36.5-kind-v0.33.0", kindImage("1.36.5", "v0.33.0"))
+}
+
+func TestKindRun_DeletesLeftoversOfThisMinorOnly(t *testing.T) {
+	f := newKindFakes()
+	f.image = true
+	f.leftovers = []string{"catalog-1-35-1", "catalog-1-35-7", "catalog-1-35-x", "catalog-1-350-1", "catalog-1-36-1", "catalog-9-1-35-1", "other"}
+	cat, plan := fixturePlan(t, "1.35", noCRDCharts)
+	out, err := f.run(t, cat, plan, false)
+	require.NoError(t, err)
+	assert.Equal(t, []string{"image-exists " + fixtureImage, "list", "delete catalog-1-35-1", "delete catalog-1-35-7", "create catalog-1-35-1 " + fixtureImage}, f.calls[:5])
+	assert.Contains(t, out, "deleting leftover cluster catalog-1-35-7\n")
+}
+
+func TestKindRun_LeftoverErrorsStopTheRun(t *testing.T) {
+	for name, setup := range map[string]func(f *kindFakes){
+		"list": func(f *kindFakes) { f.fail["list"] = errorx.ExternalError.New("docker down") },
+		"delete": func(f *kindFakes) {
+			f.leftovers = []string{"catalog-1-35-1"}
+			f.fail["delete catalog-1-35-1"] = errorx.ExternalError.New("docker down")
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newKindFakes()
+			setup(f)
+			cat, plan := fixturePlan(t, "1.35", noCRDCharts)
+			_, err := f.run(t, cat, plan, false)
+			require.ErrorContains(t, err, "docker down")
+			assert.NotContains(t, strings.Join(f.calls, "\n"), "create")
+		})
+	}
 }

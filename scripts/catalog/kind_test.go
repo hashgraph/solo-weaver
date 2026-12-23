@@ -153,7 +153,7 @@ func TestRunKind_ClusterPrefix(t *testing.T) {
 	f := newKindFakes()
 	err := runKind([]string{"run", "-dir", fixtureDir, "-minor", "1.35", "-cluster-prefix", "catalog-123-1"}, io.Discard, fakeKindDeps(f, new(bool)))
 	require.NoError(t, err)
-	assert.Contains(t, f.calls, "delete catalog-123-1-1-35-1")
+	assert.Contains(t, f.calls, "create catalog-123-1-1-35-1 solo-weaver/kind-node:v1.35.1-kind-v0.33.0")
 }
 
 func TestRunKind_Help(t *testing.T) {

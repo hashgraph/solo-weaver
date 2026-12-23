@@ -16,12 +16,18 @@ import (
 	"github.com/hashgraph/solo-weaver/pkg/software"
 )
 
-const kindImageRepo = "solo-weaver/kind-node"
+const (
+	kindImageRepo = "solo-weaver/kind-node"
+	// kindControlPlaneSuffix is what kind appends to a cluster name for its
+	// control-plane node; other containers on the kind network resolve it.
+	kindControlPlaneSuffix = "-control-plane"
+)
 
 // kindCluster creates and deletes kind clusters. Delete of a missing cluster
 // is not an error.
 type kindCluster interface {
 	version() (string, error)
+	list() ([]string, error)
 	imageExists(image string) (bool, error)
 	buildImage(image, kubeVersion string) error
 	create(name, image, kubeconfig string) error
@@ -77,7 +83,33 @@ func (r *kindReport) fail(msg string) {
 }
 
 func kindClusterName(prefix, minor string, n int) string {
-	return fmt.Sprintf("%s-%s-%d", prefix, strings.ReplaceAll(minor, ".", "-"), n)
+	return fmt.Sprintf("%s%d", kindClusterStem(prefix, minor), n)
+}
+
+// kindClusterStem is the start of every cluster name of one minor's run.
+func kindClusterStem(prefix, minor string) string {
+	return fmt.Sprintf("%s-%s-", prefix, strings.ReplaceAll(minor, ".", "-"))
+}
+
+// deleteLeftovers deletes the clusters a stopped run of this minor left,
+// including ones a run with more Cilium versions created.
+func (r kindRun) deleteLeftovers(minor string) error {
+	names, err := r.cluster.list()
+	if err != nil {
+		return errorx.ExternalError.Wrap(err, "list kind clusters")
+	}
+	stem := kindClusterStem(r.prefix, minor)
+	for _, name := range names {
+		n, ok := strings.CutPrefix(name, stem)
+		if !ok || n == "" || strings.Trim(n, "0123456789") != "" {
+			continue
+		}
+		fmt.Fprintf(r.out, "deleting leftover cluster %s\n", name)
+		if err := r.cluster.delete(name, filepath.Join(r.workdir, name+".kubeconfig")); err != nil {
+			return errorx.ExternalError.Wrap(err, "delete leftover cluster %s", name)
+		}
+	}
+	return nil
 }
 
 func kindImage(kubeVersion, kindVersion string) string {
@@ -102,6 +134,9 @@ func (r kindRun) execute(plan kindPlan, kindVersion string) error {
 		}
 	}
 
+	if err := r.deleteLeftovers(plan.minor); err != nil {
+		return err
+	}
 	rep := kindReport{out: r.out}
 	for i, c := range plan.cilium {
 		last := i == len(plan.cilium)-1
@@ -136,13 +171,9 @@ func (r kindRun) execute(plan kindPlan, kindVersion string) error {
 }
 
 // onCluster creates cluster name, runs fn on it, then deletes it unless keep
-// is set and this is the last cluster. A leftover cluster with the same name,
-// from a stopped run, is deleted first.
+// is set and this is the last cluster.
 func (r kindRun) onCluster(name, image string, last bool, fn func(chartOps)) (err error) {
 	kubeconfig := filepath.Join(r.workdir, name+".kubeconfig")
-	if err := r.cluster.delete(name, kubeconfig); err != nil {
-		return errorx.ExternalError.Wrap(err, "delete leftover cluster %s", name)
-	}
 	fmt.Fprintf(r.out, "creating cluster %s\n", name)
 	if err := r.cluster.create(name, image, kubeconfig); err != nil {
 		return errorx.ExternalError.Wrap(err, "create cluster %s", name)
@@ -172,7 +203,7 @@ func (r kindRun) runCilium(ops chartOps, host string, c kindCase, rep *kindRepor
 		rep.fail(err.Error())
 		return false
 	}
-	opts, err := r.ciliumValues(host + "-control-plane")
+	opts, err := r.ciliumValues(host + kindControlPlaneSuffix)
 	if err != nil {
 		rep.fail("cilium values: " + err.Error())
 		return false
