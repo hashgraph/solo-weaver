@@ -427,6 +427,36 @@ func TestBumpKubernetes_ChartProblemsAndMinimums(t *testing.T) {
 	assert.Contains(t, out, "No catalog version of metallb passes on 1.36 (failing: 0.15.2, 0.16.1). Add a newer one (task bump:chart)")
 }
 
+// A minimum is a floor, so a failing newest version cannot be left out by one,
+// even when older versions pass.
+func TestBumpKubernetes_NewestChartVersionFailsWhileOlderPass(t *testing.T) {
+	tests := []struct {
+		name    string
+		failing []string
+		passing string
+	}{
+		{"only the newest fails", []string{"0.16.2"}, "0.15.2, 0.16.1"},
+		{"an old one and the newest fail", []string{"0.15.2", "0.16.2"}, "0.16.1"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			dir := fixtureWith(t, edit{"cluster.yaml", "      checksum: 'm2'\n", "      checksum: 'm2'\n    0.16.2:\n      algorithm: 'sha256'\n      checksum: 'm4'\n"})
+			f := newFakeBump(t, dir)
+			f.kube["1.36"], f.crio["1.36"] = "v1.36.4\n", "v1.36.5\n"
+			f.charts.charts["metallb 0.16.2"] = "good"
+			for _, v := range tt.failing {
+				f.charts.charts["metallb "+v] = "removed-api"
+			}
+			out, err := f.run("1.36")
+			require.Error(t, err)
+			assert.Contains(t, out, "metallb: no minimum fits; the newest checked version 0.16.2 fails, while "+tt.passing+" pass")
+			assert.Contains(t, out, "metallb 0.16.2 fails on 1.36 while "+tt.passing+" pass there. A minimum cannot leave out a version above it: fix or drop 0.16.2 before it is used on 1.36.")
+			assert.NotContains(t, out, "No catalog version of metallb")
+			assert.NotContains(t, out, "Set the metallb minimum")
+		})
+	}
+}
+
 func TestBumpKubernetes_ChartSourceFailureIsAProblem(t *testing.T) {
 	dir := fixtureWith(t)
 	f := newFakeBump(t, dir)

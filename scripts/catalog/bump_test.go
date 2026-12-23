@@ -161,13 +161,17 @@ func TestProposeMinimum(t *testing.T) {
 		want    proposedMinimum
 	}{
 		{"nothing", nil, proposedMinimum{}},
-		{"all pass", []chartResult{res("0.15.2", ""), res("0.16.1", "")}, proposedMinimum{}},
+		{"all pass", []chartResult{res("0.15.2", ""), res("0.16.1", "")}, proposedMinimum{Passing: []string{"0.15.2", "0.16.1"}}},
 		{"old one fails", []chartResult{res("0.14.0", ""), res("0.15.2", "", "bad"), res("0.16.1", "")},
-			proposedMinimum{Minimum: "0.16.1", Failing: []string{"0.15.2"}}},
-		{"newest fails", []chartResult{res("0.15.2", ""), res("0.16.1", "", "bad")},
-			proposedMinimum{Failing: []string{"0.16.1"}, NoneWorks: true}},
+			proposedMinimum{Minimum: "0.16.1", Failing: []string{"0.15.2"}, Passing: []string{"0.14.0", "0.16.1"}}},
+		{"the newest fails while an older one passes", []chartResult{res("0.16.1", ""), res("0.16.2", "", "bad")},
+			proposedMinimum{Failing: []string{"0.16.2"}, Passing: []string{"0.16.1"}, NewestFails: true}},
+		{"an old one and the newest fail, the middle passes", []chartResult{res("0.15.2", "", "bad"), res("0.16.1", ""), res("0.16.2", "", "bad")},
+			proposedMinimum{Failing: []string{"0.15.2", "0.16.2"}, Passing: []string{"0.16.1"}, NewestFails: true}},
+		{"every checked version fails", []chartResult{res("0.15.2", "", "bad"), res("0.16.1", "", "bad")},
+			proposedMinimum{Failing: []string{"0.15.2", "0.16.1"}, NoneWorks: true}},
 		{"skipped versions do not count", []chartResult{res("0.15.2", "", "bad"), res("0.16.0", "below the minimum"), res("0.16.1", "")},
-			proposedMinimum{Minimum: "0.16.1", Failing: []string{"0.15.2"}}},
+			proposedMinimum{Minimum: "0.16.1", Failing: []string{"0.15.2"}, Passing: []string{"0.16.1"}}},
 		{"all skipped", []chartResult{res("0.15.2", "not pulled")}, proposedMinimum{}},
 	}
 	for _, tt := range tests {

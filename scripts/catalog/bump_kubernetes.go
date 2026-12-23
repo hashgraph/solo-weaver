@@ -636,6 +636,12 @@ func reportChartChecks(r *report, cat *software.InfrastructureCatalog, t minorTa
 			proposals = append(proposals, fmt.Sprintf("%s: none; every checked version from %s fails", chart, p.Failing[0]))
 			steps = append(steps, fmt.Sprintf("No catalog version of %s passes on %s (failing: %s). Add a newer one (task bump:chart) and set it as the %s minimum in %s.",
 				chart, t.minor, strings.Join(p.Failing, ", "), t.minor, t.file))
+		case p.NewestFails:
+			newest := p.Failing[len(p.Failing)-1]
+			passing := strings.Join(p.Passing, ", ")
+			proposals = append(proposals, fmt.Sprintf("%s: no minimum fits; the newest checked version %s fails, while %s pass", chart, newest, passing))
+			steps = append(steps, fmt.Sprintf("%s %s fails on %s while %s pass there. A minimum cannot leave out a version above it: fix or drop %s before it is used on %s.",
+				chart, newest, t.minor, passing, newest, t.minor))
 		case p.Minimum != "" && p.Minimum != current:
 			proposals = append(proposals, fmt.Sprintf("%s: '%s' (fails: %s)", chart, p.Minimum, strings.Join(p.Failing, ", ")))
 			steps = append(steps, fmt.Sprintf("Set the %s minimum for %s to '%s' under charts: in %s.", chart, t.minor, p.Minimum, t.file))

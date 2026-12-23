@@ -276,11 +276,15 @@ func versionsOn(meta *software.ChartMetadata, k software.KubernetesMinor) ([]ver
 // one minor.
 type proposedMinimum struct {
 	// Minimum is the lowest checked version above every failing one; empty
-	// when nothing failed or nothing above the failures passed.
+	// when nothing failed or the newest checked version fails.
 	Minimum string
-	// Failing are the checked versions with problems, ascending.
-	Failing []string
-	// NoneWorks is set when the newest checked version fails.
+	// Failing and Passing are the checked versions with and without problems,
+	// ascending.
+	Failing, Passing []string
+	// NewestFails is set when the newest checked version fails while an older
+	// one passes: a minimum is a floor, so no minimum can leave it out.
+	NewestFails bool
+	// NoneWorks is set when every checked version fails.
 	NoneWorks bool
 }
 
@@ -302,12 +306,16 @@ func proposeMinimum(results []chartResult) (proposedMinimum, error) {
 		if len(r.Problems) > 0 {
 			p.Failing = append(p.Failing, r.Version)
 			last = i
+		} else {
+			p.Passing = append(p.Passing, r.Version)
 		}
 	}
 	switch {
 	case last < 0:
-	case last == len(checked)-1:
+	case len(p.Passing) == 0:
 		p.NoneWorks = true
+	case last == len(checked)-1:
+		p.NewestFails = true
 	default:
 		p.Minimum = checked[last+1].Version
 	}
