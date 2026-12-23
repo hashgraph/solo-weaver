@@ -32,6 +32,7 @@ jobs:
     outputs:
       non_docs: ${{ steps.filter.outputs.non_docs }}
       catalog: ${{ steps.filter.outputs.catalog }}
+      catalog_kind: ${{ steps.filter.outputs.catalog_kind }}
     steps:
       - name: Harden Runner
         uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
@@ -57,6 +58,11 @@ jobs:
               - 'internal/alloy/**'
               - 'pkg/helm/**'
               - 'scripts/catalog/**'
+              - '.github/workflows/flow-pull-request-checks.yaml'
+            catalog_kind:
+              - 'pkg/software/catalog/**'
+              - 'scripts/catalog/kind*.go'
+              - 'internal/templates/files/cilium/**'
               - '.github/workflows/flow-pull-request-checks.yaml'
 
   catalog-check:
@@ -91,6 +97,95 @@ jobs:
 
       - name: Check the catalog and its charts
         run: task catalog:check -- -charts
+
+  catalog-kind-matrix:
+    name: Catalog Kind Matrix
+    needs: changes
+    if: needs.changes.outputs.catalog_kind == 'true'
+    runs-on: solo-linux-medium
+    outputs:
+      matrix: ${{ steps.matrix.outputs.matrix }}
+    steps:
+      - name: Harden Runner
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with:
+          egress-policy: audit
+
+      - name: Checkout Code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install Task
+        uses: arduino/setup-task@c0bc642852239c2689f73f4ea6459c29405f3c52 # v3.0.0
+        with:
+          version: 3.39.2
+          repo-token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Setup GoLang
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: '1.27.4'
+
+      - name: Configure private Go modules
+        run: |
+          go env -w GOPRIVATE=github.com/hashgraph/*
+          git config --global url."https://${{ secrets.GH_ACCESS_TOKEN }}@github.com/".insteadOf "https://github.com/"
+
+      - name: List the catalog's Kubernetes minors
+        id: matrix
+        run: echo "matrix=$(task --silent --output interleaved catalog:kind:matrix)" >> "$GITHUB_OUTPUT"
+
+  catalog-kind:
+    name: Catalog Kind (${{ matrix.kubernetes }})
+    needs: catalog-kind-matrix
+    runs-on: solo-linux-medium
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.catalog-kind-matrix.outputs.matrix) }}
+    steps:
+      - name: Harden Runner
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with:
+          egress-policy: audit
+
+      - name: Checkout Code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install Task
+        uses: arduino/setup-task@c0bc642852239c2689f73f4ea6459c29405f3c52 # v3.0.0
+        with:
+          version: 3.39.2
+          repo-token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Setup GoLang
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: '1.27.4'
+
+      - name: Configure private Go modules
+        run: |
+          go env -w GOPRIVATE=github.com/hashgraph/*
+          git config --global url."https://${{ secrets.GH_ACCESS_TOKEN }}@github.com/".insteadOf "https://github.com/"
+
+      - name: Install kind
+        run: |
+          task catalog:kind:install
+          echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
+
+      - name: Install and upgrade every chart on Kubernetes ${{ matrix.kubernetes }}
+        run: task catalog:kind -- -minor ${{ matrix.minor }} -cluster-prefix "catalog-${{ github.run_id }}-${{ github.run_attempt }}"
+
+      # A cancelled or timed-out run skips the tool's own clean-up.
+      - name: Delete this run's kind clusters
+        if: always()
+        env:
+          PREFIX: catalog-${{ github.run_id }}-${{ github.run_attempt }}-
+        run: |
+          command -v kind >/dev/null || exit 0
+          clusters="$(kind get clusters | grep "^${PREFIX}" || true)"
+          for c in ${clusters}; do
+            kind delete cluster --name "${c}" --kubeconfig "${RUNNER_TEMP}/kind-cleanup.kubeconfig"
+          done
 
   build:
     name: Build

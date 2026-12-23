@@ -192,6 +192,21 @@ tasks:
     cmds:
       - "go run ./scripts/catalog check {{.CLI_ARGS}}"
 
+  catalog:kind:
+    desc: "Install every chart version the catalog allows on one Kubernetes minor on kind clusters, and every upgrade between them: task catalog:kind -- -minor 1.36. Builds a kind node image at the minor's newest catalog kubelet. Needs Docker, the kind version the tool pins (task catalog:kind:install) and the network; takes 20 to 35 minutes. Leaves ~/.kube/config alone; -keep keeps the last cluster. Runs in CI when the catalog changes. See docs/dev/catalog-updates.md."
+    cmds:
+      - "go run ./scripts/catalog kind run {{.CLI_ARGS}}"
+
+  catalog:kind:matrix:
+    desc: "Print the GitHub Actions matrix for catalog:kind: one entry per catalog Kubernetes minor."
+    cmds:
+      - "go run ./scripts/catalog kind matrix {{.CLI_ARGS}}"
+
+  catalog:kind:install:
+    desc: "Install into $(go env GOPATH)/bin the kind version catalog:kind requires (kindVersion in scripts/catalog/kind.go)."
+    cmds:
+      - "go install sigs.k8s.io/kind@$(go run ./scripts/catalog kind version)"
+
   bump:solo-operator:
     desc: "Bump solo-operator to VERSION in ONE command: the Go API module (go.mod + vendor, the CRD types), the SOLO_OPERATOR_VERSION constant (single source of truth for the chart + operator image + UC sidecar), and the catalog checksum — then it re-compiles and verifies the invariants. Host-only; needs 'helm' on PATH (the module and the ghcr chart are public; GITHUB_USER/GITHUB_ACCESS_TOKEN from the root .env are optional and used only when both are set). A breaking CRD change in the new version surfaces here as a compile error — fix the code and re-run. After it succeeds, run 'task vm:sync' to push vendor/ into the VM. Accepts 0.6.1 or v0.6.1."
     cmds:

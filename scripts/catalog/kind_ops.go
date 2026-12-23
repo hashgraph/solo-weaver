@@ -1,0 +1,208 @@
+// SPDX-License-Identifier: Apache-2.0
+
+package main
+
+import (
+	"context"
+	"fmt"
+	"os"
+	"path/filepath"
+	"time"
+
+	"github.com/joomcode/errorx"
+	"helm.sh/helm/v3/pkg/cli/values"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+
+	"github.com/hashgraph/solo-weaver/internal/kube"
+	"github.com/hashgraph/solo-weaver/pkg/helm"
+	"github.com/hashgraph/solo-weaver/pkg/software"
+)
+
+// kindDiagnoseLimit caps the pods and events a failure report prints.
+const kindDiagnoseLimit = 20
+
+// clusterOps installs charts with the Helm SDK and reads and cleans the
+// cluster through the kube client.
+type clusterOps struct {
+	hm helm.Manager
+	kc *kube.Client
+}
+
+// newClusterOps connects to the cluster at kubeconfig. pkg/helm reads
+// KUBECONFIG on every call, so it is set for the whole process; the run uses
+// one cluster at a time.
+func newClusterOps(kubeconfig string) (chartOps, error) {
+	if err := os.Setenv("KUBECONFIG", kubeconfig); err != nil {
+		return nil, errorx.ExternalError.Wrap(err, "set KUBECONFIG")
+	}
+	hm, err := helm.NewManager()
+	if err != nil {
+		return nil, err
+	}
+	kc, err := kube.NewClient(kube.WithKubeconfig(kubeconfig))
+	if err != nil {
+		return nil, err
+	}
+	return clusterOps{hm: hm, kc: kc}, nil
+}
+
+func (c clusterOps) install(meta software.ChartMetadata, version, path string, opts *values.Options, timeout time.Duration) error {
+	_, err := c.hm.InstallChart(context.Background(), meta.Release, path, version, meta.Namespace, helm.InstallChartOptions{
+		ValueOpts: opts, Wait: true, Timeout: timeout, CreateNamespace: true,
+	})
+	return err
+}
+
+func (c clusterOps) upgrade(meta software.ChartMetadata, version, path string, opts *values.Options, reuse bool, timeout time.Duration) error {
+	_, err := c.hm.UpgradeChart(context.Background(), meta.Release, path, version, meta.Namespace, helm.UpgradeChartOptions{
+		ValueOpts: opts, Wait: true, Timeout: timeout, ReuseValues: reuse,
+	})
+	return err
+}
+
+// uninstall removes the release if there is one: a case whose pull or values
+// failed never created it.
+func (c clusterOps) uninstall(meta software.ChartMetadata) error {
+	if _, err := c.hm.GetRelease(meta.Release, meta.Namespace); err != nil {
+		if errorx.IsOfType(err, helm.ErrNotFound) {
+			return nil
+		}
+		return err
+	}
+	return c.hm.UninstallChart(meta.Release, meta.Namespace)
+}
+
+func (c clusterOps) snapshot() (clusterSnapshot, error) {
+	crds, err := c.names(kube.KindCRD)
+	if err != nil {
+		return clusterSnapshot{}, err
+	}
+	namespaces, err := c.names(kube.KindNamespace)
+	if err != nil {
+		return clusterSnapshot{}, err
+	}
+	return clusterSnapshot{crds: crds, namespaces: namespaces}, nil
+}
+
+// cleanup deletes the CRDs first, so their custom resources go before the
+// namespaces that hold them.
+func (c clusterOps) cleanup(before clusterSnapshot, timeout time.Duration) error {
+	for _, step := range []struct {
+		kind       kube.ResourceKind
+		apiVersion string
+		existed    map[string]bool
+	}{
+		{kube.KindCRD, "apiextensions.k8s.io/v1", before.crds},
+		{kube.KindNamespace, "v1", before.namespaces},
+	} {
+		now, err := c.names(step.kind)
+		if err != nil {
+			return err
+		}
+		for _, name := range sortedKeys(now) {
+			if step.existed[name] {
+				continue
+			}
+			if _, err := c.kc.DeleteResource(context.Background(), step.apiVersion, step.kind.String(), "", name); err != nil {
+				return err
+			}
+			opts := kube.WaitOptions{FieldSelector: "metadata.name=" + name}
+			if err := c.kc.WaitForResourcesDeletion(context.Background(), step.kind, "", timeout, opts); err != nil {
+				return errorx.Decorate(err, "%s %s", step.kind, name)
+			}
+		}
+	}
+	return nil
+}
+
+func (c clusterOps) names(kind kube.ResourceKind) (map[string]bool, error) {
+	list, err := c.kc.List(context.Background(), kind, "", kube.WaitOptions{})
+	if err != nil {
+		return nil, errorx.ExternalError.Wrap(err, "list %s", kind)
+	}
+	out := make(map[string]bool, len(list.Items))
+	for _, item := range list.Items {
+		out[item.GetName()] = true
+	}
+	return out, nil
+}
+
+// diagnose lists the pods in namespace that are not running and ready, and
+// the namespace's warning events.
+func (c clusterOps) diagnose(namespace string) []string {
+	var out []string
+	pods, err := c.kc.List(context.Background(), kube.KindPod, namespace, kube.WaitOptions{})
+	if err != nil {
+		out = append(out, fmt.Sprintf("list pods in %s: %v", namespace, err))
+	} else {
+		for _, p := range pods.Items {
+			if line, bad := podProblem(p); bad && len(out) < kindDiagnoseLimit {
+				out = append(out, line)
+			}
+		}
+	}
+	events, err := c.kc.List(context.Background(), kube.KindEvent, namespace, kube.WaitOptions{FieldSelector: "type=Warning"})
+	if err != nil {
+		return append(out, fmt.Sprintf("list warning events in %s: %v", namespace, err))
+	}
+	items := events.Items
+	if len(items) > kindDiagnoseLimit {
+		items = items[len(items)-kindDiagnoseLimit:]
+	}
+	for _, e := range items {
+		kind, _, _ := unstructured.NestedString(e.Object, "involvedObject", "kind")
+		name, _, _ := unstructured.NestedString(e.Object, "involvedObject", "name")
+		reason, _, _ := unstructured.NestedString(e.Object, "reason")
+		msg, _, _ := unstructured.NestedString(e.Object, "message")
+		out = append(out, fmt.Sprintf("event %s/%s: %s: %s", kind, name, reason, msg))
+	}
+	return out
+}
+
+// podProblem describes a pod that is not Succeeded, or not Running with every
+// container ready.
+func podProblem(p unstructured.Unstructured) (string, bool) {
+	phase, _, _ := unstructured.NestedString(p.Object, "status", "phase")
+	if phase == "Succeeded" {
+		return "", false
+	}
+	statuses, _, _ := unstructured.NestedSlice(p.Object, "status", "containerStatuses")
+	var waiting []string
+	allReady := len(statuses) > 0
+	for _, s := range statuses {
+		m, ok := s.(map[string]any)
+		if !ok {
+			allReady = false
+			continue
+		}
+		if ready, _, _ := unstructured.NestedBool(m, "ready"); !ready {
+			allReady = false
+		}
+		if reason, ok, _ := unstructured.NestedString(m, "state", "waiting", "reason"); ok {
+			name, _, _ := unstructured.NestedString(m, "name")
+			waiting = append(waiting, name+" "+reason)
+		}
+	}
+	if phase == "Running" && allReady {
+		return "", false
+	}
+	line := fmt.Sprintf("pod %s: %s", p.GetName(), phase)
+	if len(waiting) > 0 {
+		line += fmt.Sprintf(" (waiting: %v)", waiting)
+	}
+	return line, true
+}
+
+// writeCiliumValues renders weaver's Cilium values for an API server at host
+// into workdir. An empty sandbox dir gives the kind node's standard CNI paths.
+func writeCiliumValues(workdir, host string) (*values.Options, error) {
+	rendered, err := software.RenderCiliumConfig(host, "")
+	if err != nil {
+		return nil, err
+	}
+	path := filepath.Join(workdir, host+"-cilium-values.yaml")
+	if err := os.WriteFile(path, []byte(rendered), 0o600); err != nil {
+		return nil, errorx.ExternalError.Wrap(err, "write %s", path)
+	}
+	return &values.Options{ValueFiles: []string{path}}, nil
+}

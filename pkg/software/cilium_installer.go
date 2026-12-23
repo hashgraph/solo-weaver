@@ -96,12 +96,22 @@ func renderCiliumConfig() (string, error) {
 		return "", errorx.IllegalState.Wrap(err, "failed to get machine IP address")
 	}
 
+	return RenderCiliumConfig(machineIp, models.Paths().SandboxDir)
+}
+
+// RenderCiliumConfig renders the embedded cilium-config template for an API
+// server at machineIP and the sandbox at sandboxDir. An empty sandboxDir gives
+// the standard host paths, such as /opt/cni/bin.
+func RenderCiliumConfig(machineIP, sandboxDir string) (string, error) {
+	if machineIP == "" {
+		return "", errorx.IllegalArgument.New("machine IP must be set")
+	}
 	tmplData := struct {
 		SandboxDir string
 		MachineIP  string
 	}{
-		SandboxDir: models.Paths().SandboxDir,
-		MachineIP:  machineIp,
+		SandboxDir: sandboxDir,
+		MachineIP:  machineIP,
 	}
 
 	rendered, err := templates.Render(ciliumTemplateFile, tmplData)

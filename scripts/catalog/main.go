@@ -5,6 +5,7 @@
 //
 //	task catalog:check            # offline checks
 //	task catalog:check -- -charts # also pull and render every chart
+//	task catalog:kind -- -minor 1.36 # install every chart on a kind cluster
 //
 // It reads the files on disk, not the catalog embedded at build time, so it
 // sees an edited file without a rebuild.
@@ -24,7 +25,7 @@ import (
 
 const catalogDir = "pkg/software/catalog"
 
-const usage = "usage: catalog check [-dir DIR] [-charts]"
+const usage = "usage: catalog check [-dir DIR] [-charts] | catalog kind (matrix|run) ..."
 
 func main() {
 	if err := run(os.Args[1:], os.Stdout, networkChartSource); err != nil {
@@ -78,6 +79,8 @@ func run(args []string, out io.Writer, openCharts sourceFactory) error {
 		}
 		defer cleanup()
 		return runCheck(*dir, &src, out)
+	case "kind":
+		return runKind(args[1:], out, defaultKindDeps(openCharts))
 	default:
 		return errorx.IllegalArgument.New("unknown subcommand %q; %s", args[0], usage)
 	}
