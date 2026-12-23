@@ -299,6 +299,9 @@ func TestPodReadyOrDone(t *testing.T) {
 		{"finished job", pod("Succeeded", false), true},
 		{"running, not ready", pod("Running", false), false},
 		{"pending", pod("Pending", false), false},
+		{"failed and not being deleted, such as evicted", pod("Failed", false), true},
+		{"being deleted, though ready", deleting(pod("Running", true)), false},
+		{"being deleted, phase Failed", deleting(pod("Failed", false)), false},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			ok, err := podReadyOrDone(tt.pod, nil)
@@ -306,8 +309,14 @@ func TestPodReadyOrDone(t *testing.T) {
 			assert.Equal(t, tt.ready, ok)
 		})
 	}
-	_, err := podReadyOrDone(pod("Failed", false), nil)
-	require.Error(t, err, "a failed pod stops the wait")
+	_, err := podReadyOrDone(nil, errorx.ExternalError.New("api down"))
+	require.ErrorContains(t, err, "api down")
+}
+
+func deleting(u *unstructured.Unstructured) *unstructured.Unstructured {
+	now := metav1.Now()
+	u.SetDeletionTimestamp(&now)
+	return u
 }
 
 func TestRestartedContainersAndLastLog(t *testing.T) {

@@ -92,7 +92,7 @@ task catalog:kind:install          # the kind version the tool pins
 task catalog:kind -- -minor 1.36
 ```
 
-It needs Docker and the network, and takes 20 to 35 minutes. It builds a kind
+It needs Docker and the network, and takes about 15 minutes. It builds a kind
 node image at the minor's newest catalog `kubelet`, then:
 
 - **Cilium.** For each Cilium version that allows the minor, a new cluster

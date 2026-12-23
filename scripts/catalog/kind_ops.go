@@ -28,6 +28,9 @@ const (
 	// kindLogLines is how much of a restarted container's last log a failure
 	// report prints.
 	kindLogLines int64 = 20
+	// kindMinWait is the least each readiness wait gets after Helm used most
+	// of the step's timeout, so a check never times out without one look.
+	kindMinWait = 5 * time.Second
 )
 
 // clusterOps installs charts with the Helm SDK and reads and cleans the
@@ -59,31 +62,37 @@ func newClusterOps(kubeconfig string) (chartOps, error) {
 	return clusterOps{hm: hm, kc: kc, cs: cs}, nil
 }
 
+// install and upgrade give Helm's wait and waitReady one shared timeout, so
+// a broken chart costs one timeout per step and the job's own limit is not
+// hit before the summary prints.
 func (c clusterOps) install(meta software.ChartMetadata, version, path string, opts *values.Options, timeout time.Duration) error {
+	deadline := time.Now().Add(timeout)
 	if _, err := c.hm.InstallChart(context.Background(), meta.Release, path, version, meta.Namespace, helm.InstallChartOptions{
 		ValueOpts: opts, Wait: true, Timeout: timeout, CreateNamespace: true,
 	}); err != nil {
 		return err
 	}
-	return c.waitReady(meta.Namespace, timeout)
+	return c.waitReady(meta.Namespace, deadline)
 }
 
 func (c clusterOps) upgrade(meta software.ChartMetadata, version, path string, opts *values.Options, reuse bool, timeout time.Duration) error {
+	deadline := time.Now().Add(timeout)
 	if _, err := c.hm.UpgradeChart(context.Background(), meta.Release, path, version, meta.Namespace, helm.UpgradeChartOptions{
 		ValueOpts: opts, Wait: true, Timeout: timeout, ReuseValues: reuse,
 	}); err != nil {
 		return err
 	}
-	return c.waitReady(meta.Namespace, timeout)
+	return c.waitReady(meta.Namespace, deadline)
 }
 
-// waitReady waits until every node is Ready and every pod in namespace is
-// ready or finished. Helm's wait is not enough: it counts a DaemonSet as
-// ready once desired minus maxUnavailable pods are, which on one node is
-// none, so a crashing Cilium agent passes it.
-func (c clusterOps) waitReady(namespace string, timeout time.Duration) error {
+// waitReady waits, until deadline, for every node to be Ready and every pod
+// in namespace to be ready or finished. Helm's wait is not enough: it counts
+// a DaemonSet as ready once desired minus maxUnavailable pods are, which on
+// one node is none, so a crashing Cilium agent passes it.
+func (c clusterOps) waitReady(namespace string, deadline time.Time) error {
 	ctx := context.Background()
-	if err := c.kc.WaitForResources(ctx, kube.KindNode, "", nodeReady, timeout, kube.WaitOptions{}); err != nil {
+	left := func() time.Duration { return max(time.Until(deadline), kindMinWait) }
+	if err := c.kc.WaitForResources(ctx, kube.KindNode, "", nodeReady, left(), kube.WaitOptions{}); err != nil {
 		return errorx.Decorate(err, "the node is not Ready")
 	}
 	workloads := 0
@@ -98,7 +107,7 @@ func (c clusterOps) waitReady(namespace string, timeout time.Duration) error {
 	if workloads == 0 {
 		return nil
 	}
-	if err := c.kc.WaitForResources(ctx, kube.KindPod, namespace, podReadyOrDone, timeout, kube.WaitOptions{}); err != nil {
+	if err := c.kc.WaitForResources(ctx, kube.KindPod, namespace, podReadyOrDone, left(), kube.WaitOptions{}); err != nil {
 		return errorx.Decorate(err, "pods in %s are not ready", namespace)
 	}
 	return nil
@@ -118,13 +127,21 @@ func nodeReady(obj *unstructured.Unstructured, err error) (bool, error) {
 	return false, nil
 }
 
-// podReadyOrDone is kube.IsPodReady, except that a pod that ran to
-// completion, such as a hook job's, also counts.
+// podReadyOrDone reports whether a pod no longer holds up the wait. A pod
+// being deleted, such as the old pod of a rollout, is waited out: since
+// Kubernetes 1.27 it can show phase Failed on its way out. A pod that ran to
+// completion counts as done. Any other Failed pod, such as an evicted pod or
+// a failed Job attempt, is left out: its controller makes a replacement,
+// which is waited for. kube.IsPodReady would stop the wait on it instead.
 func podReadyOrDone(obj *unstructured.Unstructured, err error) (bool, error) {
 	if ok, err := kube.IsPresent(obj, err); !ok || err != nil {
 		return ok, err
 	}
-	if phase, _, _ := unstructured.NestedString(obj.Object, "status", "phase"); phase == "Succeeded" {
+	if obj.GetDeletionTimestamp() != nil {
+		return false, nil
+	}
+	switch phase, _, _ := unstructured.NestedString(obj.Object, "status", "phase"); phase {
+	case "Succeeded", "Failed":
 		return true, nil
 	}
 	return kube.IsPodReady(obj, nil)

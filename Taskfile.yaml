@@ -193,7 +193,7 @@ tasks:
       - "go run ./scripts/catalog check {{.CLI_ARGS}}"
 
   catalog:kind:
-    desc: "Install every chart version the catalog allows on one Kubernetes minor on kind clusters, and every upgrade between them: task catalog:kind -- -minor 1.36. Builds a kind node image at the minor's newest catalog kubelet. Needs Docker, the kind version the tool pins (task catalog:kind:install) and the network; takes 20 to 35 minutes. Leaves ~/.kube/config alone; -keep keeps the last cluster. Runs in CI when the catalog changes. See docs/dev/catalog-updates.md."
+    desc: "Install every chart version the catalog allows on one Kubernetes minor on kind clusters, and every upgrade between them: task catalog:kind -- -minor 1.36. Builds a kind node image at the minor's newest catalog kubelet. Needs Docker, the kind version the tool pins (task catalog:kind:install) and the network; takes about 15 minutes. Leaves ~/.kube/config alone; -keep keeps the last cluster. Runs in CI when the catalog changes. See docs/dev/catalog-updates.md."
     cmds:
       - "go run ./scripts/catalog kind run {{.CLI_ARGS}}"
 
