@@ -13,7 +13,7 @@ require (
 	github.com/automa-saga/version v1.0.1
 	github.com/bluet/syspkg v0.1.7
 	github.com/charmbracelet/bubbles v1.0.1
-	github.com/charmbracelet/bubbletea v1.3.10
+	github.com/charmbracelet/bubbletea v1.3.11
 	github.com/charmbracelet/huh v1.0.1
 	github.com/charmbracelet/lipgloss v1.1.1
 	github.com/coreos/go-systemd/v22 v22.8.0
