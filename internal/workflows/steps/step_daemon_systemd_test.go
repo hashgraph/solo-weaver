@@ -388,6 +388,21 @@ func TestRemoveDaemonServiceStep_MissingUnitIsNotAWarning(t *testing.T) {
 		"the refused stop is still logged")
 }
 
+// The unit files are removed after the disable, so a still-enabled daemon
+// cannot start at boot: the failed disable is logged, not a summary warning.
+func TestRemoveDaemonServiceStep_LogsAFailedDisable(t *testing.T) {
+	logs := captureLogs(t)
+	rejectingSystemd(t, "org.freedesktop.DBus.Error.AccessDenied", "DisableUnitFiles")
+
+	report, paths := removeDaemonService(t, context.Background())
+
+	require.Equal(t, automa.StatusSuccess, report.Status)
+	assert.Empty(t, report.Metadata[models.ReportMetaWarning])
+	assert.Contains(t, strings.Join(warnLines(logs), "\n"), "Failed to disable solo-provisioner-daemon")
+	assert.NoFileExists(t, paths.DaemonServiceSandboxPath)
+	assert.NoFileExists(t, paths.DaemonServiceSymlinkPath)
+}
+
 func TestInstallDaemonBinaryStep_RefusesWhenTheDaemonStateIsUnknown(t *testing.T) {
 	rejectingSystemd(t, "org.freedesktop.DBus.Error.AccessDenied", "GetAll")
 	dir := t.TempDir()

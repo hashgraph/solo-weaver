@@ -127,7 +127,11 @@ func TestTeardownSystemdService_SaysWhenTheDisableFails(t *testing.T) {
 	report, completion := runTeardown(t, context.Background())
 
 	require.Equal(t, automa.StatusSuccess, report.Status)
-	require.Empty(t, report.Metadata[models.ReportMetaWarning], "a failed disable stays a log line")
+	warning := report.Metadata[models.ReportMetaWarning]
+	require.Contains(t, warning, "sw-test.service was not disabled, so it may start again at boot")
+	require.Contains(t, warning, "Run: sudo systemctl disable sw-test.service")
+	require.NotContains(t, warning, "{reason:")
+	require.NotContains(t, warning, "was not stopped")
 	require.Equal(t, "sw-test.service stopped; not disabled", completion)
 }
 
@@ -176,8 +180,23 @@ func TestTeardownSystemdService_AMissingUnitThatFailsToDisableIsNotLoaded(t *tes
 	report, completion := runTeardown(t, context.Background())
 
 	require.Equal(t, automa.StatusSuccess, report.Status)
-	require.Empty(t, report.Metadata[models.ReportMetaWarning], "a unit that does not exist is not a warning")
+	warning := report.Metadata[models.ReportMetaWarning]
+	require.NotContains(t, warning, "was not stopped", "a unit that does not exist has nothing to stop")
+	require.Contains(t, warning, "sw-test.service was not disabled")
 	require.Equal(t, "sw-test.service not loaded; not disabled", completion)
+}
+
+func TestTeardownSystemdService_AFailedStopAndDisableAreTwoWarnings(t *testing.T) {
+	rejectingSystemd(t, "org.freedesktop.systemd1.OnlyByDependency", "StopUnit", "DisableUnitFiles")
+
+	report, completion := runTeardown(t, context.Background())
+
+	require.Equal(t, automa.StatusSuccess, report.Status)
+	lines := strings.Split(report.Metadata[models.ReportMetaWarning], "\n")
+	require.Len(t, lines, 2)
+	require.Contains(t, lines[0], "sw-test.service was not stopped")
+	require.Contains(t, lines[1], "sw-test.service was not disabled")
+	require.Equal(t, "Could not stop sw-test.service; not disabled", completion)
 }
 
 func TestTeardownSystemdService_ARefusedDisableIsNotDisabled(t *testing.T) {

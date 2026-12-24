@@ -493,7 +493,11 @@ func RemoveDaemonServiceStep(paths models.WeaverPaths) *automa.StepBuilder {
 			// Stop before disable — disabling a running unit does not stop it.
 			stopErr := pkgos.StopService(ctx, daemonServiceName)
 			logStopFailure(daemonServiceName, stopErr)
-			_ = pkgos.DisableService(ctx, daemonServiceName)
+			// Not a summary warning: the unit files are removed next, so the
+			// daemon cannot start at boot even while it is still enabled.
+			if err := pkgos.DisableService(ctx, daemonServiceName); err != nil {
+				logx.As().Warn().Err(err).Msgf("Failed to disable %s, continuing with teardown", daemonServiceName)
+			}
 
 			removeDaemonServiceFiles(sandboxPath, symlinkPath)
 

@@ -182,7 +182,11 @@ func TeardownSystemdService(serviceName string) *automa.StepBuilder {
 				}
 				meta[metaTeardownCompletion] = stopped + "; " + disabled
 			}
-			return automa.SuccessReport(stp, automa.WithMetadata(meta))
+			report := automa.SuccessReport(stp, automa.WithMetadata(meta))
+			if warning := disableWarning(serviceName, disableErr); warning != "" {
+				AddReportWarnings(report, []string{warning})
+			}
+			return report
 		})
 }
 
@@ -214,6 +218,17 @@ func stopWarning(ctx context.Context, unit string, err error) string {
 		next = "Check why systemd refused the stop: sudo systemctl status " + unit
 	}
 	return warningLine(unit+" was not stopped; teardown went on", err, next)
+}
+
+// disableWarning is the summary warning for a failed disable of unit, or ""
+// when the disable succeeded or unit does not exist. Teardown leaves the unit
+// file in place, so an enabled unit starts again at boot.
+func disableWarning(unit string, err error) string {
+	if err == nil || os.IsNoSuchUnit(err) {
+		return ""
+	}
+	return warningLine(unit+" was not disabled, so it may start again at boot; teardown went on", err,
+		"Run: sudo systemctl disable "+unit)
 }
 
 // stopFailedMessage says how a stop of unit failed. A stop that gave up waiting,
