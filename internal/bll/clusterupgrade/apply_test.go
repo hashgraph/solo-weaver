@@ -86,12 +86,7 @@ func TestRunHop_HopStoppedBeforeChangeEndsItsPhaseAsSkipped(t *testing.T) {
 	events := recordPhases(t)
 	stubCiliumApply(t, true, false)
 	ciliumHopWorkflow = func(from, to, _ string) *automa.WorkflowBuilder {
-		return automa.NewWorkflowBuilder().WithId("hop-" + from + "-" + to).Steps(
-			automa.NewStepBuilder().WithId("cilium-precheck").
-				WithExecute(func(_ context.Context, stp automa.Step) *automa.Report {
-					return automa.StepFailureReport(stp.Id(), automa.WithError(
-						steps.ErrStoppedBeforeChange.New("stopped on request while waiting for Cilium")))
-				}))
+		return automa.NewWorkflowBuilder().WithId("hop-" + from + "-" + to).Steps(stopStep("cilium-precheck"))
 	}
 	src, dir := liveSources(t, v035Cluster())
 	r := &fakeRunner{}
@@ -240,4 +235,117 @@ func TestRecordAtTarget_UnreadClusterIsAWarning(t *testing.T) {
 	assert.Equal(t, 1, strings.Count(r.reports[0].Metadata[models.ReportMetaWarning],
 		"cluster could not be read after the upgrade; its recorded state may predate the upgrade's changes, "+
 			"which the next run may report as out-of-band"))
+}
+
+// stopStep ends like a wait that saw a stop request before the hop changed
+// anything.
+func stopStep(id string) automa.Builder {
+	return automa.NewStepBuilder().WithId(id).WithExecute(func(_ context.Context, stp automa.Step) *automa.Report {
+		return automa.StepFailureReport(stp.Id(), automa.WithError(
+			steps.ErrStoppedBeforeChange.New("stopped on request before the hop")))
+	})
+}
+
+// A charts or structural hop stopped before it changed anything does not read
+// or record the cluster after it; a hop that really failed still does.
+func TestApplyHop_AfterFailureRunsOnlyWhenTheHopFailed(t *testing.T) {
+	stop := func(id string) *automa.WorkflowBuilder {
+		return automa.NewWorkflowBuilder().WithId(id).Steps(stopStep(id + "-hop"))
+	}
+	for _, tc := range []struct {
+		name    string
+		stub    func(t *testing.T, fail bool)
+		stopped func()
+		seed    state.ClusterState
+		apply   func(src LiveSources, locks *state.HeldLocks, r *fakeRunner) error
+	}{
+		{"charts", func(t *testing.T, fail bool) { stubChartsApply(t, fail) },
+			func() { chartHopWorkflow = func([]steps.ChartBump) *automa.WorkflowBuilder { return stop("charts") } },
+			v035Cluster(),
+			func(src LiveSources, locks *state.HeldLocks, r *fakeRunner) error {
+				return ApplyChartsHop(context.Background(), src, locks, r.run, v035Refresh)
+			}},
+		{"structural", stubStructuralApply,
+			func() { externalSecretsMigrateWorkflow = func(string) *automa.WorkflowBuilder { return stop("eso") } },
+			legacyCluster(),
+			func(src LiveSources, locks *state.HeldLocks, r *fakeRunner) error {
+				return ApplyStructuralHop(context.Background(), src, locks, r.run, esoMigrate("0.20.2"))
+			}},
+	} {
+		for _, stopped := range []bool{true, false} {
+			name := tc.name + "/failed"
+			if stopped {
+				name = tc.name + "/stopped"
+			}
+			t.Run(name, func(t *testing.T) {
+				tc.stub(t, !stopped)
+				if stopped {
+					tc.stopped()
+				}
+				unread := tc.seed
+				unread.Unobserved = true
+				src, dir := liveSources(t, tc.seed)
+				seedClusterRecord(t, src, tc.seed)
+				checker := &settlingChecker{first: tc.seed, then: unread}
+				src.Cluster = checker
+				r := &fakeRunner{}
+
+				err := tc.apply(src, holdLocks(t, dir), r)
+
+				require.Error(t, err)
+				assert.Equal(t, stopped, errorx.IsOfType(err, steps.ErrStoppedBeforeChange), "%v", err)
+				require.Len(t, r.reports, 1)
+				entries := historyEntries(t, dir)
+				require.Len(t, entries, 2, "the seeded record, then the hop")
+				assert.Equal(t, state.OutcomeFailed, entries[1].Outcome)
+				if stopped {
+					assert.Equal(t, 1, checker.calls, "only the read before the hop")
+					assert.NotContains(t, r.reports[0].Metadata[models.ReportMetaWarning], unreadAfterHopLine)
+					return
+				}
+				assert.Equal(t, 2, checker.calls, "the read before the hop, then the after-failure read")
+				assert.Contains(t, r.reports[0].Metadata[models.ReportMetaWarning], unreadAfterHopLine)
+			})
+		}
+	}
+}
+
+// runHop's after-failure write runs on a real failure for every hop kind, and
+// on a stop before change only for the Kubernetes and Cilium hops.
+func TestRunHop_AfterFailure(t *testing.T) {
+	hops := []Hop{v035Refresh, esoMigrate("0.20.2"), kubePatch(), ciliumPatch()}
+	for _, tc := range []struct {
+		name string
+		step func(cancel context.CancelFunc) automa.Builder
+		runs map[HopKind]bool
+	}{
+		{"failed", func(context.CancelFunc) automa.Builder { return noopStep("hop-step", true) },
+			map[HopKind]bool{KindCharts: true, KindStructural: true, KindKubernetes: true, KindCilium: true}},
+		{"stopped before change", func(context.CancelFunc) automa.Builder { return stopStep("hop-step") },
+			map[HopKind]bool{KindKubernetes: true, KindCilium: true}},
+	} {
+		for _, hop := range hops {
+			t.Run(tc.name+"/"+string(hop.Kind), func(t *testing.T) {
+				stubHopFinish(t)
+				src, _ := liveSources(t, v035Cluster())
+				ctx, cancel := context.WithCancel(context.Background())
+				t.Cleanup(cancel)
+				var calls int
+				afterFailure := recordFunc(func(context.Context) ([]state.ChangedFile, bool, error) {
+					calls++
+					return nil, false, nil
+				})
+				wb := automa.NewWorkflowBuilder().WithId("hop").Steps(tc.step(cancel))
+				r := &fakeRunner{}
+
+				require.Error(t, runHop(ctx, src, r.run, hop, map[string]string{}, wb, hopRecord(src, nil, nil), afterFailure))
+
+				if !tc.runs[hop.Kind] {
+					assert.Zero(t, calls)
+					return
+				}
+				assert.Equal(t, 1, calls)
+			})
+		}
+	}
 }

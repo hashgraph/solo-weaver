@@ -211,8 +211,9 @@ func runHop(ctx context.Context, src LiveSources, run WorkflowRunner, hop Hop, i
 		title := hopTitle(hop)
 		notify.As().PhaseStart(ctx, wf, "%s", title)
 		report := wf.Execute(ctx)
+		stopped := errorx.IsOfType(doctor.DeepestFailureError(report), steps.ErrStoppedBeforeChange)
 		switch {
-		case errorx.IsOfType(doctor.DeepestFailureError(report), steps.ErrStoppedBeforeChange):
+		case stopped:
 			// A stop on request before the hop changed anything is not a
 			// failure. The phase ends as skipped, which the TUI shows as
 			// neutral; the report itself stays failed.
@@ -225,7 +226,7 @@ func runHop(ctx context.Context, src LiveSources, run WorkflowRunner, hop Hop, i
 			notify.As().PhaseCompletion(ctx, wf, report, "%s", title)
 		}
 		entry := steps.WorkflowEntry(ctx, intent, inputs, report)
-		if afterFailure != nil && steps.OutcomeOf(report) == state.OutcomeFailed {
+		if afterFailure != nil && !(stopped && stopSkipsAfterFailure(hop)) && steps.OutcomeOf(report) == state.OutcomeFailed {
 			unread = recordAfterFailure(ctx, afterFailure, &entry, report, inputs[inputComponent])
 		}
 		if unread {
@@ -234,6 +235,14 @@ func runHop(ctx context.Context, src LiveSources, run WorkflowRunner, hop Hop, i
 		steps.RecordEntry(src.State, entry, report)
 		return report, nil
 	})
+}
+
+// stopSkipsAfterFailure reports whether hop skips its after-failure write when
+// it stopped on request before it changed anything. A charts or structural hop
+// then has nothing to record. The Kubernetes and Cilium writes also record host
+// binaries an earlier run may have left unrecorded, so they still run.
+func stopSkipsAfterFailure(hop Hop) bool {
+	return hop.Kind == KindCharts || hop.Kind == KindStructural
 }
 
 // hopTitle names hop in the progress output. Kubernetes, Cilium and
