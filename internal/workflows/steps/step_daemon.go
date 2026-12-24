@@ -5,6 +5,7 @@ package steps
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"maps"
 	"net"
@@ -1026,6 +1027,25 @@ func joinAnd(items []string) string {
 	return strings.Join(items[:len(items)-1], ", ") + " and " + items[len(items)-1]
 }
 
+// ErrDaemonStatusUnreadable is the type of DaemonStatusUnreadableError.
+var ErrDaemonStatusUnreadable = errorx.IllegalState.NewSubtype("daemon_status_unreadable")
+
+// IsDaemonStatusUnreadable reports whether err's cause chain holds a
+// DaemonStatusUnreadableError.
+func IsDaemonStatusUnreadable(err error) bool {
+	for err != nil {
+		if errorx.IsOfType(err, ErrDaemonStatusUnreadable) {
+			return true
+		}
+		if ex := errorx.Cast(err); ex != nil {
+			err = ex.Cause()
+			continue
+		}
+		err = errors.Unwrap(err)
+	}
+	return false
+}
+
 // DaemonStatusUnreadableError reports a daemon whose /status could not be read,
 // so which components it runs cannot be confirmed. queryErr, when not nil, is
 // the systemd query that failed, so whether the daemon runs at all is unknown.
@@ -1040,7 +1060,7 @@ func DaemonStatusUnreadableError(queryErr error) error {
 		"See its recent log: sudo journalctl -u "+daemonServiceName+" -n 50 --no-pager",
 		"Restart it: sudo systemctl restart "+daemonServiceName+", then re-run: sudo solo-provisioner daemon service check")
 	return errx.Decorate(
-		errorx.IllegalState.New("%s did not return a readable /status, so its components could not be confirmed",
+		ErrDaemonStatusUnreadable.New("%s did not return a readable /status, so its components could not be confirmed",
 			daemonServiceName),
 		reasons.ServiceOperationFailed,
 		hints...)

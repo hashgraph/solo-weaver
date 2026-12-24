@@ -368,10 +368,13 @@ const installReRunHint = "once the cause is fixed, re-run sudo solo-provisioner 
 // The workflow may have failed before or after it started the service.
 func installFailureHints(ctx context.Context, paths models.WeaverPaths, cfg daemon.DaemonConfig, cause error) []string {
 	cfgPath := paths.DaemonConfigPath
-	if reason, _ := errx.ReasonOf(cause); reason == reasons.ServiceOperationFailed {
+	reason, _ := errx.ReasonOf(cause)
+	if reason == reasons.ServiceOperationFailed && !workflowsteps.IsDaemonStatusUnreadable(cause) {
 		// systemd did not answer in time: asking it again can wait out another
 		// bound, and the cause already carries what to check. A request systemd
-		// refused carries no reason, so it gets the hints below.
+		// refused carries no reason, and an unreadable /status is the daemon's
+		// socket, not systemd: both get the hints below, which say whether the
+		// daemon must be stopped before install can run again.
 		return []string{installReRunHint}
 	}
 	running, runErr := isServiceRunning(ctx, "solo-provisioner-daemon")

@@ -19,6 +19,7 @@ import (
 	godbus "github.com/godbus/dbus/v5"
 	"github.com/hashgraph/solo-weaver/cmd/cli/commands/common"
 	daemon "github.com/hashgraph/solo-weaver/internal/daemon"
+	workflowsteps "github.com/hashgraph/solo-weaver/internal/workflows/steps"
 	"github.com/hashgraph/solo-weaver/pkg/models"
 	"github.com/hashgraph/solo-weaver/pkg/reasons"
 	"github.com/joomcode/errorx"
@@ -591,6 +592,27 @@ func TestInstall_AsksSystemdAgainAfterARefusedRequest(t *testing.T) {
 	assert.Equal(t, 2, calls, "systemd answered, so asking again is safe")
 	hints, _ := errx.Hints(err)
 	assert.Contains(t, hints, reRunHint)
+}
+
+// The component check runs after the daemon started, so a /status it could
+// not read leaves the daemon running, and install refuses to run over it.
+func TestInstall_AnUnreadableStatusSaysToStopTheRunningDaemonFirst(t *testing.T) {
+	setInstallFlags(t, installFlags{components: "block-node"})
+	fakeServiceRunning(t, false)
+	workflowReturns(workflowsteps.DaemonStatusUnreadableError(nil), nil)
+	calls := 0
+	isServiceRunning = func(context.Context, string) (bool, error) {
+		calls++
+		return calls > 1, nil
+	}
+
+	err, _, _ := runInstall(t, enabledBlockNodeConfig())
+
+	require.Error(t, err)
+	assert.Equal(t, 2, calls, "systemd answered; only the daemon's socket did not")
+	hints, _ := errx.Hints(err)
+	assert.Contains(t, strings.Join(hints, "\n"), "To re-run install, stop the daemon first")
+	assert.NotContains(t, hints, reRunHint, "install refuses to run while the daemon runs")
 }
 
 func TestInstall_DoesNotAskSystemdAgainAfterAStepTimedOut(t *testing.T) {

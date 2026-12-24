@@ -305,3 +305,13 @@ func TestMissingDaemonComponentsError(t *testing.T) {
 	reason, _ := errx.ReasonOf(err)
 	assert.Equal(t, reasons.PreconditionNotMet, reason)
 }
+
+func TestIsDaemonStatusUnreadable(t *testing.T) {
+	unreadable := DaemonStatusUnreadableError(nil)
+	assert.True(t, IsDaemonStatusUnreadable(unreadable))
+	assert.True(t, IsDaemonStatusUnreadable(errorx.ExternalError.Wrap(unreadable, "workflow failed")), "wrapped")
+	assert.True(t, IsDaemonStatusUnreadable(DaemonStatusUnreadableError(errorx.ExternalError.New("no bus"))))
+	assert.False(t, IsDaemonStatusUnreadable(errx.Decorate(errorx.TimeoutElapsed.New("timed out waiting for systemd"),
+		reasons.ServiceOperationFailed)), "a systemd timeout")
+	assert.False(t, IsDaemonStatusUnreadable(nil))
+}
