@@ -80,8 +80,9 @@ func versionBlocks(data []byte, section, component string) ([]versionBlock, erro
 }
 
 // blockAt finds the lines of the version entry whose key is on line key at
-// column col. The entry runs until the next non-blank line indented no deeper
-// than the key.
+// column col. The entry runs until the next content line indented no deeper
+// than the key. YAML lets a comment sit at any column, so a comment never ends
+// an entry; one indented deeper than the key extends it.
 func blockAt(lines []string, version string, key, col int) versionBlock {
 	b := versionBlock{Version: version, Start: key, Key: key}
 	for b.Start > 0 && isCommentAt(lines[b.Start-1], col) {
@@ -89,7 +90,14 @@ func blockAt(lines []string, version string, key, col int) versionBlock {
 	}
 	b.End = key + 1
 	for i := key + 1; i < len(lines); i++ {
-		if strings.TrimSpace(lines[i]) == "" {
+		text := strings.TrimSpace(lines[i])
+		if text == "" {
+			continue
+		}
+		if strings.HasPrefix(text, "#") {
+			if indent(lines[i]) > col {
+				b.End = i + 1
+			}
 			continue
 		}
 		if indent(lines[i]) <= col {

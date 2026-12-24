@@ -7,10 +7,12 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
 
 	"github.com/joomcode/errorx"
+	"gopkg.in/yaml.v3"
 
 	"github.com/hashgraph/solo-weaver/pkg/software"
 )
@@ -95,24 +97,24 @@ func bumpKubernetes(dir, minor string, d bumpDeps, out io.Writer) error {
 		r.changed = append(r.changed, "checksums filled: "+strings.Join(filled, ", "))
 	}
 	r.findings = append(r.findings, fillFindings...)
-	if len(fillFindings) == 0 {
-		moved, err := moveDefaults(dir, t)
-		if err != nil {
-			r.findings = append(r.findings, finding{checkDefaults, defaultsFile, err.Error()})
-		}
-		if len(moved) > 0 {
-			r.changed = append(r.changed, fmt.Sprintf("%s: %s", filepath.Join(dir, defaultsFile), strings.Join(moved, ", ")))
-		}
-	}
 
-	r.findings = append(r.findings, checkCatalog(dir)...)
 	cat, err = software.LoadCatalogDir(dir)
 	if err != nil {
-		// checkCatalog has reported it as a load finding.
+		r.findings = append(r.findings, checkCatalog(dir)...) // reports the load failure
 		r.print(out)
 		return errorx.IllegalState.New("%d problem(s) after the bump; see the report", len(r.findings))
 	}
+	before := len(r.findings)
 	minimumSteps := reportChartChecks(&r, cat, t, d.openCharts)
+	chartsPass := len(r.findings) == before
+	defaultSteps := moveDefaultsIfChecked(&r, dir, t, len(fillFindings) == 0, chartsPass)
+
+	r.findings = append(r.findings, checkCatalog(dir)...)
+	if cat, err = software.LoadCatalogDir(dir); err != nil {
+		r.print(out) // checkCatalog has just reported it as a load finding
+		return errorx.IllegalState.New("%d problem(s) after the bump; see the report", len(r.findings))
+	}
+	r.steps = append(r.steps, defaultSteps...)
 	r.steps = append(r.steps, ciliumSteps(&r, cat, t)...)
 	r.steps = append(r.steps, minimumSteps...)
 	r.steps = append(r.steps, personSteps(&r, cat, t, kube, crio, union(added, filled))...)
@@ -258,6 +260,7 @@ func addPatches(dir string, t minorTarget, patches map[string]string) ([]byte, [
 	if err != nil {
 		return nil, nil, errorx.IllegalFormat.Wrap(err, "%s", t.file)
 	}
+	before := data
 	var added []string
 	for _, name := range components {
 		patch, err := patchOf(patches, name)
@@ -291,7 +294,50 @@ func addPatches(dir string, t minorTarget, patches map[string]string) ([]byte, [
 		}
 		added = append(added, name+" "+patch)
 	}
+	if err := onlyAddsVersions(before, data); err != nil {
+		return nil, nil, errorx.IllegalState.Wrap(err, "%s: refusing the edit; nothing written", t.file)
+	}
 	return data, added, nil
+}
+
+// onlyAddsVersions checks that every host version in before parses to the same
+// value in after. The text edits must only add blocks, and the loader accepts
+// a block cut short, such as an empty archives:, so the check is done here.
+func onlyAddsVersions(before, after []byte) error {
+	old, err := hostVersions(before)
+	if err != nil {
+		return err
+	}
+	edited, err := hostVersions(after)
+	if err != nil {
+		return err
+	}
+	for _, name := range sortedKeys(old) {
+		for _, v := range sortedKeys(old[name]) {
+			if !reflect.DeepEqual(old[name][v], edited[name][v]) {
+				return errorx.IllegalState.New("the edit changes %s %s", name, v)
+			}
+		}
+	}
+	return nil
+}
+
+// hostVersions decodes the version entries of each host component.
+func hostVersions(data []byte) (map[string]map[string]any, error) {
+	var doc struct {
+		Host []struct {
+			Name     string         `yaml:"name"`
+			Versions map[string]any `yaml:"versions"`
+		} `yaml:"host"`
+	}
+	if err := yaml.Unmarshal(data, &doc); err != nil {
+		return nil, errorx.IllegalFormat.Wrap(err, "parse host versions")
+	}
+	out := map[string]map[string]any{}
+	for _, h := range doc.Host {
+		out[h.Name] = h.Versions
+	}
+	return out, nil
 }
 
 // newMinorFile copies the previous minor's file for t.minor: the header and
@@ -505,59 +551,88 @@ func emptyBlocks(dir, file string) ([][2]string, error) {
 	return out, nil
 }
 
-// moveDefaults sets the default of each host component of t's file whose
-// default is on t's minor to the newest catalog patch of that minor. The
-// upgrade planner needs the default Kubernetes version to be its minor's
-// newest patch, so a patch on the default minor cannot leave it behind. A
-// default on another minor is left alone.
-func moveDefaults(dir string, t minorTarget) ([]string, error) {
+// moveDefaultsIfChecked moves the defaults on t's minor to its newest patch
+// only when every checksum is filled and the chart checks on that patch pass,
+// so a patch known to be bad never becomes the default. Otherwise the defaults
+// stay, the planner keeps reporting that the default is not its minor's
+// newest patch, and the returned step says what to fix before a re-run moves
+// them.
+func moveDefaultsIfChecked(r *report, dir string, t minorTarget, filled, chartsPass bool) []string {
+	updated, moved, err := planDefaults(dir, t)
+	if err != nil {
+		r.findings = append(r.findings, finding{checkDefaults, defaultsFile, err.Error()})
+		return nil
+	}
+	if len(moved) == 0 {
+		return nil
+	}
+	rerun := fmt.Sprintf("re-run task bump:kubernetes -- %s to move them", t.minor)
+	switch {
+	case !filled:
+		return []string{fmt.Sprintf("Fix the fill problems above, then %s. The defaults stay until every checksum is filled: %s.",
+			rerun, strings.Join(moved, ", "))}
+	case !chartsPass:
+		return []string{fmt.Sprintf("The newest %s patch fails the chart checks above: fix or drop it, then %s. The defaults stay until then: %s.",
+			t.minor, rerun, strings.Join(moved, ", "))}
+	}
+	if _, err := writeCatalogFiles(dir, map[string][]byte{defaultsFile: updated}); err != nil {
+		r.findings = append(r.findings, finding{checkDefaults, defaultsFile, err.Error()})
+		return nil
+	}
+	r.changed = append(r.changed, fmt.Sprintf("%s: %s", filepath.Join(dir, defaultsFile), strings.Join(moved, ", ")))
+	return nil
+}
+
+// planDefaults returns defaults.yaml with the default of each host component
+// of t's file that is on t's minor set to the newest catalog patch of that
+// minor, and the moves made. The upgrade planner needs the default Kubernetes
+// version to be its minor's newest patch. A default on another minor is left
+// alone.
+func planDefaults(dir string, t minorTarget) ([]byte, []string, error) {
 	cat, err := software.LoadCatalogDir(dir)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	data, err := os.ReadFile(filepath.Join(dir, t.file))
 	if err != nil {
-		return nil, errorx.ExternalError.Wrap(err, "read %s", t.file)
+		return nil, nil, errorx.ExternalError.Wrap(err, "read %s", t.file)
 	}
 	components, err := componentNames(data, sectionHost)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	defaults, err := os.ReadFile(filepath.Join(dir, defaultsFile))
 	if err != nil {
-		return nil, errorx.ExternalError.Wrap(err, "read %s", defaultsFile)
+		return nil, nil, errorx.ExternalError.Wrap(err, "read %s", defaultsFile)
 	}
 	updated := defaults
 	var moved []string
 	for _, name := range components {
 		artifact, err := cat.GetHostArtifact(name)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		def := string(artifact.Default)
 		m, err := minorOf(def)
 		if err != nil {
-			return nil, errorx.IllegalFormat.Wrap(err, "%s default", name)
+			return nil, nil, errorx.IllegalFormat.Wrap(err, "%s default", name)
 		}
 		if m != t.minor {
 			continue
 		}
 		newest, err := newestOn(artifact, t.minor)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		if newest == def {
 			continue
 		}
 		if updated, err = setDefault(updated, sectionHost, name, newest); err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		moved = append(moved, fmt.Sprintf("%s %s -> %s", name, def, newest))
 	}
-	if _, err := writeCatalogFiles(dir, map[string][]byte{defaultsFile: updated}); err != nil {
-		return nil, err
-	}
-	return moved, nil
+	return updated, moved, nil
 }
 
 // newestOn returns the newest version of a host artifact on minor.

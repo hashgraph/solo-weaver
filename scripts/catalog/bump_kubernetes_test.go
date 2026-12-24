@@ -358,6 +358,7 @@ func TestBumpKubernetes_FillFailureIsReportedAndResumes(t *testing.T) {
 	assert.Contains(t, out, "host-checksum: kubelet 1.35.3")
 	assert.NotContains(t, out, "checksums filled")
 	assert.Equal(t, defaults, readFile(t, filepath.Join(dir, defaultsFile)), "defaults wait for the checksums")
+	assert.Contains(t, out, "Fix the fill problems above, then re-run task bump:kubernetes -- 1.35 to move them. The defaults stay until every checksum is filled: kubelet 1.35.1 -> 1.35.3")
 
 	f.fillErr = nil
 	f.fills = nil
@@ -385,6 +386,50 @@ func TestBumpKubernetes_ResumedNewMinorKeepsItsSteps(t *testing.T) {
 	assert.NotContains(t, out, "new file")
 	assert.Contains(t, out, "Read the Urgent Upgrade Notes in https://github.com/kubernetes/kubernetes/blob/master/CHANGELOG/CHANGELOG-1.36.md")
 	assert.Contains(t, out, `To make 1.36 the default, set cri-o to "1.36.5"`)
+}
+
+func TestBumpKubernetes_CommentAtColumn0InsideABlock(t *testing.T) {
+	dir := fixtureWith(t, edit{"host-k8s-1.35.yaml", "    1.35.2:\n      archives:\n", "    1.35.2:\n      archives:\n# note\n"})
+	before := readFile(t, filepath.Join(dir, "host-k8s-1.35.yaml"))
+	f := newFakeBump(t, dir)
+	f.crio["1.35"] = "v1.35.4\n"
+	out, err := f.run("1.35")
+	require.NoError(t, err, out)
+
+	got := readFile(t, filepath.Join(dir, "host-k8s-1.35.yaml"))
+	old, err := hostVersions([]byte(before))
+	require.NoError(t, err)
+	now, err := hostVersions([]byte(got))
+	require.NoError(t, err)
+	assert.Equal(t, old["cri-o"]["1.35.2"], now["cri-o"]["1.35.2"], "the old block is whole")
+	assert.Contains(t, got, "    1.35.4:\n      archives:\n# note\n        - name: 'cri-o.{{.ARCH}}.v{{.VERSION}}.tar.gz'", "the clone has the whole block")
+	assert.Contains(t, got, "checksum: 'cri-o-1.35.4'")
+	assert.Equal(t, []string{"cri-o 1.35.4"}, f.fills)
+}
+
+// The defaults move to a new patch only after the chart checks pass on it;
+// a re-run after the fix moves them.
+func TestBumpKubernetes_DefaultsWaitForTheChartChecks(t *testing.T) {
+	dir := fixtureWith(t)
+	f := newFakeBump(t, dir)
+	f.kube["1.35"] = "v1.35.3\n"
+	f.charts.swagger = map[string][]byte{"1.35.3": swaggerJSON(t, "v1/ConfigMap")}
+	defaults := readFile(t, filepath.Join(dir, defaultsFile))
+
+	out, err := f.run("1.35")
+	require.Error(t, err)
+	assert.Equal(t, defaults, readFile(t, filepath.Join(dir, defaultsFile)), "a patch that fails the chart checks is not made the default")
+	assert.Contains(t, out, "on 1.35.3: renders apps/v1 Deployment, which Kubernetes 1.35.3 does not serve")
+	assert.Contains(t, out, "upgrade-ladder: catalog: common.illegal_format: default Kubernetes 1.35.1 is not the rung of its minor")
+	assert.Contains(t, out, "The newest 1.35 patch fails the chart checks above: fix or drop it, then re-run task bump:kubernetes -- 1.35 to move them. "+
+		"The defaults stay until then: kubelet 1.35.1 -> 1.35.3, kubeadm 1.35.1 -> 1.35.3, kubectl 1.35.1 -> 1.35.3.")
+	assert.NotContains(t, out, "defaults.yaml:")
+
+	f.charts.swagger = nil
+	out, err = f.run("1.35")
+	require.NoError(t, err, out)
+	assert.Contains(t, out, "defaults.yaml: kubelet 1.35.1 -> 1.35.3, kubeadm 1.35.1 -> 1.35.3, kubectl 1.35.1 -> 1.35.3")
+	assert.Contains(t, readFile(t, filepath.Join(dir, defaultsFile)), `kubelet: "1.35.3"`)
 }
 
 func TestBumpKubernetes_FillThatLeavesAnEmptyChecksumFails(t *testing.T) {

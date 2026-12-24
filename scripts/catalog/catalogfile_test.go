@@ -62,6 +62,29 @@ func TestVersionBlocks(t *testing.T) {
 	assert.Empty(t, blocks)
 }
 
+// YAML lets a comment sit at any column, so one inside a block, even at
+// column 0, must not end the block.
+func TestVersionBlocks_CommentInsideABlock(t *testing.T) {
+	doc := "host:\n- name: cri-o\n  versions:\n    1.36.5:\n      archives:\n# note at column 0\n        - name: 'a'\n      # deeper note\n    # head of the next\n    1.36.7:\n      binaries: []\n"
+	blocks, err := versionBlocks([]byte(doc), sectionHost, "cri-o")
+	require.NoError(t, err)
+	assert.Equal(t, []versionBlock{
+		{Version: "1.36.5", Start: 3, Key: 3, End: 8},
+		{Version: "1.36.7", Start: 8, Key: 9, End: 11},
+	}, blocks)
+}
+
+func TestOnlyAddsVersions(t *testing.T) {
+	before := []byte("host:\n- name: cri-o\n  versions:\n    1.36.5:\n      archives:\n        - name: 'a'\n")
+	require.NoError(t, onlyAddsVersions(before, append(append([]byte{}, before...), "    1.36.7:\n      archives: []\n"...)))
+	cut := []byte("host:\n- name: cri-o\n  versions:\n    1.36.5:\n      archives:\n    1.36.7:\n        - name: 'a'\n")
+	err := onlyAddsVersions(before, cut)
+	assert.True(t, errorx.IsOfType(err, errorx.IllegalState), "%v", err)
+	assert.ErrorContains(t, err, "the edit changes cri-o 1.36.5")
+	_, err = hostVersions([]byte("host: ["))
+	assert.True(t, errorx.IsOfType(err, errorx.IllegalFormat), "%v", err)
+}
+
 func TestVersionBlocks_Rejects(t *testing.T) {
 	tests := []struct {
 		name, section, doc string

@@ -44,11 +44,12 @@ It needs the network. For that minor it:
    minor's `charts:` minimums. Any other minor is refused, because the upgrade ladder
    cannot skip a minor.
 3. Fills every empty checksum in the minor's file with `task host-checksums`.
-4. Moves each host default that is on this minor to the minor's newest patch. The
-   upgrade planner needs the default Kubernetes version to be the newest patch of its
-   minor. A new minor leaves `defaults.yaml` alone.
-5. Runs the checks of `task catalog:check` and the chart checks on the minor, and
-   suggests chart minimums from the chart results.
+4. Runs the chart checks on the minor, and suggests chart minimums from the results.
+5. Moves each host default that is on this minor to the minor's newest patch, once every
+   checksum is filled and the chart checks pass. The upgrade planner needs the default
+   Kubernetes version to be the newest patch of its minor, so until then the report lists
+   that as a problem and says what to fix before a re-run moves the defaults. A new minor
+   leaves `defaults.yaml` alone. Then it runs the checks of `task catalog:check`.
 6. Prints a report: what changed, the chart results, the problems, and the steps left
    for a person. It also lists the other catalog minors that have a newer patch upstream.
 
