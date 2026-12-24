@@ -176,7 +176,11 @@ func TeardownSystemdService(serviceName string) *automa.StepBuilder {
 				meta[models.ReportMetaWarning] = warning
 				meta[metaTeardownCompletion] = stopFailedMessage(ctx, serviceName, stopErr) + "; " + disabled
 			} else if disabled != "disabled" {
-				meta[metaTeardownCompletion] = serviceName + " stopped; " + disabled
+				stopped := serviceName + " stopped"
+				if os.IsNoSuchUnit(stopErr) {
+					stopped = serviceName + " not loaded"
+				}
+				meta[metaTeardownCompletion] = stopped + "; " + disabled
 			}
 			return automa.SuccessReport(stp, automa.WithMetadata(meta))
 		})

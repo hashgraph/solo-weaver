@@ -369,8 +369,9 @@ const installReRunHint = "once the cause is fixed, re-run sudo solo-provisioner 
 func installFailureHints(ctx context.Context, paths models.WeaverPaths, cfg daemon.DaemonConfig, cause error) []string {
 	cfgPath := paths.DaemonConfigPath
 	if reason, _ := errx.ReasonOf(cause); reason == reasons.ServiceOperationFailed {
-		// systemd did not answer or refused: asking it again can wait out
-		// another bound, and the cause already carries what to check.
+		// systemd did not answer in time: asking it again can wait out another
+		// bound, and the cause already carries what to check. A request systemd
+		// refused carries no reason, so it gets the hints below.
 		return []string{installReRunHint}
 	}
 	running, runErr := isServiceRunning(ctx, "solo-provisioner-daemon")

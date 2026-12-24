@@ -16,6 +16,7 @@ import (
 
 	"github.com/automa-saga/automa"
 	"github.com/automa-saga/errx"
+	godbus "github.com/godbus/dbus/v5"
 	"github.com/hashgraph/solo-weaver/cmd/cli/commands/common"
 	daemon "github.com/hashgraph/solo-weaver/internal/daemon"
 	"github.com/hashgraph/solo-weaver/pkg/models"
@@ -567,6 +568,28 @@ func TestInstall_WorkflowFailureWhenTheDaemonStateIsUnknown(t *testing.T) {
 	require.NotEmpty(t, hints)
 	assert.Contains(t, hints[0], "could not tell whether the daemon is running")
 	assert.Contains(t, hints[0], "sudo systemctl is-active solo-provisioner-daemon")
+	assert.Contains(t, hints, reRunHint)
+}
+
+// Only a timeout means systemd is not answering. A request it refused carries
+// no reason, so install asks again and gives the full hints.
+func TestInstall_AsksSystemdAgainAfterARefusedRequest(t *testing.T) {
+	setInstallFlags(t, installFlags{components: "block-node"})
+	fakeServiceRunning(t, false)
+	workflowReturns(errorx.ExternalError.Wrap(
+		godbus.Error{Name: "org.freedesktop.systemd1.OnlyByDependency", Body: []interface{}{"refused by the test"}},
+		"failed to start solo-provisioner-daemon"), nil)
+	calls := 0
+	isServiceRunning = func(context.Context, string) (bool, error) {
+		calls++
+		return false, nil
+	}
+
+	err, _, _ := runInstall(t, enabledBlockNodeConfig())
+
+	require.Error(t, err)
+	assert.Equal(t, 2, calls, "systemd answered, so asking again is safe")
+	hints, _ := errx.Hints(err)
 	assert.Contains(t, hints, reRunHint)
 }
 

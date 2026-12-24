@@ -165,6 +165,21 @@ func TestTeardownSystemdService_ARefusedStopPointsAtTheUnitStatus(t *testing.T) 
 	require.NotContains(t, warning, "Run: sudo systemctl stop")
 }
 
+// A stop refused with NoSuchUnit stopped nothing, so the message does not say
+// "stopped".
+func TestTeardownSystemdService_AMissingUnitThatFailsToDisableIsNotLoaded(t *testing.T) {
+	serveFakeSystemd(t, &activeBus{reject: map[string]string{
+		"StopUnit":         "org.freedesktop.systemd1.NoSuchUnit",
+		"DisableUnitFiles": "org.freedesktop.DBus.Error.AccessDenied",
+	}})
+
+	report, completion := runTeardown(t, context.Background())
+
+	require.Equal(t, automa.StatusSuccess, report.Status)
+	require.Empty(t, report.Metadata[models.ReportMetaWarning], "a unit that does not exist is not a warning")
+	require.Equal(t, "sw-test.service not loaded; not disabled", completion)
+}
+
 func TestTeardownSystemdService_ARefusedDisableIsNotDisabled(t *testing.T) {
 	rejectingSystemd(t, "org.freedesktop.systemd1.UnitLinked", "DisableUnitFiles")
 
