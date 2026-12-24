@@ -543,3 +543,45 @@ func TestBumpCilium_NoChartSourceDoesNotMoveTheDefault(t *testing.T) {
 	assert.Contains(t, out.String(), "chart: source: common.external_error: no helm")
 	assert.Contains(t, out.String(), "the default stays 1.20.2")
 }
+
+// A comment above the next version stays with it, and one inside a version
+// stays inside that version.
+func TestInsertChartVersion_KeepsComments(t *testing.T) {
+	data := []byte(strings.Join([]string{
+		"cluster:",
+		"- name: x",
+		"  versions:",
+		"    1.0.0:",
+		"      algorithm: 'sha256'",
+		"      # pinned for the 1.33 hosts",
+		"      checksum: 'a'",
+		"",
+		"    # the release for 1.36",
+		"    2.0.0:",
+		"      algorithm: 'sha256'",
+		"      checksum: 'b'",
+		"",
+	}, "\n"))
+	blocks, err := versionBlocks(data, sectionCluster, "x")
+	require.NoError(t, err)
+	got, err := insertChartVersion(data, blocks, chartBump{meta: &software.ChartMetadata{Name: "x"}, version: "1.1.0", digest: "d"})
+	require.NoError(t, err)
+	assert.Equal(t, strings.Join([]string{
+		"cluster:",
+		"- name: x",
+		"  versions:",
+		"    1.0.0:",
+		"      algorithm: 'sha256'",
+		"      # pinned for the 1.33 hosts",
+		"      checksum: 'a'",
+		"    1.1.0:",
+		"      algorithm: 'sha256'",
+		"      checksum: 'd'",
+		"",
+		"    # the release for 1.36",
+		"    2.0.0:",
+		"      algorithm: 'sha256'",
+		"      checksum: 'b'",
+		"",
+	}, "\n"), string(got))
+}
