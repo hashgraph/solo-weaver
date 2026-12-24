@@ -497,3 +497,49 @@ func TestBumpChart_KeepsMinorWideProblems(t *testing.T) {
 	assert.Contains(t, out, "chart: kubernetes 1.34.2: swagger: common.external_error: 404 Not Found")
 	assert.Contains(t, out, "metallb 0.16.2 works on:\n  1.35\n")
 }
+
+func TestBumpCilium_FailingPatchDoesNotMoveTheDefault(t *testing.T) {
+	tests := []struct {
+		name  string
+		chart string // the fake chart for cilium 1.20.3; "" means its pull fails
+	}{
+		{"kubeVersion excludes a minor", "old-kube"},
+		{"pull fails", ""},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			f := newCiliumFake(t)
+			if tt.chart == "" {
+				delete(f.charts.charts, "cilium 1.20.3")
+			} else {
+				f.charts.charts["cilium 1.20.3"] = tt.chart
+			}
+			defaults := readFile(t, filepath.Join(f.dir, defaultsFile))
+			out, err := f.cilium("1.20.3")
+			require.Error(t, err)
+			assert.Equal(t, defaults, readFile(t, filepath.Join(f.dir, defaultsFile)))
+			assert.Equal(t, "1.20.2", ciliumDefault(t, f.dir))
+			assert.Contains(t, out, "Cilium 1.20.3 is the newest 1.20 patch, so upgrades go to it, but it did not pass the chart checks above, so the default stays 1.20.2.")
+			assert.NotContains(t, out, "cilium 1.20.2 -> 1.20.3")
+
+			// Once it passes, a re-run moves the default.
+			f.charts.charts["cilium 1.20.3"] = "good"
+			out, err = f.cilium("1.20.3")
+			require.NoError(t, err, out)
+			assert.Equal(t, "1.20.3", ciliumDefault(t, f.dir))
+			assert.Contains(t, out, "Changed:\n  "+filepath.Join(f.dir, defaultsFile)+": cilium 1.20.2 -> 1.20.3\n")
+		})
+	}
+}
+
+func TestBumpCilium_NoChartSourceDoesNotMoveTheDefault(t *testing.T) {
+	f := newCiliumFake(t)
+	d := f.deps()
+	d.openCharts = func() (chartSource, func(), error) { return chartSource{}, nil, errorx.ExternalError.New("no helm") }
+	var out bytes.Buffer
+	err := bumpCilium(f.dir, "1.20.3", d, &out)
+	require.Error(t, err)
+	assert.Equal(t, "1.20.2", ciliumDefault(t, f.dir))
+	assert.Contains(t, out.String(), "chart: source: common.external_error: no helm")
+	assert.Contains(t, out.String(), "the default stays 1.20.2")
+}

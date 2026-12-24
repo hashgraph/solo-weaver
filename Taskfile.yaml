@@ -203,7 +203,7 @@ tasks:
       - "go run ./scripts/catalog bump chart {{.CLI_ARGS}}"
 
   bump:cilium:
-    desc: "Add a Cilium version: 'task bump:cilium -- 1.21.0'. Reads its tested Kubernetes minors from Documentation/network/kubernetes/requirements.rst at the release tag, gets its digest with task chart-checksums (needs 'helm' on PATH), writes both, and moves the Cilium default when the version is a newer patch of the default's minor. Then it runs the catalog and chart checks and prints the steps left for a person. Run from the repo root. A re-run changes nothing. See docs/dev/catalog-updates.md."
+    desc: "Add a Cilium version: 'task bump:cilium -- 1.21.0'. Reads its tested Kubernetes minors from Documentation/network/kubernetes/requirements.rst at the release tag, gets its digest with task chart-checksums (needs 'helm' on PATH), writes both, and, when the version is a newer patch of the default's minor that passes the chart checks, moves the Cilium default to it. Then it runs the catalog and chart checks and prints the steps left for a person. Run from the repo root. A re-run changes nothing. See docs/dev/catalog-updates.md."
     cmds:
       - "go run ./scripts/catalog bump cilium {{.CLI_ARGS}}"
 

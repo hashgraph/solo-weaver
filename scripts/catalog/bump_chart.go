@@ -63,8 +63,9 @@ func bumpChart(dir, name, version string, d bumpDeps, out io.Writer) error {
 }
 
 // bumpCilium is bumpChart for Cilium, whose versions also carry the Kubernetes
-// minors they are tested on. When the new version is a newer patch on the
-// default's minor, it also moves the default to it.
+// minors they are tested on. When the newest patch on the default's minor is
+// newer than the default and passes the chart checks, it also moves the
+// default to it.
 func bumpCilium(dir, version string, d bumpDeps, out io.Writer) error {
 	if _, err := strictVersion(version); err != nil {
 		return errorx.IllegalArgument.Wrap(err, "Cilium version")
@@ -92,13 +93,6 @@ func bumpCilium(dir, version string, d bumpDeps, out io.Writer) error {
 	r := report{title: "catalog bump cilium " + version}
 	if err := addChartVersion(dir, &b, &r); err != nil {
 		return err
-	}
-	moved, err := moveCiliumDefault(dir)
-	if err != nil {
-		r.findings = append(r.findings, finding{checkDefaults, defaultsFile, err.Error()})
-	}
-	if moved != "" {
-		r.changed = append(r.changed, fmt.Sprintf("%s: %s", filepath.Join(dir, defaultsFile), moved))
 	}
 	return finishChartBump(dir, b, d, &r, out)
 }
@@ -289,43 +283,49 @@ func insertChartVersion(data []byte, blocks []versionBlock, b chartBump) ([]byte
 }
 
 // moveCiliumDefault moves the default Cilium to the newest catalog patch of its
-// minor. The upgrade planner takes the newest Cilium of each minor as its rung
-// (MatrixFromCatalog), so a newer patch left beside the default would make
-// upgrades and new installs disagree. A new minor stays a person's call.
-func moveCiliumDefault(dir string) (string, error) {
+// minor when passed says that patch passed the chart checks. The upgrade
+// planner takes the newest Cilium of each minor as its rung (MatrixFromCatalog),
+// so a newer patch left beside the default would make upgrades and new installs
+// disagree. A patch that failed stays out of the default, with a step. A new
+// minor stays a person's call. It returns the change made and the step left.
+func moveCiliumDefault(dir string, passed map[string]bool) (string, string, error) {
 	cat, err := software.LoadCatalogDir(dir)
 	if err != nil {
-		return "", errorx.IllegalState.Wrap(err, "load %s", dir)
+		return "", "", errorx.IllegalState.Wrap(err, "load %s", dir)
 	}
 	cilium, err := cat.GetClusterComponent(software.CiliumComponentName)
 	if err != nil {
-		return "", err
+		return "", "", err
 	}
 	def := string(cilium.Default)
 	defMinor, err := minorOf(def)
 	if err != nil {
-		return "", errorx.IllegalFormat.Wrap(err, "the default %s", software.CiliumComponentName)
+		return "", "", errorx.IllegalFormat.Wrap(err, "the default %s", software.CiliumComponentName)
 	}
 	newest := newestOfMinor(cilium, defMinor)
 	if newest == def {
-		return "", nil
+		return "", "", nil
+	}
+	if !passed[newest] {
+		return "", fmt.Sprintf("Cilium %s is the newest %s patch, so upgrades go to it, but it did not pass the chart checks above, so the default stays %s. Fix or drop %s; once it passes, run task bump:cilium -- %s again to move the default.",
+			newest, defMinor, def, newest, newest), nil
 	}
 	data, err := os.ReadFile(filepath.Join(dir, defaultsFile))
 	if err != nil {
-		return "", errorx.ExternalError.Wrap(err, "read %s", defaultsFile)
+		return "", "", errorx.ExternalError.Wrap(err, "read %s", defaultsFile)
 	}
 	edited, err := setDefault(data, sectionCluster, software.CiliumComponentName, newest)
 	if err != nil {
-		return "", err
+		return "", "", err
 	}
 	written, err := writeCatalogFiles(dir, map[string][]byte{defaultsFile: edited})
 	if err != nil {
-		return "", err
+		return "", "", err
 	}
 	if len(written) == 0 {
-		return "", errorx.IllegalState.New("moving the %s default from %s to %s left %s unchanged", software.CiliumComponentName, def, newest, defaultsFile)
+		return "", "", errorx.IllegalState.New("moving the %s default from %s to %s left %s unchanged", software.CiliumComponentName, def, newest, defaultsFile)
 	}
-	return fmt.Sprintf("%s %s -> %s", software.CiliumComponentName, def, newest), nil
+	return fmt.Sprintf("%s %s -> %s", software.CiliumComponentName, def, newest), "", nil
 }
 
 // finishChartBump runs the catalog checks and b's chart checks, adds the steps
@@ -338,8 +338,23 @@ func finishChartBump(dir string, b chartBump, d bumpDeps, r *report, out io.Writ
 		r.print(out)
 		return errorx.IllegalState.New("%d problem(s) after the bump; see the report", len(r.findings))
 	}
-	minimumSteps := chartBumpChecks(r, cat, dir, b, d.openCharts)
+	minimumSteps, passed := chartBumpChecks(r, cat, dir, b, d.openCharts)
 	if b.kubernetes != nil {
+		moved, step, err := moveCiliumDefault(dir, passed)
+		if err != nil {
+			r.findings = append(r.findings, finding{checkDefaults, defaultsFile, err.Error()})
+		}
+		if moved != "" {
+			r.changed = append(r.changed, fmt.Sprintf("%s: %s", filepath.Join(dir, defaultsFile), moved))
+			if cat, err = software.LoadCatalogDir(dir); err != nil {
+				r.findings = append(r.findings, finding{checkLoad, dir, err.Error()})
+				r.print(out)
+				return errorx.IllegalState.New("%d problem(s) after the bump; see the report", len(r.findings))
+			}
+		}
+		if step != "" {
+			r.steps = append(r.steps, step)
+		}
 		r.steps = append(r.steps, ciliumBumpSteps(r, cat, b)...)
 	} else {
 		r.steps = append(r.steps, chartBumpSteps(r, cat, b)...)
@@ -357,12 +372,15 @@ func finishChartBump(dir string, b chartBump, d bumpDeps, r *report, out io.Writ
 
 // chartBumpChecks runs the chart checks on every catalog minor and keeps those
 // of b's chart: each minor's results, the minors b's version works on, and the
-// minimums they suggest. It returns the steps for chart minimums.
-func chartBumpChecks(r *report, cat *software.InfrastructureCatalog, dir string, b chartBump, open sourceFactory) []string {
+// minimums they suggest. It returns the steps for chart minimums, and the
+// versions of the chart that passed: checked on at least one minor, with no
+// problem on any and no finding of their own, such as a failed pull.
+func chartBumpChecks(r *report, cat *software.InfrastructureCatalog, dir string, b chartBump, open sourceFactory) ([]string, map[string]bool) {
+	passed := map[string]bool{}
 	src, cleanup, err := open()
 	if err != nil {
 		r.findings = append(r.findings, finding{checkChart, "source", err.Error()})
-		return nil
+		return nil, passed
 	}
 	defer cleanup()
 	name := b.meta.Name
@@ -394,8 +412,25 @@ func chartBumpChecks(r *report, cat *software.InfrastructureCatalog, dir string,
 		mine = append(mine, byMinor[m]...)
 	}
 	r.findings = append(r.findings, resultFindings(mine)...)
+	failed := map[string]bool{}
+	for _, f := range findings {
+		if v, ok := strings.CutPrefix(f.subject, name+" "); ok {
+			failed[v] = true
+		}
+	}
+	for _, res := range mine {
+		switch {
+		case len(res.Problems) > 0:
+			failed[res.Version] = true
+		case res.Skipped == "":
+			passed[res.Version] = true
+		}
+	}
+	for v := range failed {
+		delete(passed, v)
+	}
 	if len(minors) == 0 {
-		return nil
+		return nil, passed
 	}
 
 	var lines, works []string
@@ -425,7 +460,7 @@ func chartBumpChecks(r *report, cat *software.InfrastructureCatalog, dir string,
 	files, err := minorFiles(dir)
 	if err != nil {
 		r.findings = append(r.findings, finding{checkChart, name, err.Error()})
-		return nil
+		return nil, passed
 	}
 	minimums := map[string]software.Version{}
 	for _, k := range cat.Kubernetes {
@@ -461,7 +496,7 @@ func chartBumpChecks(r *report, cat *software.InfrastructureCatalog, dir string,
 	if len(proposals) > 0 {
 		r.section("Chart minimums for "+name, proposals...)
 	}
-	return steps
+	return steps, passed
 }
 
 // chartBumpSteps are the steps no check can do for a chart version other than

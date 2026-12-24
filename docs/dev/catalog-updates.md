@@ -109,10 +109,11 @@ It works like `task bump:chart` on the `cilium` chart in `cilium.yaml`, and also
   them as `kubernetes: {min, max}`. The list must go up one minor at a time; anything
   else stops the bump before it writes, and the range is then a person's call. A version
   already listed with another range is an error;
-- moves the Cilium default in `defaults.yaml` when the version is a newer patch of the
-  default's minor. The upgrade planner takes the newest Cilium of each minor as its
-  rung, so a newer patch left beside the default would send upgrades to it while new
-  installs stay on the default;
+- moves the Cilium default in `defaults.yaml` when the newest patch of the default's
+  minor is newer than the default and passes the chart checks. The upgrade planner
+  takes the newest Cilium of each minor as its rung, so a newer patch left beside the
+  default would send upgrades to it while new installs stay on the default. A patch
+  that fails stays out of the default, and the report says to fix or drop it;
 - for a Cilium minor new to the catalog, lists the steps to check the cilium CLI that
   `kube cluster upgrade` runs (`host-tools.yaml`), read the upgrade notes, and make it
   the default. A new minor never becomes the default on its own.
