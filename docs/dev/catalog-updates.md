@@ -73,9 +73,10 @@ The output adds a `note:` line for each chart the check covers only in part:
 - `alloy` is rendered with its version's values only, because an upgrade keeps
   the values the release was installed with, which are not saved anywhere.
 
-Rendering does not catch what only the API server rejects, such as a CRD whose
-validation fails on a newer minor. [Installing on kind](#installing-on-kind)
-does. A private OCI chart needs `task registry:login:ghcr` first.
+Rendering does not catch what only a real cluster shows: an object the API
+server rejects, or pods that never become ready.
+[Installing on kind](#installing-on-kind) does. A private OCI chart needs
+`task registry:login:ghcr` first.
 
 PR Checks runs `task catalog:check -- -charts` when `pkg/software/`, `pkg/helm/`,
 the upgrade planner, the workflow steps (which hold the charts hop's values),
@@ -148,8 +149,10 @@ records its support.
    rendered `apiVersion`s against the APIs that minor removes.
 3. **A real cluster.** `task catalog:kind -- -minor <minor>` installs and
    upgrades each version on kind (see [Installing on kind](#installing-on-kind));
-   PR Checks runs it too. Some breaks show only there: MetalLB 0.15 renders
-   cleanly, but its CRDs fail validation on the 1.36 API server.
+   PR Checks runs it too. It installs charts only, so an object a chart's CRD
+   rejects still needs a person to check. MetalLB 0.15, for example, installs on
+   1.36, but 1.36 rejects its BGPPeer and FRRConfiguration objects: their ASN
+   maximum is not an int32.
 4. **Upgrade notes.** For any newer version you add, read its upgrade notes for
    new defaults our values must override. MetalLB 0.16, for example, deploys
    frr-k8s unless `frrk8s.enabled=false`.
