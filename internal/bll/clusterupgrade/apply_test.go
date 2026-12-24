@@ -310,8 +310,9 @@ func TestApplyHop_AfterFailureRunsOnlyWhenTheHopFailed(t *testing.T) {
 	}
 }
 
-// runHop's after-failure write runs on a real failure for every hop kind, and
-// on a stop before change only for the Kubernetes and Cilium hops.
+// runHop's after-failure write runs on a real failure for every hop kind, on
+// a stop before change only for the Kubernetes and Cilium hops, and with a
+// ctx that is not cancelled even when the run's ctx is.
 func TestRunHop_AfterFailure(t *testing.T) {
 	hops := []Hop{v035Refresh, esoMigrate("0.20.2"), kubePatch(), ciliumPatch()}
 	for _, tc := range []struct {
@@ -323,6 +324,12 @@ func TestRunHop_AfterFailure(t *testing.T) {
 			map[HopKind]bool{KindCharts: true, KindStructural: true, KindKubernetes: true, KindCilium: true}},
 		{"stopped before change", func(context.CancelFunc) automa.Builder { return stopStep("hop-step") },
 			map[HopKind]bool{KindKubernetes: true, KindCilium: true}},
+		{"cancelled", func(cancel context.CancelFunc) automa.Builder {
+			return automa.NewStepBuilder().WithId("hop-step").WithExecute(func(_ context.Context, stp automa.Step) *automa.Report {
+				cancel()
+				return automa.StepFailureReport(stp.Id(), automa.WithError(errorx.ExternalError.New("cancelled mid-hop")))
+			})
+		}, map[HopKind]bool{KindCharts: true, KindStructural: true, KindKubernetes: true, KindCilium: true}},
 	} {
 		for _, hop := range hops {
 			t.Run(tc.name+"/"+string(hop.Kind), func(t *testing.T) {
@@ -331,8 +338,10 @@ func TestRunHop_AfterFailure(t *testing.T) {
 				ctx, cancel := context.WithCancel(context.Background())
 				t.Cleanup(cancel)
 				var calls int
-				afterFailure := recordFunc(func(context.Context) ([]state.ChangedFile, bool, error) {
+				var ctxErr error
+				afterFailure := recordFunc(func(ctx context.Context) ([]state.ChangedFile, bool, error) {
 					calls++
+					ctxErr = ctx.Err()
 					return nil, false, nil
 				})
 				wb := automa.NewWorkflowBuilder().WithId("hop").Steps(tc.step(cancel))
@@ -345,6 +354,7 @@ func TestRunHop_AfterFailure(t *testing.T) {
 					return
 				}
 				assert.Equal(t, 1, calls)
+				assert.NoError(t, ctxErr, "the after-failure write gets a live ctx")
 			})
 		}
 	}

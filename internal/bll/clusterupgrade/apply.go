@@ -191,8 +191,9 @@ func hopRecord(src LiveSources, ids []state.ComponentID, patch func(*state.State
 // is ready, a wait until the cluster is fully readable, then RecordState with
 // write. The run is one progress phase named by hopTitle, so the hop stays on
 // screen after it ends. When the hop fails, afterFailure, if set, records what
-// the hop may have changed before it failed. One upgrade entry with inputs and
-// the files written is appended once the workflow has run.
+// the hop may have changed before it failed, even after the run's ctx was
+// cancelled. One upgrade entry with inputs and the files written is appended
+// once the workflow has run.
 func runHop(ctx context.Context, src LiveSources, run WorkflowRunner, hop Hop, inputs map[string]string,
 	wb *automa.WorkflowBuilder, write, afterFailure recordFunc) error {
 	intent := models.Intent{Action: models.ActionUpgrade, Target: models.TargetCluster}
@@ -227,7 +228,7 @@ func runHop(ctx context.Context, src LiveSources, run WorkflowRunner, hop Hop, i
 		}
 		entry := steps.WorkflowEntry(ctx, intent, inputs, report)
 		if afterFailure != nil && !(stopped && stopSkipsAfterFailure(hop)) && steps.OutcomeOf(report) == state.OutcomeFailed {
-			unread = recordAfterFailure(ctx, afterFailure, &entry, report, inputs[inputComponent])
+			unread = recordAfterFailure(context.WithoutCancel(ctx), afterFailure, &entry, report, inputs[inputComponent])
 		}
 		if unread {
 			warnUnreadAfter(report, "hop")
