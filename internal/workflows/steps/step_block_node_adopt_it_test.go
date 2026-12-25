@@ -15,6 +15,7 @@ import (
 	operatorv1alpha1 "github.com/hashgraph/solo-operator/api/v1alpha1"
 	"github.com/hashgraph/solo-weaver/internal/blocknode"
 	"github.com/hashgraph/solo-weaver/internal/kube"
+	"github.com/hashgraph/solo-weaver/internal/migration"
 	"github.com/hashgraph/solo-weaver/internal/testutil"
 	"github.com/hashgraph/solo-weaver/pkg/helm"
 	"github.com/hashgraph/solo-weaver/pkg/models"
@@ -155,11 +156,91 @@ func TestUpgradeBlockNode_AdoptsLegacyHelmRelease(t *testing.T) {
 	after, err := hm.GetRelease(inputs.Release, inputs.Namespace)
 	require.NoError(t, err)
 	annotations, _ := after.Config["podAnnotations"].(map[string]any)
-	assert.Equal(t, "kept", annotations[legacyOnlyAnnotation], "valuesMode Reuse must carry the legacy release's values into the upgrade")
+	assert.Equal(t, "kept", annotations[legacyOnlyAnnotation], "valuesMode ResetThenReuse must carry the legacy release's values into the upgrade")
 	assert.Equal(t, release.StatusDeployed, after.Info.Status)
 	assert.Greater(t, after.Version, before.Version, "adoption must upgrade the release, not reinstall it")
 	assert.Equal(t, before.Info.FirstDeployed.Unix(), after.Info.FirstDeployed.Unix(), "adoption must not reinstall the release")
 	assert.Equal(t, inputs.ChartVersion, after.Chart.Metadata.Version)
 
 	assert.Equal(t, pvcsBefore, pvcUIDs(t, kc, inputs.Namespace), "adoption must not recreate the PVCs")
+}
+
+func TestUpgradeBlockNode_LegacyAcrossBreakingVersion(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping heavy cluster-creation test in short mode")
+	}
+
+	const fromVersion, toVersion = "0.26.2", "0.37.1"
+
+	// The CLI registers these at startup (RegisterMigrations); the test binary does not.
+	migration.ClearRegistry()
+	migration.Register(migration.ScopeBlockNode, blocknode.NewVerificationStorageMigration())
+	migration.Register(migration.ScopeBlockNode, blocknode.NewPluginsStorageMigration())
+	migration.Register(migration.ScopeBlockNode, blocknode.NewApplicationStateMigration())
+	t.Cleanup(migration.ClearRegistry)
+
+	testutil.Reset(t)
+	SetupPrerequisitesToLevel(t, SetupMetalLBLevel)
+	mustRunWorkflow(t, "install-solo-operator", InstallSoloOperator("", false))
+
+	hm, err := newHelmManager()
+	require.NoError(t, err)
+	kc, err := kube.NewClient()
+	require.NoError(t, err)
+
+	for _, tc := range []struct {
+		name       string
+		adoptFirst bool
+	}{
+		{name: "adopted_during_upgrade"},
+		{name: "already_adopted", adoptFirst: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+
+			legacy := newTestBlockNodeInputs(models.ProfileLocal)
+			legacy.ChartVersion = fromVersion
+			legacy.ReuseValues = true
+
+			removeBlockNode(t, legacy, hm, kc)
+
+			getManager := newBlockNodeManagerProvider(legacy)
+			mustRunWorkflow(t, "legacy-block-node-prereqs",
+				EnsureHederaOwnerStep(),
+				setupBlockNodeStorage(getManager),
+				createBlockNodeNamespace(getManager),
+				createBlockNodePVs(getManager),
+			)
+			before := installLegacyBlockNode(t, legacy, hm)
+			if tc.adoptFirst {
+				mustRunWorkflow(t, "adopt-at-"+fromVersion, UpgradeBlockNode(legacy))
+			}
+			pvcsBefore := pvcUIDs(t, kc, legacy.Namespace)
+
+			target := legacy
+			target.ChartVersion = toVersion
+			wf, err := UpgradeBlockNode(target).Build()
+			require.NoError(t, err)
+			report := wf.Execute(ctx)
+
+			require.NoError(t, report.Error)
+			require.Equal(t, automa.StatusSuccess, report.Status)
+
+			phase, err := kc.GetResourceNestedString(ctx, kube.SoloOperatorAPIVersion, string(kube.KindHelmCapsule), target.Namespace, blockNodeCapsuleName(target), "status", "phase")
+			require.NoError(t, err)
+			assert.Equal(t, string(operatorv1alpha1.PhaseSucceeded), phase)
+
+			after, err := hm.GetRelease(target.Release, target.Namespace)
+			require.NoError(t, err)
+			assert.Equal(t, release.StatusDeployed, after.Info.Status)
+			assert.Equal(t, toVersion, after.Chart.Metadata.Version)
+			assert.Equal(t, before.Info.FirstDeployed.Unix(), after.Info.FirstDeployed.Unix(), "the upgrade must not reinstall the release")
+
+			pvcsAfter := pvcUIDs(t, kc, target.Namespace)
+			for name, uid := range pvcsBefore {
+				assert.Equal(t, uid, pvcsAfter[name], "PVC %s must survive the upgrade", name)
+			}
+			assert.Contains(t, pvcsAfter, "application-state-storage-pvc", "the 0.37.0 storage migration must create its PVC")
+		})
+	}
 }
