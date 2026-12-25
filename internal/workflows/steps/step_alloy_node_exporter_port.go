@@ -41,7 +41,9 @@ func (r hostFirewallReader) IsActive(ctx context.Context) (bool, error) {
 	return r.firewallReader.IsActive(ctx)
 }
 
-func newFirewallReader() firewallReader { return hostFirewallReader{newFirewallManager()} }
+func newFirewallReader() firewallReader {
+	return hostFirewallReader{newFirewallManager(firewall.Config{})}
+}
 
 // alloyOnHostNetwork reports whether Alloy will run on the host network, which
 // it does when a remote is on localhost. Its scrape of node-exporter then stays

@@ -71,30 +71,39 @@ func NftServiceTeardown() *automa.StepBuilder {
 					automa.WithDetail("network-nft service unit already absent"))
 			}
 
-			// Stop the service (oneshot — may already be in exited state; log and continue on error).
-			if running, _ := pkgos.IsServiceRunning(ctx, firewall.NetworkNftService); running {
-				if err := pkgos.StopService(ctx, firewall.NetworkNftService); err != nil {
-					logx.As().Warn().Err(err).Str("service", firewall.NetworkNftService).
-						Msg("could not stop network-nft service; continuing teardown")
+			// Stop whatever its state: with no ExecStop, a stop runs nothing and
+			// leaves the live nft tables alone. A failed stop is a warning; teardown
+			// goes on.
+			meta := map[string]string{}
+			if err := pkgos.StopService(ctx, firewall.NetworkNftService); err != nil {
+				logStopFailure(firewall.NetworkNftService, err)
+				if warning := stopWarning(ctx, firewall.NetworkNftService, err); warning != "" {
+					meta[models.ReportMetaWarning] = warning
 				}
 			}
 
+			// A failure from here on keeps the stop warning and leads with the stop.
+			var stopFirst []string
+			if meta[models.ReportMetaWarning] != "" {
+				stopFirst = []string{"Stop: sudo systemctl stop " + firewall.NetworkNftService}
+			}
+
 			if err := pkgos.DisableService(ctx, firewall.NetworkNftService); err != nil {
-				return automa.FailureReport(stp, automa.WithError(
+				return automa.FailureReport(stp, automa.WithMetadata(meta), automa.WithError(
 					errorx.Decorate(err, "failed to disable %s", firewall.NetworkNftService).
-						WithProperty(models.ErrPropertyResolution, []string{
-							"Disable manually: systemctl disable " + firewall.NetworkNftService,
-							"Remove the unit file: rm " + firewall.NetworkNftServiceUnitPath,
-						})))
+						WithProperty(models.ErrPropertyResolution, append(stopFirst,
+							"Disable manually: systemctl disable "+firewall.NetworkNftService,
+							"Remove the unit file: rm "+firewall.NetworkNftServiceUnitPath,
+						))))
 			}
 
 			if err := os.Remove(firewall.NetworkNftServiceUnitPath); err != nil && !os.IsNotExist(err) {
-				return automa.FailureReport(stp, automa.WithError(
+				return automa.FailureReport(stp, automa.WithMetadata(meta), automa.WithError(
 					errorx.ExternalError.Wrap(err, "failed to remove unit file %s", firewall.NetworkNftServiceUnitPath).
-						WithProperty(models.ErrPropertyResolution, []string{
-							"Remove the unit file manually: rm " + firewall.NetworkNftServiceUnitPath,
+						WithProperty(models.ErrPropertyResolution, append(stopFirst,
+							"Remove the unit file manually: rm "+firewall.NetworkNftServiceUnitPath,
 							"Then reload systemd: systemctl daemon-reload",
-						})))
+						))))
 			}
 
 			if err := pkgos.DaemonReload(ctx); err != nil {
@@ -102,7 +111,7 @@ func NftServiceTeardown() *automa.StepBuilder {
 			}
 
 			logx.As().Info().Str("service", firewall.NetworkNftService).Msg("network-nft service disabled and unit removed")
-			return automa.SuccessReport(stp)
+			return automa.SuccessReport(stp, automa.WithMetadata(meta))
 		}).
 		WithRollback(func(ctx context.Context, stp automa.Step) *automa.Report {
 			return automa.SkippedReport(stp,

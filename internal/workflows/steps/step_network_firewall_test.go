@@ -13,6 +13,7 @@ import (
 	"github.com/hashgraph/solo-weaver/internal/network/firewall"
 	"github.com/hashgraph/solo-weaver/pkg/config"
 	"github.com/hashgraph/solo-weaver/pkg/models"
+	"github.com/joomcode/errorx"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -51,14 +52,15 @@ func withStubbedFirewall(t *testing.T, r *fakeFwRunner) string {
 	dir := t.TempDir()
 	nftPath := filepath.Join(dir, "network-weaver-host-firewall.nft")
 	orig := newFirewallManager
-	newFirewallManager = func() *firewall.Manager {
-		return firewall.NewManagerWithConfig(firewall.Config{
-			Runner:          r,
-			NftPath:         nftPath,
-			ConfigPath:      filepath.Join(dir, "network-weaver-host-firewall.yaml"),
-			LockPath:        filepath.Join(dir, "lock"),
-			ApplyViaService: func(context.Context) error { return nil },
-		})
+	newFirewallManager = func(cfg firewall.Config) *firewall.Manager {
+		cfg.Runner = r
+		cfg.NftPath = nftPath
+		cfg.ConfigPath = filepath.Join(dir, "network-weaver-host-firewall.yaml")
+		cfg.LockPath = filepath.Join(dir, "lock")
+		if cfg.ApplyViaService == nil {
+			cfg.ApplyViaService = func(context.Context) error { return nil }
+		}
+		return firewall.NewManagerWithConfig(cfg)
 	}
 	t.Cleanup(func() { newFirewallManager = orig })
 	return nftPath
@@ -232,7 +234,7 @@ func TestNetworkFirewallCreate_PreservesNamedAllowRules(t *testing.T) {
 		CIDRs: []string{"10.0.0.0/24"},
 		Ports: []string{"6443", "2379-2380"},
 	}))
-	require.NoError(t, newFirewallManager().Apply(context.Background(), seeded))
+	require.NoError(t, newFirewallManager(firewall.Config{}).Apply(context.Background(), seeded))
 	r.exists = true
 
 	setHostConfig(t, models.HostConfig{
@@ -291,4 +293,51 @@ func TestNetworkFirewallCreate_NoHintWhenNodeExporterPortOpen(t *testing.T) {
 	report := step.Execute(context.Background())
 	require.NoError(t, report.Error)
 	assert.Empty(t, report.Metadata[models.ReportMetaWarning])
+}
+
+// A literal-only allowlist needs no DNS refresh timer, so Create stops it.
+func TestNetworkFirewallCreate_WarnsWhenTheTimerStopFails(t *testing.T) {
+	withStubbedFirewall(t, &fakeFwRunner{exists: false})
+	fakeTimerStop(t, errorx.ExternalError.New("access denied"))
+	setHostConfig(t, models.HostConfig{
+		ManagementCIDRs: []string{"10.0.0.0/8"},
+		MgmtPorts:       []int{22},
+		PodCIDR:         models.DefaultClusterPodCIDR,
+		InClusterPorts:  []int{6443, 10250},
+	})
+
+	step, err := NetworkFirewallCreate(false).Build()
+	require.NoError(t, err)
+	report := step.Execute(context.Background())
+
+	require.Equal(t, automa.StatusSuccess, report.Status)
+	warning := report.Metadata[models.ReportMetaWarning]
+	require.Contains(t, warning, firewall.DNSRefreshTimer+" was not stopped")
+	assert.Contains(t, warning, firewall.AddInClusterPortCommand(models.NodeExporterPort),
+		"the node exporter hint stays beside the timer warning")
+}
+
+// The timer is removed before the ruleset is applied, so an apply that fails
+// after a failed timer stop keeps the stop's warning.
+func TestNetworkFirewallCreate_KeepsTheTimerWarningWhenTheApplyFails(t *testing.T) {
+	withStubbedFirewall(t, &fakeFwRunner{exists: false})
+	stubbed := newFirewallManager
+	newFirewallManager = func(cfg firewall.Config) *firewall.Manager {
+		cfg.ApplyViaService = func(context.Context) error { return errorx.ExternalError.New("restart failed") }
+		return stubbed(cfg)
+	}
+	fakeTimerStop(t, errorx.ExternalError.New("access denied"))
+	setHostConfig(t, models.HostConfig{
+		ManagementCIDRs: []string{"10.0.0.0/8"},
+		MgmtPorts:       []int{22},
+		PodCIDR:         models.DefaultClusterPodCIDR,
+		InClusterPorts:  []int{6443, 10250},
+	})
+
+	step, err := NetworkFirewallCreate(false).Build()
+	require.NoError(t, err)
+	report := step.Execute(context.Background())
+
+	require.Equal(t, automa.StatusFailed, report.Status)
+	require.Contains(t, report.Metadata[models.ReportMetaWarning], firewall.DNSRefreshTimer+" was not stopped")
 }

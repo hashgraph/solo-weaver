@@ -16,8 +16,10 @@ import (
 
 	"github.com/automa-saga/automa"
 	"github.com/automa-saga/errx"
+	godbus "github.com/godbus/dbus/v5"
 	"github.com/hashgraph/solo-weaver/cmd/cli/commands/common"
 	daemon "github.com/hashgraph/solo-weaver/internal/daemon"
+	workflowsteps "github.com/hashgraph/solo-weaver/internal/workflows/steps"
 	"github.com/hashgraph/solo-weaver/pkg/models"
 	"github.com/hashgraph/solo-weaver/pkg/reasons"
 	"github.com/joomcode/errorx"
@@ -544,4 +546,90 @@ func TestInstall_RefusesWhenTheDaemonStateCannotBeRead(t *testing.T) {
 		"Check the daemon: sudo systemctl is-active solo-provisioner-daemon",
 		"Check for a job still queued: sudo systemctl list-jobs",
 	}, hints)
+}
+
+func TestInstall_WorkflowFailureWhenTheDaemonStateIsUnknown(t *testing.T) {
+	setInstallFlags(t, installFlags{components: "block-node"})
+	fakeServiceRunning(t, false)
+	workflowReturns(errors.New("connection refused"), nil)
+	// Install's own check answers; the one after the failed workflow does not.
+	calls := 0
+	isServiceRunning = func(context.Context, string) (bool, error) {
+		calls++
+		if calls == 1 {
+			return false, nil
+		}
+		return false, errorx.ExternalError.New("failed to connect to systemd")
+	}
+
+	err, _, _ := runInstall(t, enabledBlockNodeConfig())
+
+	require.Error(t, err)
+	hints, _ := errx.Hints(err)
+	require.NotEmpty(t, hints)
+	assert.Contains(t, hints[0], "could not tell whether the daemon is running")
+	assert.Contains(t, hints[0], "sudo systemctl is-active solo-provisioner-daemon")
+	assert.Contains(t, hints, reRunHint)
+}
+
+// Only a timeout means systemd is not answering. A request it refused carries
+// no reason, so install asks again and gives the full hints.
+func TestInstall_AsksSystemdAgainAfterARefusedRequest(t *testing.T) {
+	setInstallFlags(t, installFlags{components: "block-node"})
+	fakeServiceRunning(t, false)
+	workflowReturns(errorx.ExternalError.Wrap(
+		godbus.Error{Name: "org.freedesktop.systemd1.OnlyByDependency", Body: []interface{}{"refused by the test"}},
+		"failed to start solo-provisioner-daemon"), nil)
+	calls := 0
+	isServiceRunning = func(context.Context, string) (bool, error) {
+		calls++
+		return false, nil
+	}
+
+	err, _, _ := runInstall(t, enabledBlockNodeConfig())
+
+	require.Error(t, err)
+	assert.Equal(t, 2, calls, "systemd answered, so asking again is safe")
+	hints, _ := errx.Hints(err)
+	assert.Contains(t, hints, reRunHint)
+}
+
+// The component check runs after the daemon started, so a /status it could
+// not read leaves the daemon running, and install refuses to run over it.
+func TestInstall_AnUnreadableStatusSaysToStopTheRunningDaemonFirst(t *testing.T) {
+	setInstallFlags(t, installFlags{components: "block-node"})
+	fakeServiceRunning(t, false)
+	workflowReturns(workflowsteps.DaemonStatusUnreadableError(nil), nil)
+	calls := 0
+	isServiceRunning = func(context.Context, string) (bool, error) {
+		calls++
+		return calls > 1, nil
+	}
+
+	err, _, _ := runInstall(t, enabledBlockNodeConfig())
+
+	require.Error(t, err)
+	assert.Equal(t, 2, calls, "systemd answered; only the daemon's socket did not")
+	hints, _ := errx.Hints(err)
+	assert.Contains(t, strings.Join(hints, "\n"), "To re-run install, stop the daemon first")
+	assert.NotContains(t, hints, reRunHint, "install refuses to run while the daemon runs")
+}
+
+func TestInstall_DoesNotAskSystemdAgainAfterAStepTimedOut(t *testing.T) {
+	setInstallFlags(t, installFlags{components: "block-node"})
+	fakeServiceRunning(t, false)
+	workflowReturns(errx.Decorate(errorx.TimeoutElapsed.New("timed out waiting for systemd"),
+		reasons.ServiceOperationFailed, "Check for a job still queued: sudo systemctl list-jobs"), nil)
+	calls := 0
+	isServiceRunning = func(context.Context, string) (bool, error) {
+		calls++
+		return false, nil
+	}
+
+	err, _, _ := runInstall(t, enabledBlockNodeConfig())
+
+	require.Error(t, err)
+	assert.Equal(t, 1, calls, "a timed-out step means systemd is not answering; asking again waits out another bound")
+	hints, _ := errx.Hints(err)
+	assert.Contains(t, hints, "Check for a job still queued: sudo systemctl list-jobs")
 }

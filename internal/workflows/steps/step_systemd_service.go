@@ -8,9 +8,12 @@ import (
 	"strconv"
 
 	"github.com/automa-saga/automa"
+	"github.com/automa-saga/errx"
 	"github.com/automa-saga/logx"
 	"github.com/hashgraph/solo-weaver/internal/workflows/notify"
+	"github.com/hashgraph/solo-weaver/pkg/models"
 	"github.com/hashgraph/solo-weaver/pkg/os"
+	"github.com/hashgraph/solo-weaver/pkg/reasons"
 	"github.com/joomcode/errorx"
 )
 
@@ -148,22 +151,93 @@ func TeardownSystemdService(serviceName string) *automa.StepBuilder {
 			notify.As().StepFailure(ctx, stp, rpt, fmt.Sprintf("Failed to stop and disable %s", serviceName))
 		}).
 		WithOnCompletion(func(ctx context.Context, stp automa.Step, rpt *automa.Report) {
+			if msg := rpt.Metadata[metaTeardownCompletion]; msg != "" {
+				notify.As().StepCompletion(ctx, stp, rpt, msg)
+				return
+			}
 			notify.As().StepCompletion(ctx, stp, rpt, fmt.Sprintf("%s stopped and disabled successfully", serviceName))
 		}).
 		WithExecute(func(ctx context.Context, stp automa.Step) *automa.Report {
-			err := os.StopService(ctx, serviceName)
-			if err != nil {
-				logx.As().Warn().Err(err).Msgf("Failed to stop %s, continuing with teardown", serviceName)
-				// Don't fail if service stop fails - service might not exist
+			// Teardown goes on either way: a unit that does not exist has nothing to stop.
+			stopErr := os.StopService(ctx, serviceName)
+			logStopFailure(serviceName, stopErr)
+
+			disableErr := os.DisableService(ctx, serviceName)
+			if disableErr != nil {
+				logx.As().Warn().Err(disableErr).Msgf("Failed to disable %s, continuing with teardown", serviceName)
+			}
+			disabled := "disabled"
+			if disableErr != nil && !os.IsNoSuchUnit(disableErr) {
+				disabled = "not disabled"
 			}
 
-			err = os.DisableService(ctx, serviceName)
-			if err != nil {
-				logx.As().Warn().Err(err).Msgf("Failed to disable %s, continuing with teardown", serviceName)
+			meta := map[string]string{}
+			if warning := stopWarning(ctx, serviceName, stopErr); warning != "" {
+				meta[models.ReportMetaWarning] = warning
+				meta[metaTeardownCompletion] = stopFailedMessage(ctx, serviceName, stopErr) + "; " + disabled
+			} else if disabled != "disabled" {
+				stopped := serviceName + " stopped"
+				if os.IsNoSuchUnit(stopErr) {
+					stopped = serviceName + " not loaded"
+				}
+				meta[metaTeardownCompletion] = stopped + "; " + disabled
 			}
-
-			return automa.SuccessReport(stp)
+			report := automa.SuccessReport(stp, automa.WithMetadata(meta))
+			if warning := disableWarning(serviceName, disableErr); warning != "" {
+				AddReportWarnings(report, []string{warning})
+			}
+			return report
 		})
+}
+
+// metaTeardownCompletion is the report metadata key for TeardownSystemdService's
+// completion message when the stop or the disable did not succeed.
+const metaTeardownCompletion = "teardown-completion"
+
+// logStopFailure logs a failed stop of unit at Warn, with the error's hints.
+func logStopFailure(unit string, err error) {
+	if err == nil {
+		return
+	}
+	hints, _ := errx.Hints(err)
+	logx.As().Warn().Err(err).Str("unit", unit).Bool("no_such_unit", os.IsNoSuchUnit(err)).Strs("hints", hints).
+		Msgf("Failed to stop %s, continuing with teardown", unit)
+}
+
+// stopWarning is the summary warning for a failed stop of unit, or "" when the
+// stop succeeded or unit does not exist.
+func stopWarning(ctx context.Context, unit string, err error) string {
+	if err == nil || os.IsNoSuchUnit(err) {
+		return ""
+	}
+	next := "Run: sudo systemctl stop " + unit
+	switch {
+	case ctx.Err() != nil:
+		next = "Check for a job still queued: sudo systemctl list-jobs"
+	case os.IsRequestRejected(err):
+		next = "Check why systemd refused the stop: sudo systemctl status " + unit
+	}
+	return warningLine(unit+" was not stopped; teardown went on", err, next)
+}
+
+// disableWarning is the summary warning for a failed disable of unit, or ""
+// when the disable succeeded or unit does not exist. Teardown leaves the unit
+// file in place, so an enabled unit starts again at boot.
+func disableWarning(unit string, err error) string {
+	if err == nil || os.IsNoSuchUnit(err) {
+		return ""
+	}
+	return warningLine(unit+" was not disabled, so it may start again at boot; teardown went on", err,
+		"Run: sudo systemctl disable "+unit)
+}
+
+// stopFailedMessage says how a stop of unit failed. A stop that gave up waiting,
+// on a timeout or a cancelled ctx, leaves its job queued, so it did not complete.
+func stopFailedMessage(ctx context.Context, unit string, err error) string {
+	if reason, _ := errx.ReasonOf(err); reason == reasons.ServiceOperationFailed || ctx.Err() != nil {
+		return "Stop of " + unit + " did not complete"
+	}
+	return "Could not stop " + unit
 }
 
 // rollbackError reports a failed disable. After a failed stop it keeps the stop

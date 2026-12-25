@@ -291,7 +291,7 @@ func (d *Daemon) runComponentProbes(ctx context.Context) {
 					logx.As().Warn().Err(err).
 						Str("reason", "ComponentProbeNotReady").
 						Str("component", p.ComponentName()).
-						Msg("Component prerequisites not yet satisfied — run: solo-provisioner daemon service check")
+						Msg("Component prerequisites not yet satisfied — run: sudo solo-provisioner daemon service check")
 				} else {
 					delete(firstFailedAt, p.ComponentName())
 				}

@@ -21,7 +21,7 @@ const DNSRefreshServiceTeardownStepId = "network-dns-refresh-service-teardown"
 // present. Unlike NftServiceTeardown, which keeps the shared nft loader alive
 // for as long as the host-firewall file is present, this unit has no reason to
 // outlive the binary it re-invokes — a self-uninstalled host has no CLI left
-// for it to call. Runs unconditionally: SyncDNSRefreshTimer(ctx, false) only
+// for it to call. Runs unconditionally: RemoveDNSRefreshTimer only
 // touches the two unit files, never the config directory, so it has no
 // ordering dependency on RemoveNetworkConfig and is idempotent when neither
 // unit is installed.
@@ -38,18 +38,29 @@ func DNSRefreshServiceTeardown() *automa.StepBuilder {
 			notify.As().StepCompletion(ctx, stp, rpt, "DNS refresh boot service removed")
 		}).
 		WithExecute(func(ctx context.Context, stp automa.Step) *automa.Report {
-			if err := firewall.SyncDNSRefreshTimer(ctx, false); err != nil {
-				return automa.FailureReport(stp, automa.WithError(
+			stopErr, err := firewall.RemoveDNSRefreshTimer(ctx)
+			logStopFailure(firewall.DNSRefreshTimer, stopErr)
+			meta := map[string]string{}
+			if warning := stopWarning(ctx, firewall.DNSRefreshTimer, stopErr); warning != "" {
+				meta[models.ReportMetaWarning] = warning
+			}
+			if err != nil {
+				var resolution []string
+				if meta[models.ReportMetaWarning] != "" {
+					resolution = append(resolution, "Stop: sudo systemctl stop "+firewall.DNSRefreshTimer)
+				}
+				resolution = append(resolution,
+					"Disable manually: systemctl disable "+firewall.DNSRefreshTimer,
+					"Remove the unit files: rm "+firewall.DNSRefreshTimerUnitPath+" "+firewall.DNSRefreshServiceUnitPath,
+					"Then reload systemd: systemctl daemon-reload",
+				)
+				return automa.FailureReport(stp, automa.WithMetadata(meta), automa.WithError(
 					errorx.Decorate(err, "failed to remove the DNS refresh boot service").
-						WithProperty(models.ErrPropertyResolution, []string{
-							"Disable manually: systemctl disable " + firewall.DNSRefreshTimer,
-							"Remove the unit files: rm " + firewall.DNSRefreshTimerUnitPath + " " + firewall.DNSRefreshServiceUnitPath,
-							"Then reload systemd: systemctl daemon-reload",
-						})))
+						WithProperty(models.ErrPropertyResolution, resolution)))
 			}
 			logx.As().Info().Str("unit", firewall.DNSRefreshTimer).
 				Msg("DNS refresh boot service removed")
-			return automa.SuccessReport(stp)
+			return automa.SuccessReport(stp, automa.WithMetadata(meta))
 		}).
 		WithRollback(func(ctx context.Context, stp automa.Step) *automa.Report {
 			return automa.SkippedReport(stp,

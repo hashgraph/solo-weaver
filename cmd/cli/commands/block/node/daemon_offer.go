@@ -6,10 +6,12 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"strings"
 
 	"github.com/automa-saga/logx"
 	"github.com/hashgraph/solo-weaver/cmd/cli/commands/common"
 	"github.com/hashgraph/solo-weaver/internal/daemon"
+	"github.com/hashgraph/solo-weaver/internal/doctor"
 	"github.com/hashgraph/solo-weaver/internal/workflows"
 	workflowsteps "github.com/hashgraph/solo-weaver/internal/workflows/steps"
 	"github.com/hashgraph/solo-weaver/pkg/models"
@@ -24,10 +26,13 @@ import (
 // against systemd's active state to decide whether the daemon is already running.
 const daemonServiceName = "solo-provisioner-daemon"
 
-// Vars so tests can stand in for systemd and the daemon socket.
+// Vars so tests can stand in for systemd, the daemon socket and the install
+// workflow.
 var (
-	isDaemonRunning = pkgos.IsServiceRunning
-	daemonSockPath  = func() string { return models.Paths().DaemonSockPath }
+	isDaemonRunning          = pkgos.IsServiceRunning
+	daemonSockPath           = func() string { return models.Paths().DaemonSockPath }
+	runDaemonInstallWorkflow = common.RunWorkflowBuilder
+	provisionDaemon          = provisionBlockNodeDaemon
 )
 
 // ensureBlockNodeDaemon closes the gap between installing a block node and
@@ -43,26 +48,51 @@ var (
 // namespace — no prompt, no flag. When it is running, the calling workflow
 // has just written daemon.yaml and restarted it (#1018), so this only checks
 // that the daemon runs block-node: a daemon that could not build it keeps
-// running without it. Either way, nil means the daemon runs block-node.
+// running without it. Either way, nil means the daemon runs block-node,
+// except when systemd cannot say whether it runs: then it prints a warning
+// and returns nil.
 // source picks where the daemon binary comes from (see
 // resolveDaemonBinarySource).
 func ensureBlockNodeDaemon(cmd *cobra.Command, namespace string, source workflowsteps.DaemonBinarySource) error {
 	ctx := cmd.Context()
 
 	// A running daemon was already restarted by the workflow, so it only needs
-	// checking. A systemd/DBus error is non-fatal — treat the daemon as not
-	// running — but log it so an operator can tell a genuine "not installed"
-	// from a failed state query.
+	// checking. When systemd cannot say, the daemon is left alone: installing
+	// it would query, enable and start on a bus that does not answer. The block
+	// node is installed, so that is a warning, not a failure.
 	running, err := isDaemonRunning(ctx, daemonServiceName)
 	if err != nil {
 		logx.As().Warn().Err(err).Msg(
-			"could not determine solo-provisioner-daemon service state; treating it as not running")
+			"could not determine solo-provisioner-daemon service state; not installing it")
+		install := "sudo solo-provisioner daemon service install --components=block-node"
+		if namespace != "" {
+			install += " --bn-orbit=" + namespace
+		}
+		if source.BinPath != "" {
+			install += " --daemon-bin=" + source.BinPath
+		}
+		common.PrintWarnings(cmd.ErrOrStderr(), []string{
+			daemonServiceName + " was not checked or installed; systemd did not say whether it is running: " +
+				strings.TrimRight(doctor.OperatorMessage(err), ".") +
+				". Once systemd answers, if sudo systemctl is-active " + daemonServiceName + " reports anything but active, run: " +
+				install,
+		})
+		return nil
 	}
 	if running {
 		return checkRunningBlockNodeDaemon(ctx)
 	}
+	// The resolver skips the local sources when the daemon was running, and
+	// lets an empty source through when it could not tell; with the daemon now
+	// known to be stopped, look again before giving up.
+	if source.BinPath == "" {
+		source.BinPath = localDaemonBinary()
+	}
+	if source.BinPath == "" && !isDownloadableDaemonVersion(cmd, source.Version) {
+		return unresolvedDaemonBinaryError()
+	}
 
-	return provisionBlockNodeDaemon(cmd, namespace, source)
+	return provisionDaemon(cmd, namespace, source)
 }
 
 // checkRunningBlockNodeDaemon fails unless the running daemon reports
@@ -72,9 +102,9 @@ func ensureBlockNodeDaemon(cmd *cobra.Command, namespace string, source workflow
 // report over the calling command's, which is named to the same second. It
 // fails when /status cannot be read, since a running daemon should answer.
 func checkRunningBlockNodeDaemon(ctx context.Context) error {
-	status := workflowsteps.FetchDaemonStatusAfterRestart(ctx, daemonSockPath(), true)
+	status, queryErr := workflowsteps.FetchDaemonStatusAfterRestart(ctx, daemonSockPath(), true)
 	if status == nil {
-		return workflowsteps.DaemonStatusUnreadableError()
+		return workflowsteps.DaemonStatusUnreadableError(queryErr)
 	}
 	return workflowsteps.MissingDaemonComponentsError(status, []string{daemon.ComponentNameBlockNode}, nil)
 }
@@ -105,21 +135,12 @@ func resolveDaemonBinarySource(cmd *cobra.Command) (workflowsteps.DaemonBinarySo
 
 	// ensureBlockNodeDaemon only checks the service when it is up, so any
 	// source resolved here would be discarded. Don't fail for the want of one.
-	if running, err := pkgos.IsServiceRunning(cmd.Context(), daemonServiceName); err == nil && running {
+	running, queryErr := isDaemonRunning(cmd.Context(), daemonServiceName)
+	if queryErr == nil && running {
 		return source, nil
 	}
 
-	if envPath := os.Getenv(envDaemonBin); envPath != "" {
-		logx.As().Info().Str("path", envPath).Str("env", envDaemonBin).
-			Msg("Using the daemon binary from the environment")
-		source.BinPath = envPath
-		return source, nil
-	}
-
-	if installed := installedDaemonBinaryPath(); installed != "" {
-		logx.As().Info().Str("path", installed).
-			Msg("Using the daemon binary already present on this host")
-		source.BinPath = installed
+	if source.BinPath = localDaemonBinary(); source.BinPath != "" {
 		return source, nil
 	}
 
@@ -128,7 +149,29 @@ func resolveDaemonBinarySource(cmd *cobra.Command) (workflowsteps.DaemonBinarySo
 		return source, nil
 	}
 
+	// With the daemon's state unknown, the check waits for ensureBlockNodeDaemon,
+	// which asks again: if systemd still does not answer it warns and installs
+	// nothing, and if the daemon is stopped it fails with this error.
+	if queryErr != nil {
+		return source, nil
+	}
 	return source, unresolvedDaemonBinaryError()
+}
+
+// localDaemonBinary returns the daemon binary from the environment, or else the
+// one already installed in the weaver bin directory, or "" when there is neither.
+func localDaemonBinary() string {
+	if envPath := os.Getenv(envDaemonBin); envPath != "" {
+		logx.As().Info().Str("path", envPath).Str("env", envDaemonBin).
+			Msg("Using the daemon binary from the environment")
+		return envPath
+	}
+	if installed := installedDaemonBinaryPath(); installed != "" {
+		logx.As().Info().Str("path", installed).
+			Msg("Using the daemon binary already present on this host")
+		return installed
+	}
+	return ""
 }
 
 // unresolvedDaemonBinaryError reports that every source in resolveDaemonBinarySource's
@@ -240,7 +283,7 @@ func provisionBlockNodeDaemon(cmd *cobra.Command, namespace string, source workf
 	if err != nil {
 		return err
 	}
-	if err := common.RunWorkflowBuilder(cmd.Context(), wf); err != nil {
+	if err := runDaemonInstallWorkflow(cmd.Context(), wf); err != nil {
 		return err
 	}
 	logx.As().Info().Msg("solo-provisioner-daemon service installed, enabled, and started")

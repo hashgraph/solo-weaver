@@ -13,7 +13,7 @@ func EnsureTcEgressUnit(_ context.Context) error { return nil }
 
 // RemoveTcEgressUnit is a no-op on non-Linux platforms, for the same reason as
 // EnsureTcEgressUnit.
-func RemoveTcEgressUnit(_ context.Context) error { return nil }
+func RemoveTcEgressUnit(_ context.Context) (stopErr, err error) { return nil, nil }
 
 // RestartTcEgressService is a no-op on non-Linux platforms, for the same reason
 // as EnsureTcEgressUnit.
