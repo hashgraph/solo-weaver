@@ -298,13 +298,8 @@ func TestBuildWorkflow_NotInstalled_ReturnsError(t *testing.T) {
 	assert.Contains(t, err.Error(), "block node is not installed")
 }
 
-// TestBuildWorkflow_LeaveScaledDown_NoTrailingScaleDownStep verifies that under the
-// operator model --no-scale-up adds NO trailing scale-down step across every
-// reconfigure branch: scaling down is declarative (replicaCount: 0 in the applied
-// values), so each branch ends in the HelmCapsule patch (UpgradeBlockNode) with no
-// extra imperative scale-down the operator would revert. The branch
-// workflow ids are unchanged except that --no-scale-up no longer renames them.
-func TestBuildWorkflow_LeaveScaledDown_NoTrailingScaleDownStep(t *testing.T) {
+// --no-scale-up ends every reconfigure branch in a StatefulSet scale-down.
+func TestBuildWorkflow_LeaveScaledDown_TrailingScaleDownStep(t *testing.T) {
 	h := newMinimalReconfigureHandler()
 
 	for _, tc := range []struct {
@@ -321,6 +316,7 @@ func TestBuildWorkflow_LeaveScaledDown_NoTrailingScaleDownStep(t *testing.T) {
 				steps.PurgeBlockNodeStorageStepId,
 				steps.RecreateBlockNodeStorageStepId,
 				steps.UpgradeBlockNodeStepId,
+				steps.ScaleDownAfterUpgradeStepId,
 			},
 		},
 		{
@@ -330,6 +326,7 @@ func TestBuildWorkflow_LeaveScaledDown_NoTrailingScaleDownStep(t *testing.T) {
 			tail: []string{
 				steps.PurgeBlockNodeStorageStepId,
 				steps.UpgradeBlockNodeStepId,
+				steps.ScaleDownAfterUpgradeStepId,
 			},
 		},
 		{
@@ -338,6 +335,7 @@ func TestBuildWorkflow_LeaveScaledDown_NoTrailingScaleDownStep(t *testing.T) {
 			workflowId: "block-node-reconfigure",
 			tail: []string{
 				steps.UpgradeBlockNodeStepId,
+				steps.ScaleDownAfterUpgradeStepId,
 			},
 		},
 	} {
@@ -356,10 +354,7 @@ func TestBuildWorkflow_LeaveScaledDown_NoTrailingScaleDownStep(t *testing.T) {
 	}
 }
 
-// TestBuildWorkflow_NoRestart_HasNoEffect verifies that --no-restart no longer
-// changes the workflow under the operator model: any values change triggers the
-// operator to reconcile (and roll) the release, so the flag is accepted but the
-// workflow is the plain reconfigure with a single HelmCapsule patch.
+// --no-restart does not change the operator-path workflow: the operator rolls the pod on any values change.
 func TestBuildWorkflow_NoRestart_HasNoEffect(t *testing.T) {
 	h := newMinimalReconfigureHandler()
 
@@ -373,6 +368,7 @@ func TestBuildWorkflow_NoRestart_HasNoEffect(t *testing.T) {
 	assert.Equal(t, "block-node-reconfigure", wb.Id())
 	assert.Equal(t, append(withMediaCheck(enableNetworkPrefix...),
 		steps.UpgradeBlockNodeStepId,
+		steps.ScaleDownAfterUpgradeStepId,
 	), workflowStepIDs(t, wb))
 }
 

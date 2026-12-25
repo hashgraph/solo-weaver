@@ -251,6 +251,11 @@ func (m *Manager) GetRelease() (*release.Release, error) {
 }
 
 // ScaleStatefulSet scales the block node statefulset to the specified number of replicas
+// StatefulSetReplicas is the block node StatefulSet's spec.replicas; found is false when the field or the StatefulSet is absent.
+func (m *Manager) StatefulSetReplicas(ctx context.Context) (replicas int64, found bool, err error) {
+	return m.kubeClient.GetResourceNestedInt64(ctx, "apps/v1", string(kube.KindStatefulSet), m.blockNodeInputs.Namespace, m.blockNodeInputs.Release+ResourceNameSuffix, "spec", "replicas")
+}
+
 func (m *Manager) ScaleStatefulSet(ctx context.Context, replicas int32) error {
 	resourceName := m.blockNodeInputs.Release + ResourceNameSuffix
 	m.logger.Info().
@@ -277,7 +282,7 @@ func (m *Manager) WaitForPodsTerminated(ctx context.Context) error {
 // WaitForPodReady waits for the block node pod to be ready
 func (m *Manager) WaitForPodReady(ctx context.Context) error {
 	m.logger.Info().Msg("Waiting for Block Node pod to be ready...")
-	timeout := time.Duration(PodReadyTimeoutSeconds) * time.Second
+	timeout := max(time.Duration(PodReadyTimeoutSeconds)*time.Second, m.blockNodeInputs.Timeout)
 	opts := kube.WaitOptions{LabelSelector: PodLabelSelector}
 	if err := m.kubeClient.WaitForResources(ctx, kube.KindPod, m.blockNodeInputs.Namespace, kube.IsPodReady, timeout, opts); err != nil {
 		return errorx.IllegalState.Wrap(err, "pod did not become ready in time")

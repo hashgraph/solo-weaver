@@ -322,6 +322,8 @@ func TestUpgradeBlockNode_EnsuresOrbitBeforeCapsule(t *testing.T) {
 		EnsureBlockNodeOrbitStepId,
 		CreateBlockNodeCapsuleStepId,
 		WaitForBlockNodeCapsuleReadyStepId,
+		ScaleUpBlockNodeStepId,
+		WaitForBlockNodeStepId,
 		HealCiliumServiceShapeStepId,
 		VerifyBlockNodeReachableStepId,
 	}, ids)

@@ -237,9 +237,9 @@ func upgradeBlockNode(inputs models.BlockNodeInputs, getManager func() (*blockno
 // purgeBlockNodeStorageSteps for the data-clearing path.
 func restartBlockNodeSteps(inputs models.BlockNodeInputs, managerProvider func() (*blocknode.Manager, error)) []automa.Builder {
 	return []automa.Builder{
-		scaleDownBlockNode(inputs, managerProvider, DefaultCapsuleKubeProvider, ScaleDownBlockNodeStepId),
+		scaleDownBlockNode(managerProvider, ScaleDownBlockNodeStepId),
 		waitForBlockNodeTerminated(managerProvider),
-		scaleUpBlockNode(inputs, managerProvider, DefaultCapsuleKubeProvider),
+		scaleUpBlockNode(managerProvider),
 		waitForBlockNode(managerProvider),
 	}
 }
@@ -277,5 +277,5 @@ func RolloutRestartBlockNode(inputs models.BlockNodeInputs) *automa.WorkflowBuil
 // distinct step id because the purge prefix contributes a scale-down to the same
 // workflow and two steps sharing an id collide.
 func ScaleDownBlockNodeAfterUpgrade(inputs models.BlockNodeInputs) automa.Builder {
-	return scaleDownBlockNode(inputs, newBlockNodeManagerProvider(inputs), DefaultCapsuleKubeProvider, ScaleDownAfterUpgradeStepId)
+	return scaleDownBlockNode(newBlockNodeManagerProvider(inputs), ScaleDownAfterUpgradeStepId)
 }
