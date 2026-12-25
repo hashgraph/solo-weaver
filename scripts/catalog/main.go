@@ -6,6 +6,8 @@
 //	task catalog:check            # offline checks
 //	task catalog:check -- -charts # also pull and render every chart
 //	task bump:kubernetes -- 1.37  # add a minor, or the latest patch of one
+//	task bump:chart -- metallb 0.16.2  # add a chart version with its digest
+//	task bump:cilium -- 1.21.0         # add a Cilium version with its digest and range
 //
 // It reads the files on disk, not the catalog embedded at build time, so it
 // sees an edited file without a rebuild.
@@ -25,7 +27,7 @@ import (
 
 const catalogDir = "pkg/software/catalog"
 
-const usage = "usage: catalog check [-dir DIR] [-charts] | catalog bump kubernetes MINOR"
+const usage = "usage: catalog check [-dir DIR] [-charts] | catalog bump kubernetes MINOR | catalog bump chart NAME VERSION | catalog bump cilium VERSION"
 
 func main() {
 	if err := run(os.Args[1:], os.Stdout, networkChartSource); err != nil {
