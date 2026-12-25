@@ -8,7 +8,8 @@ kubernetes:
 
 - minor: '1.36'
   charts:
-    # 0.15's CRD validation rejects its own ASN maximum on 1.36 (MetalLB PR 3035).
+    # 1.36 rejects 0.15's BGPPeer objects: their ASN maximum is not an int32
+    # (fixed in 0.16). Weaver uses L2 only, but an operator's BGPPeer would fail.
     metallb: '0.16.1'
 
 host:
