@@ -121,5 +121,24 @@ func ApplyStructuralHop(ctx context.Context, src LiveSources, locks *state.HeldL
 	inputs := map[string]string{inputComponent: hop.Component, inputStep: string(hop.Step), inputFrom: hop.From, inputTo: hop.To}
 	logx.As().Info().Str("component", hop.Component).Str("step", string(hop.Step)).Str("from", hop.From).Str("to", hop.To).
 		Msg("Applying the structural hop")
-	return runHop(ctx, src, run, hop, inputs, workflow(), hopRecord(src, []state.ComponentID{state.ComponentCluster}, nil), nil)
+	return runHop(ctx, src, run, hop, inputs, workflow(), hopRecord(src, []state.ComponentID{state.ComponentCluster}, nil),
+		hopRecord(src, []state.ComponentID{state.ComponentCluster},
+			keepStoppedSwap(src, hop, shape.Charts[hop.Component].RecordedIdentity)))
+}
+
+// keepStoppedSwap keeps the recorded legacy release of a swap that failed after
+// its uninstall, so the next upgrade still plans the swap. identity is the
+// recorded release's, as ResumesSwap takes it.
+func keepStoppedSwap(src LiveSources, hop Hop, identity rsl.Identity) func(*state.State) {
+	recorded := src.State.State().ClusterState.Releases[hop.Component]
+	return func(st *state.State) {
+		if !ResumesSwap(hop.Component, identity) || recorded.Absent() ||
+			!st.ClusterState.Releases[hop.Component].Absent() {
+			return
+		}
+		if st.ClusterState.Releases == nil {
+			st.ClusterState.Releases = map[string]state.HelmReleaseInfo{}
+		}
+		st.ClusterState.Releases[hop.Component] = recorded
+	}
 }
