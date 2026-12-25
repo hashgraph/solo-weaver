@@ -113,7 +113,7 @@ func TestVerifyCluster_MissingSecret(t *testing.T) {
 	assert.Contains(t, findingFor(report, "gossip").Detail, "no gossip key secret found")
 }
 
-func TestVerifyCluster_AdminSecretMustBeRawBytes(t *testing.T) {
+func TestVerifyCluster_AdminSecretMustBeHexText(t *testing.T) {
 	dir := writeGeneratedFolder(t)
 	client := newFakeSecretClient()
 	_, err := Import(context.Background(), client, ImportOptions{Namespace: "ns", NodeId: 0, FromDir: dir})
@@ -123,15 +123,12 @@ func TestVerifyCluster_AdminSecretMustBeRawBytes(t *testing.T) {
 	require.NoError(t, err)
 	assert.True(t, ok.OK(), "%+v", ok.Findings)
 
-	// A secret holding the hex text (double-encoded by the operator) is flagged.
-	hexText, err := os.ReadFile(filepath.Join(dir, FileAdminPublic))
-	require.NoError(t, err)
-	name := client.onlySecret(t, "ns", "node0-admin-pubkey-")
-	client.store["ns/"+name] = map[string][]byte{FileAdminPublic: []byte(strings.TrimSpace(string(hexText)))}
+	// A secret holding raw bytes (written by an earlier release) is flagged.
+	storeRawAdminSecret(t, client, client.onlySecret(t, "ns", "node0-admin-pubkey-"))
 	bad, err := VerifyCluster(context.Background(), client, "ns", 0, Selectors{Admin: true}, ResolveOptions{})
 	require.NoError(t, err)
 	assert.False(t, bad.OK())
-	assert.Contains(t, findingFor(bad, "admin").Detail, "not raw key bytes")
+	assert.Contains(t, findingFor(bad, "admin").Detail, "raw key bytes")
 }
 
 func TestVerifyCluster_SeveralGenerationsListedUnlessChosen(t *testing.T) {
