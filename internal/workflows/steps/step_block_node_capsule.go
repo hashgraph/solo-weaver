@@ -320,7 +320,11 @@ func CreateBlockNodeCapsule(inputs models.BlockNodeInputs, valuesFn func(context
 					"Check the --values file and the resolved storage/retention/plugin settings")))
 			}
 
-			previous, err := previousBlockNodeCapsuleSpec(ctx, kc, inputs, legacy)
+			live, err := getBlockNodeCapsule(ctx, kc, inputs)
+			var previous *operatorv1alpha1.HelmCapsuleSpec
+			if err == nil {
+				previous, err = previousBlockNodeCapsuleSpec(live, inputs, legacy)
+			}
 			if err != nil {
 				return automa.StepFailureReport(stp.Id(), automa.WithError(errx.Decorate(
 					errorx.IllegalState.Wrap(err, "failed to read the deployed block node"),
@@ -357,6 +361,9 @@ func CreateBlockNodeCapsule(inputs models.BlockNodeInputs, valuesFn func(context
 			}
 
 			capsule.Annotations = freshRetryAnnotation()
+			if restore != nil {
+				restore.before = capsuleAttemptOf(live, capsule)
+			}
 
 			applyHints := []string{
 				"Verify cluster connectivity and that your kubeconfig has RBAC to create/update solo-operator HelmCapsule CRs",
@@ -425,11 +432,7 @@ func getBlockNodeCapsule(ctx context.Context, kc CapsuleKubeClient, inputs model
 }
 
 // previousBlockNodeCapsuleSpec is the live capsule's spec, or one rebuilt from the legacy release; nil if neither.
-func previousBlockNodeCapsuleSpec(ctx context.Context, kc CapsuleKubeClient, inputs models.BlockNodeInputs, legacy func() (*release.Release, error)) (*operatorv1alpha1.HelmCapsuleSpec, error) {
-	capsule, err := getBlockNodeCapsule(ctx, kc, inputs)
-	if err != nil {
-		return nil, err
-	}
+func previousBlockNodeCapsuleSpec(capsule map[string]any, inputs models.BlockNodeInputs, legacy func() (*release.Release, error)) (*operatorv1alpha1.HelmCapsuleSpec, error) {
 	if capsule != nil {
 		specMap, _, _ := unstructured.NestedMap(capsule, "spec")
 		var spec operatorv1alpha1.HelmCapsuleSpec
@@ -468,6 +471,7 @@ type blockNodeCapsuleRestore struct {
 	spec              *operatorv1alpha1.HelmCapsuleSpec
 	orphanStatefulSet func(context.Context) error
 	cleanupStorage    func(context.Context)
+	before            capsuleAttempt
 }
 
 // apply restores the pre-apply spec, or deletes the capsule if none existed, so the operator stops retrying.
@@ -500,10 +504,15 @@ func (r *blockNodeCapsuleRestore) apply(ctx context.Context, kc CapsuleKubeClien
 		capsule.Spec.Values = values
 	}
 
+	live, err := getBlockNodeCapsule(ctx, kc, inputs)
+	if err != nil {
+		return err
+	}
+	before := capsuleAttemptOf(live, capsule)
 	if err := kc.ApplyTyped(ctx, capsule); err != nil {
 		return err
 	}
-	if _, err := waitForBlockNodeCapsule(ctx, kc, inputs); err != nil {
+	if _, err := waitForBlockNodeCapsule(ctx, kc, inputs, before); err != nil {
 		return err
 	}
 	if r.orphanStatefulSet == nil {
@@ -554,7 +563,11 @@ func WaitForBlockNodeCapsuleReady(inputs models.BlockNodeInputs, restore *blockN
 					"Verify your kubeconfig and that 'kubectl get nodes' works")))
 			}
 
-			phase, err := waitForBlockNodeCapsule(ctx, kc, inputs)
+			var before capsuleAttempt
+			if restore != nil {
+				before = restore.before
+			}
+			phase, err := waitForBlockNodeCapsule(ctx, kc, inputs, before)
 			if err == nil {
 				notify.As().StepDetail(ctx, stp, fmt.Sprintf("block node ready (phase=%s)", phase))
 				return automa.StepSuccessReport(stp.Id(), automa.WithMetadata(map[string]string{"phase": phase}))
@@ -564,10 +577,18 @@ func WaitForBlockNodeCapsuleReady(inputs models.BlockNodeInputs, restore *blockN
 			hints := []string{fmt.Sprintf("Inspect the capsule: kubectl -n %s describe helmcapsule %s", inputs.Namespace, name)}
 			if errorx.IsOfType(err, errorx.TimeoutElapsed) {
 				hints = append(hints, "Raise --timeout if the block node legitimately needs longer to start")
+				if diag := blocknode.PodDiagnostics(ctx, kc, inputs.Namespace, "app.kubernetes.io/instance="+name); len(diag) > 0 {
+					hints = append(hints, "Pod state at timeout:")
+					hints = append(hints, diag...)
+				}
 			} else {
 				hints = append(hints, "Check the block node pod and events for the underlying failure")
 			}
-			if restore != nil && restore.captured {
+			switch {
+			case restore == nil || !restore.captured:
+			case operatorv1alpha1.Phase(phase) == operatorv1alpha1.PhaseRunning:
+				hints = append(hints, fmt.Sprintf("The operator is still applying the change, so the previous spec was not restored: watch it with kubectl -n %s get helmcapsule %s -w", inputs.Namespace, name))
+			default:
 				if rerr := restore.apply(ctx, kc, inputs); rerr != nil {
 					logx.As().Warn().Err(rerr).Str("name", name).Msg("Failed to restore the previous block node spec")
 					hints = append(hints, "Restoring the previous block node spec also failed, so the operator keeps retrying: fix or delete the HelmCapsule")
@@ -589,29 +610,95 @@ func WaitForBlockNodeCapsuleReady(inputs models.BlockNodeInputs, restore *blockN
 		})
 }
 
-// waitForBlockNodeCapsule polls until Ready for the current generation; Running is not ready.
-func waitForBlockNodeCapsule(ctx context.Context, kc CapsuleKubeClient, inputs models.BlockNodeInputs) (string, error) {
+// capsuleWaitGrace lets the operator's own Helm timeout expire first, so its error reaches status.lastFailure.
+var capsuleWaitGrace = time.Minute
+
+// capsuleAttempt is the live status an apply starts from and the retry token it applies with.
+type capsuleAttempt struct {
+	token          string
+	failedHash     string
+	failedAttempts int64
+	ready          string
+}
+
+func capsuleAttemptOf(live map[string]any, applied *operatorv1alpha1.HelmCapsule) capsuleAttempt {
+	failedHash, _, _ := unstructured.NestedString(live, "status", "failedHash")
+	failedAttempts, _, _ := unstructured.NestedInt64(live, "status", "failedAttempts")
+	return capsuleAttempt{
+		token:          applied.Annotations[operatorv1alpha1.HelmCapsuleRetryAnnotation],
+		failedHash:     failedHash,
+		failedAttempts: failedAttempts,
+		ready:          capsuleReadyMessage(live),
+	}
+}
+
+// helmFailed is true once the operator records a failed Helm run under this apply's retry token.
+func (a capsuleAttempt) helmFailed(failedHash string) bool {
+	return a.token != "" && strings.HasSuffix(failedHash, "/"+a.token)
+}
+
+// failedBeforeHelm is true when the operator failed without a Helm run (no new failedHash), seen as a new Ready condition.
+func (a capsuleAttempt) failedBeforeHelm(capsule map[string]any) bool {
+	now := capsuleAttemptOf(capsule, &operatorv1alpha1.HelmCapsule{})
+	return now.failedHash == a.failedHash && now.failedAttempts == a.failedAttempts && now.ready != a.ready
+}
+
+// waitForBlockNodeCapsule polls until the apply that started from before is Ready or has failed; Running is not ready.
+func waitForBlockNodeCapsule(ctx context.Context, kc CapsuleKubeClient, inputs models.BlockNodeInputs, before capsuleAttempt) (string, error) {
 	name := blockNodeCapsuleName(inputs)
-	deadline := time.Now().Add(resolveCapsuleTimeout(inputs))
+	// Atomic: a failed upgrade's rollback can take a second timeout.
+	deadline := time.Now().Add(2*resolveCapsuleTimeout(inputs) + capsuleWaitGrace)
 
+	var phase, lastFailure, readyMessage string
+	var readErr error
 	for {
-		capsule, _ := getBlockNodeCapsule(ctx, kc, inputs)
-		phase, _, _ := unstructured.NestedString(capsule, "status", "phase")
-		generation, _, _ := unstructured.NestedInt64(capsule, "metadata", "generation")
-		observed, _, _ := unstructured.NestedInt64(capsule, "status", "observedGeneration")
+		capsule, err := getBlockNodeCapsule(ctx, kc, inputs)
+		switch {
+		case err != nil && !kube.IsTransientAPIError(err):
+			return phase, errorx.ExternalError.Wrap(err, "failed to read block node HelmCapsule %q", name)
+		case err != nil:
+			readErr = err
+		case capsule == nil:
+			return phase, errorx.IllegalState.New("block node HelmCapsule %q was deleted while waiting for it", name)
+		default:
+			readErr = nil
+			phase, _, _ = unstructured.NestedString(capsule, "status", "phase")
+			generation, _, _ := unstructured.NestedInt64(capsule, "metadata", "generation")
+			observed, _, _ := unstructured.NestedInt64(capsule, "status", "observedGeneration")
+			current := generation > 0 && observed >= generation
+			failedHash, _, _ := unstructured.NestedString(capsule, "status", "failedHash")
+			helmFailed := before.helmFailed(failedHash)
+			if helmFailed {
+				lastFailure, _, _ = unstructured.NestedString(capsule, "status", "lastFailure")
+			}
+			readyMessage = capsuleReadyMessage(capsule)
 
-		if generation > 0 && observed >= generation {
+			failed := current && operatorv1alpha1.Phase(phase) == operatorv1alpha1.PhaseFailed
 			switch {
-			case capsuleReady(capsule):
+			case current && capsuleReady(capsule):
 				return phase, nil
-			case operatorv1alpha1.Phase(phase) == operatorv1alpha1.PhaseFailed:
+			case failed && (helmFailed || before.failedBeforeHelm(capsule)):
 				releaseStatus, _, _ := unstructured.NestedString(capsule, "status", "releaseStatus")
-				return phase, errorx.IllegalState.New("block node HelmCapsule %q reported phase=Failed (releaseStatus=%q): %s", name, releaseStatus, capsuleReadyMessage(capsule))
+				cause := lastFailure
+				if cause == "" {
+					cause = readyMessage
+				}
+				return phase, errorx.IllegalState.New("block node HelmCapsule %q reported phase=Failed (releaseStatus=%q): %s", name, releaseStatus, cause)
 			}
 		}
 
 		if time.Now().After(deadline) {
-			return phase, errorx.TimeoutElapsed.New("timed out waiting for block node HelmCapsule %q to become ready (last phase=%q)", name, phase)
+			details := []string{fmt.Sprintf("last phase=%q", phase)}
+			if lastFailure != "" {
+				details = append(details, "last failure: "+lastFailure)
+			}
+			if readyMessage != "" {
+				details = append(details, "ready condition: "+readyMessage)
+			}
+			if readErr != nil {
+				details = append(details, "last read error: "+readErr.Error())
+			}
+			return phase, errorx.TimeoutElapsed.New("timed out waiting for block node HelmCapsule %q to become ready (%s)", name, strings.Join(details, "; "))
 		}
 
 		select {
