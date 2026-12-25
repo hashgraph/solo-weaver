@@ -5,8 +5,10 @@ package common
 import (
 	"testing"
 
+	"github.com/automa-saga/errx"
 	gatekit "github.com/automa-saga/gatekit"
 	"github.com/hashgraph/solo-weaver/internal/featuregate"
+	"github.com/hashgraph/solo-weaver/pkg/reasons"
 	"github.com/spf13/cobra"
 	"github.com/stretchr/testify/require"
 )
@@ -82,6 +84,28 @@ func TestGateBehavior_ScopedToDeclaredFeatures(t *testing.T) {
 	require.NoError(t, err)
 	require.True(t, g.Enabled(featuregate.ConsensusNodeOperatorManaged))
 	require.False(t, g.Enabled(featuregate.KubeClusterUpgrade)) // not declared → stays off
+}
+
+// --experimental with the feature's env kill switch set is refused, naming the variable to unset.
+func TestGateBehavior_ExperimentalConflictsWithKillSwitch(t *testing.T) {
+	cmd := &cobra.Command{Use: "demo",
+		PersistentPreRunE: func(*cobra.Command, []string) error { return nil }}
+	GateBehavior(cmd, featuregate.ConsensusNodeOperatorManaged)
+	env := featuregate.OverrideEnvVar(featuregate.ConsensusNodeOperatorManaged)
+	t.Setenv(env, "0")
+
+	require.NoError(t, cmd.ParseFlags(nil))
+	require.NoError(t, cmd.PersistentPreRunE(cmd, nil), "without --experimental the kill switch only keeps the feature off")
+
+	require.NoError(t, cmd.ParseFlags([]string{"--" + experimentalFlagName}))
+	err := cmd.PersistentPreRunE(cmd, nil)
+	require.ErrorContains(t, err, "--experimental conflicts with "+env+"=0")
+	reason, ok := errx.ReasonOf(err)
+	require.True(t, ok)
+	require.Equal(t, reasons.PreconditionNotMet, reason)
+	hints, ok := errx.Hints(err)
+	require.True(t, ok)
+	require.Contains(t, hints[0], "Unset "+env)
 }
 
 // A declared feature that is not in the catalog (a wiring bug) fails closed on every run.

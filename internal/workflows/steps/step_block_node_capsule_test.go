@@ -12,6 +12,7 @@ import (
 	"github.com/automa-saga/automa"
 	"github.com/automa-saga/errx"
 	operatorv1alpha1 "github.com/hashgraph/solo-operator/api/v1alpha1"
+	"github.com/hashgraph/solo-weaver/internal/featuregate"
 	"github.com/hashgraph/solo-weaver/internal/kube"
 	"github.com/hashgraph/solo-weaver/pkg/models"
 	"github.com/joomcode/errorx"
@@ -25,6 +26,7 @@ import (
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	apitypes "k8s.io/apimachinery/pkg/types"
 )
 
 func bnCapsuleInputs() models.BlockNodeInputs {
@@ -796,4 +798,187 @@ func TestBuildBlockNodeHelmCapsule(t *testing.T) {
 	assert.Equal(t, "0.44.2", capsule.Spec.Chart.Version)
 	require.NotNil(t, capsule.Spec.Values)
 	assert.JSONEq(t, `{"service":{"type":"LoadBalancer"}}`, string(capsule.Spec.Values.Raw))
+}
+
+func runNotOperatorManagedGuard(t *testing.T) *automa.Report {
+	t.Helper()
+	fake := &fakeCapsuleClient{existing: map[string]string{"helmcapsules." + kube.SoloOperatorGroup: "", "block-node": "deployed"}}
+	step, err := PrecheckBlockNodeNotOperatorManaged(bnCapsuleInputs(), fake.provider()).Build()
+	require.NoError(t, err)
+	return step.Execute(context.Background())
+}
+
+func TestPrecheckBlockNodeNotOperatorManaged_HintsTheOptIn(t *testing.T) {
+	rpt := runNotOperatorManagedGuard(t)
+
+	require.Equal(t, automa.StatusFailed, rpt.Status)
+	hints, ok := errx.Hints(rpt.Error)
+	require.True(t, ok)
+	assert.Contains(t, hints[0], "--experimental (or "+featuregate.OverrideEnvVar(featuregate.BlockNodeOperatorManaged)+"=1)")
+}
+
+func TestPrecheckBlockNodeNotOperatorManaged_HintsUnsettingTheKillSwitch(t *testing.T) {
+	env := featuregate.OverrideEnvVar(featuregate.BlockNodeOperatorManaged)
+	t.Setenv(env, "0")
+
+	rpt := runNotOperatorManagedGuard(t)
+
+	require.Equal(t, automa.StatusFailed, rpt.Status)
+	hints, ok := errx.Hints(rpt.Error)
+	require.True(t, ok)
+	assert.Contains(t, hints[0], "Unset "+env)
+	assert.NotContains(t, hints[0], env+"=1")
+}
+
+// podSequence answers successive pod Lists from lists; the last entry repeats.
+type podSequence struct {
+	*fakeCapsuleClient
+	lists [][]string
+	err   error
+	calls int
+}
+
+func (p *podSequence) List(ctx context.Context, kind kube.ResourceKind, ns string, opts kube.WaitOptions) (*unstructured.UnstructuredList, error) {
+	if kind != kube.KindPod {
+		return p.fakeCapsuleClient.List(ctx, kind, ns, opts)
+	}
+	if p.err != nil {
+		return nil, p.err
+	}
+	uids := p.lists[min(p.calls, len(p.lists)-1)]
+	p.calls++
+	list := &unstructured.UnstructuredList{}
+	for _, uid := range uids {
+		pod := unstructured.Unstructured{Object: map[string]interface{}{}}
+		pod.SetName("block-node-block-node-server-0")
+		pod.SetUID(apitypes.UID(uid))
+		list.Items = append(list.Items, pod)
+	}
+	return list, nil
+}
+
+func runPodRestartGuard(t *testing.T, kc CapsuleKubeClient, restartErr error) (*automa.Report, int) {
+	t.Helper()
+	provider := func(context.Context) (CapsuleKubeClient, error) { return kc, nil }
+	pods := &blockNodePods{}
+	restarts := 0
+	record, err := recordBlockNodePods(bnCapsuleInputs(), provider, pods).Build()
+	require.NoError(t, err)
+	require.Equal(t, automa.StatusSuccess, record.Execute(context.Background()).Status)
+	restart, err := restartBlockNodeIfNotRolled(bnCapsuleInputs(), provider, pods, func(context.Context) error {
+		restarts++
+		return restartErr
+	}).Build()
+	require.NoError(t, err)
+	return restart.Execute(context.Background()), restarts
+}
+
+func TestBlockNodePodRestartGuard(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		lists    [][]string
+		listErr  error
+		restarts int
+	}{
+		{name: "same pod is restarted", lists: [][]string{{"a"}, {"a"}}, restarts: 1},
+		{name: "rolled pod is left alone", lists: [][]string{{"a"}, {"b"}}, restarts: 0},
+		{name: "pod that was down and came up is left alone", lists: [][]string{{}, {"b"}}, restarts: 0},
+		{name: "old pod still listed is restarted", lists: [][]string{{"a"}, {"a", "b"}}, restarts: 1},
+		{name: "no pod after the apply is restarted", lists: [][]string{{"a"}, {}}, restarts: 1},
+		{name: "unreadable pods are restarted", listErr: kerrors.NewServiceUnavailable("down"), restarts: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			kc := &podSequence{fakeCapsuleClient: &fakeCapsuleClient{}, lists: tc.lists, err: tc.listErr}
+
+			rpt, restarts := runPodRestartGuard(t, kc, nil)
+
+			require.Equal(t, automa.StatusSuccess, rpt.Status, "%v", rpt.Error)
+			assert.Equal(t, tc.restarts, restarts)
+		})
+	}
+}
+
+func TestBlockNodePodRestartGuard_RestartFailureHintsTheScaleUp(t *testing.T) {
+	kc := &podSequence{fakeCapsuleClient: &fakeCapsuleClient{}, lists: [][]string{{"a"}}}
+
+	rpt, _ := runPodRestartGuard(t, kc, errorx.IllegalState.New("pods did not terminate in time"))
+
+	require.Equal(t, automa.StatusFailed, rpt.Status)
+	assert.Contains(t, rpt.Error.Error(), "pods did not terminate in time")
+	hints, ok := errx.Hints(rpt.Error)
+	require.True(t, ok)
+	assert.Contains(t, hints[1], "scale statefulset block-node-block-node-server --replicas=1")
+}
+
+// serviceTypes answers successive Service Lists with one block node Service of each type in turn.
+type serviceTypes struct {
+	*fakeCapsuleClient
+	types []string
+	calls int
+}
+
+func (s *serviceTypes) List(ctx context.Context, kind kube.ResourceKind, ns string, opts kube.WaitOptions) (*unstructured.UnstructuredList, error) {
+	if kind != kube.KindService {
+		return s.fakeCapsuleClient.List(ctx, kind, ns, opts)
+	}
+	t := s.types[min(s.calls, len(s.types)-1)]
+	s.calls++
+	svc := unstructured.Unstructured{Object: map[string]interface{}{"spec": map[string]interface{}{"type": t}}}
+	svc.SetName("block-node-block-node-server")
+	return &unstructured.UnstructuredList{Items: []unstructured.Unstructured{svc}}, nil
+}
+
+func runServiceShapeGuard(t *testing.T, kc *serviceTypes) *automa.Report {
+	t.Helper()
+	provider := func(context.Context) (CapsuleKubeClient, error) { return kc, nil }
+	record, heal := BlockNodeServiceShapeGuard(bnCapsuleInputs(), provider)
+	r, err := record.Build()
+	require.NoError(t, err)
+	require.Equal(t, automa.StatusSuccess, r.Execute(context.Background()).Status)
+	h, err := heal.Build()
+	require.NoError(t, err)
+	return h.Execute(context.Background())
+}
+
+func TestBlockNodeServiceShapeGuard_RestartsCiliumThroughTheProvider(t *testing.T) {
+	kc := &serviceTypes{fakeCapsuleClient: &fakeCapsuleClient{}, types: []string{"ClusterIP", "LoadBalancer"}}
+
+	rpt := runServiceShapeGuard(t, kc)
+
+	require.Equal(t, automa.StatusSuccess, rpt.Status, "%v", rpt.Error)
+	assert.Equal(t, []string{"kube-system/cilium"}, kc.restarted)
+}
+
+func TestBlockNodeServiceShapeGuard_UnchangedShapeLeavesCilium(t *testing.T) {
+	kc := &serviceTypes{fakeCapsuleClient: &fakeCapsuleClient{}, types: []string{"LoadBalancer"}}
+
+	rpt := runServiceShapeGuard(t, kc)
+
+	require.Equal(t, automa.StatusSuccess, rpt.Status, "%v", rpt.Error)
+	assert.Empty(t, kc.restarted)
+}
+
+func TestBlockNodeServiceShapeGuard_RestartFailureHintsTheManualRestart(t *testing.T) {
+	kc := &serviceTypes{fakeCapsuleClient: &fakeCapsuleClient{restartErr: errorx.ExternalError.New("forbidden")}, types: []string{"ClusterIP", "LoadBalancer"}}
+
+	rpt := runServiceShapeGuard(t, kc)
+
+	require.Equal(t, automa.StatusFailed, rpt.Status)
+	hints, ok := errx.Hints(rpt.Error)
+	require.True(t, ok)
+	assert.Contains(t, hints[0], "kubectl rollout restart ds/cilium -n kube-system")
+}
+
+func TestBlockNodeOperatorManagedNotice(t *testing.T) {
+	managed := &fakeCapsuleClient{existing: map[string]string{"block-node": "deployed"}}
+	unmanaged := &fakeCapsuleClient{existing: map[string]string{}}
+	unreachable := func(context.Context) (CapsuleKubeClient, error) { return nil, errorx.ExternalError.New("no cluster") }
+
+	notice := BlockNodeOperatorManagedNotice(context.Background(), "block-node-ns", "", managed.provider())
+	assert.Contains(t, notice, "HelmCapsule block-node-ns/block-node")
+	assert.Contains(t, notice, "--experimental")
+
+	assert.Empty(t, BlockNodeOperatorManagedNotice(context.Background(), "block-node-ns", "block-node", unmanaged.provider()))
+	assert.Empty(t, BlockNodeOperatorManagedNotice(context.Background(), "", "block-node", managed.provider()), "nothing deployed")
+	assert.Empty(t, BlockNodeOperatorManagedNotice(context.Background(), "block-node-ns", "block-node", unreachable))
 }

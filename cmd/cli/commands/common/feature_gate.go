@@ -204,9 +204,17 @@ func applyBehaviorGate(cmd *cobra.Command, features []gatekit.Feature) error {
 			if err != nil {
 				return err
 			}
-			if ready {
-				overrides[f] = true // a dormant feature stays off
+			if !ready {
+				continue // a dormant feature stays off
 			}
+			if featuregate.EnvDisabled(f) {
+				return errx.Decorate(
+					errorx.RejectedOperation.New("--experimental conflicts with %s=0, which disables %s", featuregate.OverrideEnvVar(f), f),
+					reasons.PreconditionNotMet,
+					featuregate.OptInHint(f)+".",
+					"Or drop --experimental to run without "+string(f)+".")
+			}
+			overrides[f] = true
 		}
 		cmd.SetContext(featuregate.WithOverrides(cmd.Context(), overrides))
 	}

@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"testing"
+	"time"
 
 	"github.com/automa-saga/automa"
 	"github.com/hashgraph/solo-weaver/internal/kube"
@@ -55,6 +56,14 @@ func (f *fakeSecretClient) DeleteResource(context.Context, string, string, strin
 
 func (f *fakeSecretClient) RemoveOwnerReference(context.Context, kube.ResourceKind, string, string, string, string) (bool, error) {
 	return false, nil
+}
+
+func (f *fakeSecretClient) RolloutRestart(context.Context, kube.ResourceKind, string, string) error {
+	return nil
+}
+
+func (f *fakeSecretClient) WaitForResource(context.Context, kube.ResourceKind, string, string, kube.CheckFunc, time.Duration) error {
+	return nil
 }
 
 func (f *fakeSecretClient) with(secret string, entries ...string) *fakeSecretClient {

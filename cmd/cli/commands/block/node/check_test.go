@@ -5,11 +5,16 @@
 package node
 
 import (
+	"bytes"
+	"context"
 	"testing"
 	"time"
 
+	gatekit "github.com/automa-saga/gatekit"
+	"github.com/hashgraph/solo-weaver/internal/featuregate"
 	"github.com/hashgraph/solo-weaver/internal/rsl"
 	"github.com/hashgraph/solo-weaver/internal/state"
+	"github.com/hashgraph/solo-weaver/internal/workflows/steps"
 	"github.com/hashgraph/solo-weaver/pkg/models"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -54,4 +59,42 @@ func TestResolveStorageForCheck_UnresolvableChartVersionDegradesToZero(t *testin
 
 	assert.Equal(t, models.BlockNodeStorage{}, storage)
 	assert.Empty(t, chartVersion)
+}
+
+type capsuleExists struct {
+	steps.CapsuleKubeClient
+	exists bool
+}
+
+func (c capsuleExists) ResourceExists(context.Context, string, string, string, string) (bool, error) {
+	return c.exists, nil
+}
+
+func TestWarnIfOperatorManaged_PrintsTheNoticeToTheWriter(t *testing.T) {
+	provider := func(exists bool) steps.CapsuleKubeProvider {
+		return func(context.Context) (steps.CapsuleKubeClient, error) { return capsuleExists{exists: exists}, nil }
+	}
+	gateOn := featuregate.WithOverrides(context.Background(), map[gatekit.Feature]bool{featuregate.BlockNodeOperatorManaged: true})
+
+	for _, tc := range []struct {
+		name   string
+		ctx    context.Context
+		exists bool
+		want   string
+	}{
+		{name: "operator-managed with the gate off", ctx: context.Background(), exists: true, want: "HelmCapsule block-node/block-node"},
+		{name: "direct-helm release", ctx: context.Background()},
+		{name: "gate on", ctx: gateOn, exists: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var out bytes.Buffer
+			warnIfOperatorManaged(tc.ctx, &out, "block-node", "block-node", provider(tc.exists))
+			if tc.want == "" {
+				assert.Empty(t, out.String())
+				return
+			}
+			assert.Contains(t, out.String(), tc.want)
+			assert.Contains(t, out.String(), "--experimental")
+		})
+	}
 }

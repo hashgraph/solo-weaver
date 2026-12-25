@@ -17,6 +17,7 @@ import (
 	"github.com/joomcode/errorx"
 	kerrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 )
 
 const (
@@ -274,7 +275,7 @@ func DeleteConsensusConfigCRs(inputs models.ConsensusNodeInputs, provider Capsul
 }
 
 // DeleteOrbitIfLast deletes the shared Orbit only when no other ConsensusCapsule remains in its
-// namespace. The uninstalled capsule is excluded by name, in case it is still listed.
+// namespace and no HelmCapsule references it. The uninstalled capsule is excluded by name, in case it is still listed.
 func DeleteOrbitIfLast(inputs models.ConsensusNodeInputs, provider CapsuleKubeProvider) automa.Builder {
 	return automa.NewStepBuilder().WithId(DeleteOrbitIfLastStepId).
 		WithExecute(func(ctx context.Context, stp automa.Step) *automa.Report {
@@ -301,6 +302,22 @@ func DeleteOrbitIfLast(inputs models.ConsensusNodeInputs, provider CapsuleKubePr
 			if list != nil {
 				for i := range list.Items {
 					if list.Items[i].GetName() != capsuleName {
+						remaining++
+					}
+				}
+			}
+
+			// A co-located block node's HelmCapsule references the Orbit too.
+			helmCapsules, err := kc.List(ctx, kube.KindHelmCapsule, "", kube.WaitOptions{})
+			if err != nil && !kerrors.IsNotFound(err) {
+				return automa.StepFailureReport(stp.Id(), automa.WithError(errx.Decorate(
+					errorx.ExternalError.Wrap(err, "failed to list HelmCapsules referencing Orbit %s", inputs.OrbitName),
+					reasons.PreconditionNotMet,
+					"Verify cluster connectivity and RBAC for listing HelmCapsule resources in all namespaces")))
+			}
+			if helmCapsules != nil {
+				for i := range helmCapsules.Items {
+					if ref, _, _ := unstructured.NestedString(helmCapsules.Items[i].Object, "spec", "orbitRef", "name"); ref == inputs.OrbitName {
 						remaining++
 					}
 				}

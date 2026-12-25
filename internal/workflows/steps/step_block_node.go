@@ -28,6 +28,7 @@ const (
 	DeleteBlockNodePVsStepId         = "delete-block-node-pvs"
 	RecreateBlockNodeStorageStepId   = "recreate-block-node-storage"
 	UninstallBlockNodeStepId         = "uninstall-block-node"
+	UninstallBlockNodeReleaseStepId  = "uninstall-block-node-release"
 	UpgradeBlockNodeStepId           = "upgrade-block-node"
 	EnsureStorageMigrationsStepId    = "ensure-block-node-storage-migrations"
 	WaitForBlockNodeStepId           = "wait-for-block-node"
@@ -236,11 +237,7 @@ func uninstallBlockNode(
 	getManager func() (*blocknode.Manager, error),
 	capsuleProvider CapsuleKubeProvider,
 ) *automa.StepBuilder {
-	stepId := UninstallBlockNodeStepId
-	if !inputs.OperatorManaged {
-		stepId = InstallBlockNodeStepId // main's id for this step
-	}
-	return automa.NewStepBuilder().WithId(stepId).
+	return automa.NewStepBuilder().WithId(UninstallBlockNodeReleaseStepId).
 		WithExecute(func(ctx context.Context, stp automa.Step) *automa.Report {
 			if inputs.OperatorManaged {
 				deleted, err := deleteBlockNodeCapsule(ctx, inputs, capsuleProvider)

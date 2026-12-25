@@ -15,6 +15,7 @@ import (
 	"github.com/automa-saga/logx"
 	operatorv1alpha1 "github.com/hashgraph/solo-operator/api/v1alpha1"
 	"github.com/hashgraph/solo-weaver/internal/blocknode"
+	"github.com/hashgraph/solo-weaver/internal/featuregate"
 	"github.com/hashgraph/solo-weaver/internal/kube"
 	"github.com/hashgraph/solo-weaver/internal/workflows/notify"
 	"github.com/hashgraph/solo-weaver/pkg/models"
@@ -39,6 +40,8 @@ const (
 	DeleteBlockNodeCapsuleStepId       = "delete-block-node-capsule"
 	RecordBlockNodeServiceShapeStepId  = "record-block-node-service-shape"
 	HealCiliumServiceShapeStepId       = "heal-cilium-on-service-shape-change"
+	RecordBlockNodePodStepId           = "record-block-node-pod"
+	RestartBlockNodeIfNotRolledStepId  = "restart-block-node-if-not-rolled"
 )
 
 // Cilium DaemonSet coordinates for the service-shape heal.
@@ -164,7 +167,7 @@ func PrecheckBlockNodeNotOperatorManaged(inputs models.BlockNodeInputs, provider
 				return automa.StepFailureReport(stp.Id(), automa.WithError(errx.Decorate(
 					errorx.IllegalState.New("block node is managed by solo-operator (HelmCapsule %q exists); direct Helm management is disabled for it", name),
 					reasons.PreconditionNotMet,
-					"Run this command with --experimental (or SOLO_PROVISIONER_ENABLE_BLOCK_NODE_OPERATOR_MANAGED=1) to manage it through solo-operator")))
+					featuregate.OptInHint(featuregate.BlockNodeOperatorManaged)+" to manage it through solo-operator")))
 			}
 
 			return automa.StepSuccessReport(stp.Id())
@@ -230,7 +233,25 @@ func PrecheckBlockNode(inputs models.BlockNodeInputs, force bool, provider Capsu
 		})
 }
 
-// EnsureBlockNodeOrbit creates the empty Orbit the capsule references; an existing Orbit is reused.
+// BlockNodeOperatorManagedNotice returns a notice when a HelmCapsule manages the block node, else ""; errors count as none.
+func BlockNodeOperatorManagedNotice(ctx context.Context, namespace, release string, provider CapsuleKubeProvider) string {
+	if namespace == "" {
+		return ""
+	}
+	kc, err := provider(ctx)
+	if err != nil {
+		return ""
+	}
+	name := valueOrDefault(release, "block-node")
+	exists, err := kc.ResourceExists(ctx, kube.SoloOperatorAPIVersion, string(kube.KindHelmCapsule), namespace, name)
+	if err != nil || !exists {
+		return ""
+	}
+	return fmt.Sprintf("block node is managed by solo-operator (HelmCapsule %s/%s); %s to upgrade, reconfigure, reset or uninstall it",
+		namespace, name, featuregate.OptInHint(featuregate.BlockNodeOperatorManaged))
+}
+
+// EnsureBlockNodeOrbit creates the empty Orbit the capsule references; it is reused, never rolled back or deleted, as it may be shared.
 func EnsureBlockNodeOrbit(inputs models.BlockNodeInputs, provider CapsuleKubeProvider) automa.Builder {
 	return automa.NewStepBuilder().WithId(EnsureBlockNodeOrbitStepId).
 		WithExecute(func(ctx context.Context, stp automa.Step) *automa.Report {
@@ -772,6 +793,123 @@ func DeleteBlockNodeCapsule(inputs models.BlockNodeInputs, provider CapsuleKubeP
 		})
 }
 
+// blockNodePods is the set of block node pod UIDs recorded before a reconfigure.
+type blockNodePods struct {
+	uids     map[string]bool
+	recorded bool
+}
+
+// BlockNodePodRestartGuard restarts the block node pod after a reconfigure unless the apply already rolled it.
+func BlockNodePodRestartGuard(inputs models.BlockNodeInputs, provider CapsuleKubeProvider) (record, restart automa.Builder) {
+	getManager := newBlockNodeManagerProvider(inputs)
+	pods := &blockNodePods{}
+	return recordBlockNodePods(inputs, provider, pods), restartBlockNodeIfNotRolled(inputs, provider, pods, func(ctx context.Context) error {
+		manager, err := getManager()
+		if err != nil {
+			return err
+		}
+		return restartBlockNodePod(ctx, manager)
+	})
+}
+
+func restartBlockNodePod(ctx context.Context, manager *blocknode.Manager) error {
+	if err := manager.ScaleStatefulSet(ctx, 0); err != nil {
+		return err
+	}
+	if err := manager.WaitForPodsTerminated(ctx); err != nil {
+		return err
+	}
+	if err := manager.ScaleStatefulSet(ctx, 1); err != nil {
+		return err
+	}
+	return manager.WaitForPodReady(ctx)
+}
+
+func blockNodePodUIDs(ctx context.Context, kc CapsuleKubeClient, inputs models.BlockNodeInputs) (map[string]bool, error) {
+	list, err := kc.List(ctx, kube.KindPod, inputs.Namespace, kube.WaitOptions{LabelSelector: "app.kubernetes.io/instance=" + blockNodeCapsuleName(inputs)})
+	if err != nil {
+		return nil, err
+	}
+	uids := map[string]bool{}
+	if list != nil {
+		for i := range list.Items {
+			uids[string(list.Items[i].GetUID())] = true
+		}
+	}
+	return uids, nil
+}
+
+func recordBlockNodePods(inputs models.BlockNodeInputs, provider CapsuleKubeProvider, pods *blockNodePods) automa.Builder {
+	return automa.NewStepBuilder().WithId(RecordBlockNodePodStepId).
+		WithExecute(func(ctx context.Context, stp automa.Step) *automa.Report {
+			kc, err := provider(ctx)
+			if err != nil {
+				logx.As().Debug().Err(err).Msg("Pod restart guard: cannot reach cluster; the pod will be restarted")
+				return automa.StepSuccessReport(stp.Id())
+			}
+			uids, err := blockNodePodUIDs(ctx, kc, inputs)
+			if err != nil {
+				logx.As().Debug().Err(err).Msg("Pod restart guard: cannot list block node pods; the pod will be restarted")
+				return automa.StepSuccessReport(stp.Id())
+			}
+			pods.uids, pods.recorded = uids, true
+			return automa.StepSuccessReport(stp.Id())
+		}).
+		WithPrepare(func(ctx context.Context, stp automa.Step) (context.Context, error) {
+			notify.As().StepStart(ctx, stp, "Recording block node pod")
+			return ctx, nil
+		}).
+		WithOnCompletion(func(ctx context.Context, stp automa.Step, rpt *automa.Report) {
+			notify.As().StepCompletion(ctx, stp, rpt, "Block node pod recorded")
+		})
+}
+
+func restartBlockNodeIfNotRolled(inputs models.BlockNodeInputs, provider CapsuleKubeProvider, pods *blockNodePods, restart func(context.Context) error) automa.Builder {
+	return automa.NewStepBuilder().WithId(RestartBlockNodeIfNotRolledStepId).
+		WithExecute(func(ctx context.Context, stp automa.Step) *automa.Report {
+			if pods.recorded && blockNodePodRolled(ctx, provider, inputs, pods.uids) {
+				notify.As().StepDetail(ctx, stp, "Block node pod already restarted by the configuration change")
+				return automa.StepSuccessReport(stp.Id(), automa.WithMetadata(map[string]string{"restarted": "false"}))
+			}
+			if err := restart(ctx); err != nil {
+				return automa.StepFailureReport(stp.Id(), automa.WithError(errx.Decorate(
+					errorx.IllegalState.Wrap(err, "failed to restart the block node pod"),
+					reasons.PreconditionNotMet,
+					fmt.Sprintf("Check the pod: kubectl -n %s get pods -l app.kubernetes.io/instance=%s", inputs.Namespace, blockNodeCapsuleName(inputs)),
+					fmt.Sprintf("Scale it back up if it stayed down: kubectl -n %s scale statefulset %s --replicas=1", inputs.Namespace, inputs.Release+blocknode.ResourceNameSuffix))))
+			}
+			return automa.StepSuccessReport(stp.Id(), automa.WithMetadata(map[string]string{"restarted": "true"}))
+		}).
+		WithPrepare(func(ctx context.Context, stp automa.Step) (context.Context, error) {
+			notify.As().StepStart(ctx, stp, "Restarting Block Node pod")
+			return ctx, nil
+		}).
+		WithOnFailure(func(ctx context.Context, stp automa.Step, rpt *automa.Report) {
+			notify.As().StepFailure(ctx, stp, rpt, "Failed to restart Block Node pod")
+		}).
+		WithOnCompletion(func(ctx context.Context, stp automa.Step, rpt *automa.Report) {
+			notify.As().StepCompletion(ctx, stp, rpt, "Block Node pod restarted")
+		})
+}
+
+// blockNodePodRolled reports whether every current pod is new; an unreadable or empty list counts as not rolled.
+func blockNodePodRolled(ctx context.Context, provider CapsuleKubeProvider, inputs models.BlockNodeInputs, before map[string]bool) bool {
+	kc, err := provider(ctx)
+	if err != nil {
+		return false
+	}
+	after, err := blockNodePodUIDs(ctx, kc, inputs)
+	if err != nil || len(after) == 0 {
+		return false
+	}
+	for uid := range after {
+		if before[uid] {
+			return false
+		}
+	}
+	return true
+}
+
 // blockNodeServiceShape is the Service signature recorded before an upgrade.
 type blockNodeServiceShape struct {
 	before   string
@@ -836,7 +974,7 @@ func healCiliumOnServiceShapeChange(inputs models.BlockNodeInputs, provider Caps
 				Str("after", after).
 				Msg("Block node Service shape changed; restarting Cilium to rebuild eBPF LoadBalancer entries")
 
-			if err := restartCiliumDaemonSet(ctx); err != nil {
+			if err := restartCiliumDaemonSet(ctx, kc); err != nil {
 				return automa.StepFailureReport(stp.Id(), automa.WithError(errx.Decorate(
 					errorx.IllegalState.Wrap(err, "failed to restart Cilium after a block node Service shape change"),
 					reasons.PreconditionNotMet,
@@ -874,11 +1012,7 @@ func blockNodeServiceSignature(ctx context.Context, kc CapsuleKubeClient, inputs
 }
 
 // restartCiliumDaemonSet rolls the DaemonSet and waits for the rollout.
-func restartCiliumDaemonSet(ctx context.Context) error {
-	kc, err := kube.NewClient()
-	if err != nil {
-		return err
-	}
+func restartCiliumDaemonSet(ctx context.Context, kc CapsuleKubeClient) error {
 	if err := kc.RolloutRestart(ctx, kube.KindDaemonSet, ciliumNamespace, ciliumDaemonSet); err != nil {
 		return err
 	}
