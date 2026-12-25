@@ -10,8 +10,8 @@
 //     is the node's long-lived network identity (roster gossip_ca_certificate).
 //     The EC agreement key is auto-derived by the platform at boot, so it is not
 //     generated here.
-//   - gRPC TLS key: self-signed X.509, CN=localhost. HAProxy terminates client
-//     TLS with its own cert and re-encrypts to the node with `ssl verify none`,
+//   - gRPC TLS key: self-signed X.509, CN=localhost. The Envoy proxy terminates
+//     client TLS with its own cert and re-encrypts to the node with no validation,
 //     so this cert is never hostname/CA-validated — only its SHA-384 hash
 //     (grpc_certificate_hash) is published to the roster.
 //
