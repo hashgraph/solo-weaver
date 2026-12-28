@@ -5,9 +5,6 @@ package main
 import (
 	"fmt"
 	"slices"
-	"strings"
-
-	"github.com/joomcode/errorx"
 
 	"github.com/hashgraph/solo-weaver/internal/bll/clusterupgrade"
 	"github.com/hashgraph/solo-weaver/pkg/semver"
@@ -207,14 +204,10 @@ func sortedKeys[V any](m map[string]V) []string {
 func minorsOf(versions []string) ([]string, error) {
 	var minors []string
 	for _, v := range versions {
-		if _, err := semver.NewSemver(v); err != nil {
-			return nil, errorx.IllegalFormat.Wrap(err, "version %q", v)
+		minor, err := minorOf(v)
+		if err != nil {
+			return nil, err
 		}
-		parts := strings.SplitN(v, ".", 3)
-		if len(parts) < 2 {
-			return nil, errorx.IllegalFormat.New("version %q has no minor", v)
-		}
-		minor := parts[0] + "." + parts[1]
 		if !slices.Contains(minors, minor) {
 			minors = append(minors, minor)
 		}

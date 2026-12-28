@@ -6,10 +6,12 @@ The file format and the rules the loader checks are in
 
 ## Adding and dropping versions
 
-- **A new Kubernetes minor:** add `host-k8s-<minor>.yaml` with its `kubernetes:`
-  entry (see [Finding a minor's chart minimums](#finding-a-minors-chart-minimums)),
-  and check each Cilium version's range. To make it the default for new installs,
-  also update `defaults.yaml`.
+- **A new Kubernetes minor or patch:** run `task bump:kubernetes -- <minor>` (see
+  [Bumping Kubernetes](#bumping-kubernetes)). By hand: add `host-k8s-<minor>.yaml`
+  with its `kubernetes:` entry (see
+  [Finding a minor's chart minimums](#finding-a-minors-chart-minimums)), and check
+  each Cilium version's range. To make it the default for new installs, also update
+  `defaults.yaml`.
 - **A new version of any other component:** add it under the component's
   `versions:`. A new version does not change the default.
 - **Host checksums:** write the new block with empty checksums and run
@@ -20,6 +22,44 @@ The file format and the rules the loader checks are in
   binaries against the catalog, so drop a version only once no supported host
   runs it. `pkg/software/catalog_history_test.go` lists the versions that must
   stay.
+
+## Bumping Kubernetes
+
+Run from the repository root, with the minor:
+
+```bash
+task bump:kubernetes -- 1.37
+```
+
+It needs the network. For that minor it:
+
+1. Reads the latest Kubernetes patch from `https://dl.k8s.io/release/stable-<minor>.txt`
+   and the latest cri-o patch from `https://storage.googleapis.com/cri-o/latest-<minor>.txt`.
+   A pre-release, a patch older than the catalog's, or a missing file stops it before it
+   writes anything.
+2. For a minor in the catalog, adds a block for each of `cri-o`, `kubelet`, `kubeadm`
+   and `kubectl` whose upstream patch is newer, copied from its newest block. Older
+   patches stay. For the minor after the highest one, writes `host-k8s-<minor>.yaml`
+   from the previous minor's file, with one block per component and the previous
+   minor's `charts:` minimums. Any other minor is refused, because the upgrade ladder
+   cannot skip a minor.
+3. Fills every empty checksum in the minor's file with `task host-checksums`.
+4. Runs the chart checks on the minor, and suggests chart minimums from the results.
+5. Moves each host default that is on this minor to the minor's newest patch, once every
+   checksum is filled and the chart checks pass. The upgrade planner needs the default
+   Kubernetes version to be the newest patch of its minor, so until then the report lists
+   that as a problem and says what to fix before a re-run moves the defaults. A new minor
+   leaves `defaults.yaml` alone. Then it runs the checks of `task catalog:check`.
+6. Prints a report: what changed, the chart results, the problems, and the steps left
+   for a person. It also lists the other catalog minors that have a newer patch upstream.
+
+It exits non-zero when the report lists a problem, such as no Cilium version that
+supports both the previous and the new minor. The files it wrote stay. Fix the problem
+and run it again: a re-run with nothing new changes nothing, and fills any checksum a
+stopped run left empty.
+
+It does not write chart minimums, the defaults for a new minor, or a Cilium version,
+and it does not read release notes. The report lists these steps with exact versions.
 
 ## Checking the catalog
 
@@ -83,6 +123,9 @@ Alloy's values or the tool changes. A swagger.json download is tried up to
 three times on a network error, a 429 or a 5xx.
 
 ## Finding a minor's chart minimums
+
+`task bump:kubernetes` runs steps 1 and 2 below on the new minor and suggests the
+minimums. Steps 3 and 4 stay with a person.
 
 Check every chart in `cluster.yaml` against the new minor. Cilium, in
 `cilium.yaml`, is not checked this way: each version's `kubernetes` range already

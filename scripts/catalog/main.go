@@ -5,6 +5,7 @@
 //
 //	task catalog:check            # offline checks
 //	task catalog:check -- -charts # also pull and render every chart
+//	task bump:kubernetes -- 1.37  # add a minor, or the latest patch of one
 //
 // It reads the files on disk, not the catalog embedded at build time, so it
 // sees an edited file without a rebuild.
@@ -24,7 +25,7 @@ import (
 
 const catalogDir = "pkg/software/catalog"
 
-const usage = "usage: catalog check [-dir DIR] [-charts]"
+const usage = "usage: catalog check [-dir DIR] [-charts] | catalog bump kubernetes MINOR"
 
 func main() {
 	if err := run(os.Args[1:], os.Stdout, networkChartSource); err != nil {
@@ -78,6 +79,8 @@ func run(args []string, out io.Writer, openCharts sourceFactory) error {
 		}
 		defer cleanup()
 		return runCheck(*dir, &src, out)
+	case "bump":
+		return runBump(args[1:], out, networkBumpDeps(openCharts))
 	default:
 		return errorx.IllegalArgument.New("unknown subcommand %q; %s", args[0], usage)
 	}
