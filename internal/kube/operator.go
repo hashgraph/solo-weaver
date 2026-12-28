@@ -31,7 +31,6 @@ const (
 	KindOrbit            ResourceKind = "Orbit"
 	KindConsensusCapsule ResourceKind = "ConsensusCapsule"
 	KindNetworkGenesis   ResourceKind = "NetworkGenesis"
-	KindHAProxyCapsule   ResourceKind = "HAProxyCapsule"
 	KindEnvoyProxy       ResourceKind = "EnvoyProxy"
 	KindHelmCapsule      ResourceKind = "HelmCapsule"
 )
@@ -45,9 +44,6 @@ func init() {
 	})
 	RegisterKind(KindNetworkGenesis, schema.GroupVersionResource{
 		Group: SoloOperatorGroup, Version: SoloOperatorVersion, Resource: "networkgeneses",
-	})
-	RegisterKind(KindHAProxyCapsule, schema.GroupVersionResource{
-		Group: SoloOperatorGroup, Version: SoloOperatorVersion, Resource: "haproxycapsules",
 	})
 	RegisterKind(KindEnvoyProxy, schema.GroupVersionResource{
 		Group: SoloOperatorGroup, Version: SoloOperatorVersion, Resource: "envoyproxies",

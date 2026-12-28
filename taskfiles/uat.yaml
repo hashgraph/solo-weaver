@@ -727,7 +727,6 @@ tasks:
         for CRD in \
           consensuscapsules.operator.solo.hiero.org \
           envoyproxies.operator.solo.hiero.org \
-          haproxycapsules.operator.solo.hiero.org \
           helmcapsules.operator.solo.hiero.org \
           orbits.operator.solo.hiero.org; do
           kubectl get crd "$CRD" > /dev/null 2>&1 || { echo "FAIL: CRD $CRD not found"; exit 1; }
