@@ -5,6 +5,7 @@ package helm
 import (
 	"testing"
 
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"helm.sh/helm/v3/pkg/action"
 )
@@ -63,4 +64,17 @@ func TestApplyReuseValues(t *testing.T) {
 				"client.ReuseValues must never be set — it discards the new chart's values.yaml defaults (see #633)")
 		})
 	}
+}
+
+func TestWithKubeconfig(t *testing.T) {
+	t.Setenv("KUBECONFIG", "/from/env")
+
+	m, err := NewManager(WithKubeconfig("/from/option"))
+	require.NoError(t, err)
+	assert.Equal(t, "/from/option", m.(*helmManager).WithNamespace("ns").KubeConfig)
+
+	m, err = NewManager()
+	require.NoError(t, err)
+	// Empty lets client-go's loading rules read $KUBECONFIG, as before.
+	assert.Empty(t, m.(*helmManager).WithNamespace("ns").KubeConfig)
 }

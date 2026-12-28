@@ -73,14 +73,67 @@ The output adds a `note:` line for each chart the check covers only in part:
 - `alloy` is rendered with its version's values only, because an upgrade keeps
   the values the release was installed with, which are not saved anywhere.
 
-Rendering does not catch what only the API server rejects, such as a CRD whose
-validation fails on a newer minor: a real-cluster install still has to. A
-private OCI chart needs `task registry:login:ghcr` first.
+Rendering does not catch what only a real cluster shows: an object the API
+server rejects, or pods that never become ready.
+[Installing on kind](#installing-on-kind) does. A private OCI chart needs
+`task registry:login:ghcr` first.
 
 PR Checks runs `task catalog:check -- -charts` when `pkg/software/`, `pkg/helm/`,
 the upgrade planner, the workflow steps (which hold the charts hop's values),
 Alloy's values or the tool changes. A swagger.json download is tried up to
 three times on a network error, a 429 or a 5xx.
+
+## Installing on kind
+
+`task catalog:kind` installs the charts on a real API server, one Kubernetes
+minor at a time:
+
+```bash
+task catalog:kind:install          # the kind version the tool pins
+task catalog:kind -- -minor 1.36
+```
+
+It needs Docker and the network, and takes about 15 minutes. It builds a kind
+node image at the minor's newest catalog `kubelet`, then:
+
+- **Cilium.** For each Cilium version that allows the minor, a new cluster
+  with kind's CNI and kube-proxy off, as on a weaver host. It installs the
+  version with the values in `internal/templates/files/cilium/cilium-config.yaml`
+  and upgrades it the way `kube cluster upgrade` does: an older patch to the
+  newest patch of its minor, and a minor's newest patch to the next minor's
+  newest patch. The last cluster keeps the newest Cilium for the other charts.
+  Hosts install Cilium with `cilium-cli`; this uses the Helm SDK with the same
+  chart and values, plus the `operator.replicas=1` that `cilium-cli` adds.
+- **Every other chart with a values recipe.** Each allowed version on a fresh
+  install, and an upgrade from each allowed version to each higher one, with
+  the values a charts hop gives it. CRD charts go first and keep their newest
+  version. After each case it uninstalls the chart and deletes the CRDs and
+  namespaces the chart left behind.
+
+An install or upgrade passes when Helm's wait passes, the node is Ready, and
+every pod in the chart's namespace is ready. Helm's wait alone counts a
+DaemonSet as ready with no pod running on a one-node cluster.
+
+The allowed versions are the ones `-charts` checks on the minor. Charts with no
+values recipe are skipped with a `note:` line. A failed install or upgrade
+prints the chart's pods that are not ready, its warning events and the last
+log lines of any restarted container; the other charts still run, and the task
+fails at the end. A Cilium failure stops the minor.
+
+Each cluster is deleted when the task ends; `-keep` keeps the last one. kind
+writes its kubeconfig to a temp dir, so `~/.kube/config` is not changed. A
+re-run deletes a cluster left by a stopped run and reuses the node image.
+Cluster names start with `-cluster-prefix` (default `catalog`); CI adds its run
+ID, so two runs on one Docker host never share a cluster. kind needs a release
+that supports the minor: if it cannot build the image, raise `kindVersion` in
+`scripts/catalog/kind.go`.
+
+PR Checks runs it for every catalog minor, one job each, when
+`pkg/software/catalog/`, the kind code in `scripts/catalog/` (which holds the
+kind version), the Cilium values or the workflow changes.
+`task catalog:kind:matrix` prints the minors. A change to a charts hop's values
+recipe, or to the rest of `scripts/catalog/`, does not start it; run the task
+by hand for one.
 
 ## Finding a minor's chart minimums
 
@@ -94,9 +147,12 @@ records its support.
 2. **Removed APIs.** Render each catalog version for the new minor with
    `helm template <chart> --version <version> --kube-version <minor>.0`. Check the
    rendered `apiVersion`s against the APIs that minor removes.
-3. **A real cluster.** Install and upgrade each catalog version on a cluster of
-   the new minor. Some breaks show only there: MetalLB 0.15 renders cleanly, but
-   its CRDs fail validation on the 1.36 API server.
+3. **A real cluster.** `task catalog:kind -- -minor <minor>` installs and
+   upgrades each version on kind (see [Installing on kind](#installing-on-kind));
+   PR Checks runs it too. It installs charts only, so an object a chart's CRD
+   rejects still needs a person to check. MetalLB 0.15, for example, installs on
+   1.36, but 1.36 rejects its BGPPeer and FRRConfiguration objects: their ASN
+   maximum is not an int32.
 4. **Upgrade notes.** For any newer version you add, read its upgrade notes for
    new defaults our values must override. MetalLB 0.16, for example, deploys
    frr-k8s unless `frrk8s.enabled=false`.

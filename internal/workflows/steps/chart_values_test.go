@@ -54,3 +54,9 @@ func TestChartReusesReleaseValues(t *testing.T) {
 	assert.False(t, ChartReusesReleaseValues("metallb"))
 	assert.False(t, ChartReusesReleaseValues("teleport-cluster-agent"))
 }
+
+func TestIsCRDChart(t *testing.T) {
+	assert.True(t, IsCRDChart("prometheus-operator-crds"))
+	assert.False(t, IsCRDChart("node-exporter"))
+	assert.False(t, IsCRDChart(""))
+}

@@ -3,6 +3,8 @@
 package steps
 
 import (
+	"slices"
+
 	"github.com/joomcode/errorx"
 	"helm.sh/helm/v3/pkg/cli/values"
 )
@@ -30,4 +32,10 @@ func ChartValues(chart, version string) (*values.Options, bool, error) {
 // chart's release was installed with, so ChartValues is only part of them.
 func ChartReusesReleaseValues(chart string) bool {
 	return chartRecipes[chart].reuse
+}
+
+// IsCRDChart reports whether chart holds CRDs that other charts use, so it
+// must be installed or upgraded before them.
+func IsCRDChart(chart string) bool {
+	return slices.Contains(crdCharts, chart)
 }

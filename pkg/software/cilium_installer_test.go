@@ -104,3 +104,28 @@ func TestCiliumCatalog_InstalledCLIStillVerifiesAfterDefaultChange(t *testing.T)
 	require.Error(t, err, "a 0.18.7 binary recorded as 0.20.1 is an integrity failure")
 	assert.True(t, errorx.IsOfType(err, ChecksumError), "expected ChecksumError, got %v", err)
 }
+
+func TestRenderCiliumConfig(t *testing.T) {
+	data := struct {
+		SandboxDir string
+		MachineIP  string
+	}{SandboxDir: "/opt/weaver", MachineIP: "10.0.0.1"}
+	want, err := templates.Render(ciliumTemplateFile, data)
+	require.NoError(t, err)
+
+	got, err := RenderCiliumConfig(data.MachineIP, data.SandboxDir)
+	require.NoError(t, err)
+	assert.Equal(t, want, got)
+
+	got, err = RenderCiliumConfig("kind-control-plane", "")
+	require.NoError(t, err)
+	assert.Contains(t, got, "k8sServiceHost: kind-control-plane")
+	assert.Contains(t, got, "binPath: /opt/cni/bin")
+	assert.Contains(t, got, "confPath: /etc/cni/net.d")
+}
+
+func TestRenderCiliumConfig_RejectsEmptyMachineIP(t *testing.T) {
+	_, err := RenderCiliumConfig("", "")
+	require.Error(t, err)
+	assert.True(t, errorx.IsOfType(err, errorx.IllegalArgument), err)
+}
