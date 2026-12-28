@@ -19,6 +19,10 @@ The semantics of `checksum:` depend on the chart `type:`:
 
 ## Updating an existing chart version
 
+Run `task bump:chart -- <chart> <version>`, or `task bump:cilium -- <version>`
+for Cilium. Each adds the version with its checksum and runs the checks. See
+[catalog-updates.md](catalog-updates.md). By hand:
+
 1. Add the new entry under the chart's `versions:` in `cluster.yaml` if it
    is not yet present, and bump the chart's default in
    `pkg/software/catalog/defaults.yaml`.
@@ -49,6 +53,13 @@ It does the following:
 
 Source lives in `scripts/chart-checksums/main.go`. Requires `helm` on
 PATH.
+
+To get the digest of one version, which need not be in the catalog yet, pass
+the chart and the version. Only the digest goes to stdout:
+
+```bash
+go run ./scripts/chart-checksums -name metallb -version 0.16.2
+```
 
 Copy the values into `pkg/software/catalog/cluster.yaml` under the
 matching `versions:` entry, or run `go run ./scripts/chart-checksums -write`

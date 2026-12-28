@@ -16,6 +16,10 @@
 //
 //	task chart-checksums
 //
+// With -name and -version it prints only the digest of that one chart version,
+// which need not be in the catalog yet; task bump:chart and task bump:cilium
+// use this to get a digest before they write the version.
+//
 // Requires `helm` on PATH.
 package main
 
@@ -23,6 +27,7 @@ import (
 	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -50,10 +55,48 @@ func main() {
 	}
 }
 
-func run() error {
-	write := flag.Bool("write", false,
+type options struct {
+	write         bool
+	name, version string
+}
+
+// strictVersionRE is MAJOR.MINOR.PATCH, the only form catalog chart versions use.
+var strictVersionRE = regexp.MustCompile(`^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$`)
+
+func parseFlags(args []string) (options, error) {
+	var o options
+	flags := flag.NewFlagSet("chart-checksums", flag.ContinueOnError)
+	flags.BoolVar(&o.write, "write", false,
 		"rewrite the checksum values in "+catalogDir+" in place (default: print only)")
-	flag.Parse()
+	flags.StringVar(&o.name, "name", "", "print only the digest of this catalog chart at -version")
+	flags.StringVar(&o.version, "version", "", "the version for -name; it need not be in the catalog")
+	if err := flags.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return options{}, err
+		}
+		return options{}, errorx.IllegalArgument.Wrap(err, "parse flags")
+	}
+	switch {
+	case flags.NArg() > 0:
+		return options{}, errorx.IllegalArgument.New("unexpected arguments %q", flags.Args())
+	case (o.name == "") != (o.version == ""):
+		return options{}, errorx.IllegalArgument.New("-name and -version go together")
+	case o.name != "" && o.write:
+		return options{}, errorx.IllegalArgument.New("-write rewrites every version; it does not take -name")
+	case o.version != "" && !strictVersionRE.MatchString(o.version):
+		return options{}, errorx.IllegalArgument.New("-version %q is not MAJOR.MINOR.PATCH", o.version)
+	}
+	return o, nil
+}
+
+func run() error {
+	o, err := parseFlags(os.Args[1:])
+	if errors.Is(err, flag.ErrHelp) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
 
 	if _, err := exec.LookPath("helm"); err != nil {
 		return fmt.Errorf("'helm' is required on PATH: %w", err)
@@ -73,6 +116,10 @@ func run() error {
 	h, err := newHelmRunner(workdir)
 	if err != nil {
 		return err
+	}
+
+	if o.name != "" {
+		return printDigest(h, catalog, o.name, o.version, os.Stdout)
 	}
 
 	if err := h.configureClassicRepos(catalog.Cluster); err != nil {
@@ -119,7 +166,7 @@ func run() error {
 		}
 	}
 
-	if *write {
+	if o.write {
 		files, err := filepath.Glob(filepath.Join(catalogDir, "*.yaml"))
 		if err != nil {
 			return errorx.ExternalError.Wrap(err, "list %s", catalogDir)
@@ -136,6 +183,32 @@ func run() error {
 	}
 
 	return nil
+}
+
+// printDigest writes only the digest of one version of a catalog chart to out,
+// so a caller can read it; helm's progress goes to stderr.
+func printDigest(h *helmRunner, catalog *software.InfrastructureCatalog, name, version string, out io.Writer) error {
+	chart, err := catalog.GetClusterComponent(name)
+	if err != nil {
+		return errorx.IllegalArgument.Wrap(err, "chart %q", name)
+	}
+	var digest string
+	switch chart.Type {
+	case software.ChartTypeClassic:
+		if err := h.configureClassicRepos([]software.ChartMetadata{*chart}); err != nil {
+			return err
+		}
+		digest, err = h.classicDigest(chart.Chart, version)
+	case software.ChartTypeOCI:
+		digest, err = h.ociDigest(chart.Chart, version)
+	default:
+		return errorx.IllegalState.New("chart %s has type %q", name, chart.Type)
+	}
+	if err != nil {
+		return errorx.ExternalError.Wrap(err, "%s %s %s", chart.Type, name, version)
+	}
+	_, err = fmt.Fprintln(out, digest)
+	return err
 }
 
 // Version-key lines under a chart's `versions:` map always start with a digit
