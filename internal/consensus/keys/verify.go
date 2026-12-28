@@ -150,10 +150,7 @@ func VerifyCluster(ctx context.Context, client SecretClient, namespace string, n
 	}
 	if sel.Admin {
 		if data := load(KeyTypeAdmin); data != nil {
-			// The admin secret holds raw key bytes; verify works on the hex form.
-			if raw := data[FileAdminPublic]; len(raw) > 0 {
-				m.adminPub = []byte(hex.EncodeToString(raw))
-			}
+			m.adminPub = data[FileAdminPublic]
 		}
 	}
 

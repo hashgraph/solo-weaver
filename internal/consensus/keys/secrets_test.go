@@ -218,9 +218,9 @@ func TestImport_SuffixReplacesDate(t *testing.T) {
 	require.Error(t, err)
 }
 
-// The operator hex-encodes the admin secret value itself, so the secret must hold
-// the raw key bytes, not the hex text from admin.pub.
-func TestImport_AdminSecretHoldsRawBytes(t *testing.T) {
+// The operator reads the admin secret as hex text, so the secret holds the text
+// from admin.pub without surrounding whitespace.
+func TestImport_AdminSecretHoldsHexText(t *testing.T) {
 	dir := writeGeneratedFolder(t)
 	client := newFakeSecretClient()
 	_, err := Import(context.Background(), client, ImportOptions{Namespace: "ns", NodeId: 0, FromDir: dir, Selectors: Selectors{Admin: true}})
@@ -228,12 +228,63 @@ func TestImport_AdminSecretHoldsRawBytes(t *testing.T) {
 
 	file, err := os.ReadFile(filepath.Join(dir, FileAdminPublic))
 	require.NoError(t, err)
-	want, err := hex.DecodeString(strings.TrimSpace(string(file)))
-	require.NoError(t, err)
 
 	admin, _, _ := client.GetSecretData(context.Background(), "ns", client.onlySecret(t, "ns", "node0-admin-pubkey-"))
-	assert.Equal(t, want, admin[FileAdminPublic])
-	assert.Len(t, admin[FileAdminPublic], 32)
+	assert.Equal(t, strings.TrimSpace(string(file)), string(admin[FileAdminPublic]))
+	assert.Len(t, admin[FileAdminPublic], 64)
+}
+
+// The fingerprint is of the decoded key, so the name does not depend on the secret's
+// format. The expected value is fixed: a change would orphan secrets in live clusters.
+func TestImport_AdminSecretNameIsOfTheDecodedKey(t *testing.T) {
+	dir := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(dir, FileAdminPublic), []byte(strings.Repeat("ab", 32)+"\n"), 0o644))
+	client := newFakeSecretClient()
+	res, err := Import(context.Background(), client, ImportOptions{Namespace: "ns", NodeId: 0, FromDir: dir, Selectors: Selectors{Admin: true}})
+	require.NoError(t, err)
+	assert.Equal(t, []string{"node0-admin-pubkey-4c946c88"}, res.Applied)
+}
+
+// A secret from an earlier release holds raw bytes under the same name. Import
+// refuses it by default and replaces it with --overwrite, after which it resolves.
+// A secret imported with a suffix needs the same suffix again.
+func TestImport_ReplacesRawBytesAdminSecret(t *testing.T) {
+	for _, suffix := range []string{"", "v0.75.6"} {
+		t.Run("suffix="+suffix, func(t *testing.T) {
+			ctx := context.Background()
+			dir := writeGeneratedFolder(t)
+			client := newFakeSecretClient()
+			opts := ImportOptions{Namespace: "ns", NodeId: 0, FromDir: dir, Selectors: Selectors{Admin: true}, Suffix: suffix}
+			_, err := Import(ctx, client, opts)
+			require.NoError(t, err)
+			name := client.onlySecret(t, "ns", "node0-admin-pubkey-")
+			storeRawAdminSecret(t, client, name)
+
+			_, err = ResolveSecret(ctx, client, "ns", 0, KeyTypeAdmin, ResolveOptions{})
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), "consensus keys import --admin --overwrite")
+			assert.Contains(t, err.Error(), "--secret-suffix")
+
+			_, err = Import(ctx, client, opts)
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), "--overwrite")
+
+			opts.Overwrite = true
+			res, err := Import(ctx, client, opts)
+			require.NoError(t, err)
+			assert.Equal(t, []string{name}, res.Applied)
+			_, err = ResolveSecret(ctx, client, "ns", 0, KeyTypeAdmin, ResolveOptions{})
+			require.NoError(t, err)
+		})
+	}
+}
+
+// storeRawAdminSecret rewrites an admin secret to the raw-bytes format of earlier releases.
+func storeRawAdminSecret(t *testing.T, client *fakeSecretClient, name string) {
+	t.Helper()
+	raw, err := hex.DecodeString(string(client.store["ns/"+name][FileAdminPublic]))
+	require.NoError(t, err)
+	client.store["ns/"+name] = map[string][]byte{FileAdminPublic: raw}
 }
 
 func TestImport_RejectsBadAdminPublicKey(t *testing.T) {
@@ -278,13 +329,18 @@ func TestExport_AdminRoundTripsToHexFile(t *testing.T) {
 	assert.Equal(t, string(orig), string(got))
 }
 
-func TestExport_RejectsHexTextAdminSecret(t *testing.T) {
+func TestExport_RejectsRawBytesAdminSecret(t *testing.T) {
+	dir := writeGeneratedFolder(t)
 	client := newFakeSecretClient()
-	require.NoError(t, client.ApplySecret(context.Background(), "ns", "node0-admin-pubkey-abcd1234",
-		map[string][]byte{FileAdminPublic: []byte(strings.Repeat("ab", 32))},
-		map[string]string{LabelNode: "node0", LabelKeyType: "admin"}, nil))
-	_, err := Export(context.Background(), client, ExportOptions{Namespace: "ns", NodeId: 0, OutDir: t.TempDir(), Selectors: Selectors{Admin: true}})
+	_, err := Import(context.Background(), client, ImportOptions{Namespace: "ns", NodeId: 0, FromDir: dir, Selectors: Selectors{Admin: true}})
+	require.NoError(t, err)
+	storeRawAdminSecret(t, client, client.onlySecret(t, "ns", "node0-admin-pubkey-"))
+
+	out := t.TempDir()
+	_, err = Export(context.Background(), client, ExportOptions{Namespace: "ns", NodeId: 0, OutDir: out, Selectors: Selectors{Admin: true}})
 	require.Error(t, err)
+	assert.Contains(t, err.Error(), "raw key bytes")
+	assert.NoFileExists(t, filepath.Join(out, FileAdminPublic))
 }
 
 // Different key material gets a different name, so a rotation never overwrites an

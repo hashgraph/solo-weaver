@@ -54,7 +54,7 @@ func TestInitCmd_ImportsSuppliedAdminPublicKey(t *testing.T) {
 	assert.NotContains(t, out, "No admin public key was imported")
 	for k, admin := range fake.store {
 		if strings.HasPrefix(k, "orbit-1/node0-admin-pubkey-") {
-			assert.Equal(t, []byte(pub), admin[cnkeys.FileAdminPublic])
+			assert.Equal(t, hex.EncodeToString(pub), string(admin[cnkeys.FileAdminPublic]))
 		}
 	}
 }

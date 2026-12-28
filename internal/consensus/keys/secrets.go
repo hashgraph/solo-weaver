@@ -100,14 +100,15 @@ func Import(ctx context.Context, client SecretClient, opts ImportOptions) (*Impo
 		sel = Selectors{Gossip: true, Grpc: true, Admin: err == nil}
 	}
 	// Check admin.pub before any secret is written, so a bad key changes nothing.
-	// The operator reads the admin secret as raw key bytes, so decode the hex file.
-	var adminRaw []byte
+	// The operator reads the admin secret as hex text, so store the file's text.
+	var adminRaw, adminText []byte
 	if sel.Admin {
 		files, err := readFiles(opts.FromDir, FileAdminPublic)
 		if err != nil {
 			return nil, err
 		}
-		if adminRaw, err = AdminPublicToRaw(files[FileAdminPublic]); err != nil {
+		adminText = bytes.TrimSpace(files[FileAdminPublic])
+		if adminRaw, err = decodeAdminPublicHex(adminText); err != nil {
 			return nil, err
 		}
 	}
@@ -195,7 +196,7 @@ func Import(ctx context.Context, client SecretClient, opts ImportOptions) (*Impo
 		}
 	}
 	if sel.Admin {
-		if err := apply(adminGeneration(adminRaw), map[string][]byte{FileAdminPublic: adminRaw}); err != nil {
+		if err := apply(adminGeneration(adminRaw), map[string][]byte{FileAdminPublic: adminText}); err != nil {
 			return nil, err
 		}
 	}
@@ -291,10 +292,8 @@ func Export(ctx context.Context, client SecretClient, opts ExportOptions) (*Expo
 		for _, f := range files {
 			value := secret.Data[f.name]
 			if t.typ == KeyTypeAdmin {
-				// The secret holds raw key bytes; the folder file is hex text.
-				if value, err = AdminPublicToFile(value); err != nil {
-					return nil, err
-				}
+				// The secret has no trailing newline; the folder file does.
+				value = []byte(strings.TrimSpace(string(value)) + "\n")
 			}
 			changed, err := guarded(f.name, value, f.perm)
 			if err != nil {
@@ -345,10 +344,10 @@ func writeFileGuarded(dir, name string, payload []byte, perm os.FileMode, overwr
 	return true, nil
 }
 
-// AdminPublicToRaw converts the contents of an admin.pub file (hex text, with or
-// without a trailing newline) to the raw 32-byte Ed25519 key stored in the admin secret.
-func AdminPublicToRaw(fileContent []byte) ([]byte, error) {
-	raw, err := hex.DecodeString(strings.TrimSpace(string(fileContent)))
+// decodeAdminPublicHex decodes an Ed25519 admin public key from hex text, as held by
+// admin.pub and the admin secret. Surrounding whitespace is ignored.
+func decodeAdminPublicHex(text []byte) ([]byte, error) {
+	raw, err := hex.DecodeString(strings.TrimSpace(string(text)))
 	if err != nil {
 		return nil, errorx.IllegalArgument.Wrap(err, "admin public key is not valid hex")
 	}
@@ -356,15 +355,6 @@ func AdminPublicToRaw(fileContent []byte) ([]byte, error) {
 		return nil, err
 	}
 	return raw, nil
-}
-
-// AdminPublicToFile converts raw admin public key bytes (as stored in the admin
-// secret) to the admin.pub file format: lowercase hex plus a trailing newline.
-func AdminPublicToFile(raw []byte) ([]byte, error) {
-	if err := checkAdminPublicLen(len(raw)); err != nil {
-		return nil, errorx.Decorate(err, "admin public key secret is not raw key bytes")
-	}
-	return []byte(hex.EncodeToString(raw) + "\n"), nil
 }
 
 // checkAdminPublicLen accepts only Ed25519: the consensus node reads genesis admin

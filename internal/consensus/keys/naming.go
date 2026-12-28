@@ -4,6 +4,7 @@ package keys
 
 import (
 	"context"
+	"crypto/ed25519"
 	"crypto/sha512"
 	"encoding/hex"
 	"fmt"
@@ -164,9 +165,15 @@ func generationFromData(t KeyType, data map[string][]byte) (Generation, error) {
 	case KeyTypeGrpc:
 		return certGeneration(t, data[FileGrpcCert])
 	default:
-		raw := data[FileAdminPublic]
-		if err := checkAdminPublicLen(len(raw)); err != nil {
-			return Generation{}, errorx.Decorate(err, "admin public key secret is not raw key bytes")
+		value := data[FileAdminPublic]
+		raw, err := decodeAdminPublicHex(value)
+		if err != nil {
+			// Releases before the hex format stored the 32 key bytes themselves.
+			if len(value) == ed25519.PublicKeySize {
+				return Generation{}, errorx.IllegalState.New("admin public key secret holds raw key bytes, but the solo-operator reads hex text; " +
+					"re-import the key with `consensus keys import --admin --overwrite`, plus the same --secret-suffix if the secret was imported with one")
+			}
+			return Generation{}, errorx.Decorate(err, "admin public key secret is not hex text")
 		}
 		return adminGeneration(raw), nil
 	}

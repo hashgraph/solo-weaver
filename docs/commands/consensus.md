@@ -166,9 +166,25 @@ wallet, then save its **public** key as hex in `admin.pub` inside `--keys-dir`
 (32 bytes; Ed25519 only, see [The admin key at genesis](#the-admin-key-at-genesis)). Only that
 public key is imported; the private key never reaches the provisioner or the
 cluster. With no selector flag, the admin secret is created only when `admin.pub`
-exists; pass `--admin` to make it required. The admin secret holds the public key
-as **raw bytes**, which is what the solo-operator reads; `admin.pub` itself is hex
-text, so `import` decodes it and `export` writes it back as hex.
+exists; pass `--admin` to make it required. The admin secret holds the same hex
+text as `admin.pub`, without surrounding whitespace, which is what the solo-operator
+(v0.12.0 and later) reads. `export` writes that text back with a trailing newline.
+
+> **Note:** Earlier releases stored the admin key as raw bytes. With such a secret,
+> `consensus keys verify --from-cluster`, `keys export` and a first
+> `consensus node install` fail with `admin public key secret holds raw key bytes`.
+> Import the key again from the folder that holds `admin.pub`:
+>
+> ```bash
+> sudo solo-provisioner consensus keys import --experimental \
+>   --namespace my-orbit --node-id 0 --keys-dir ./node-keys --admin --overwrite
+> ```
+>
+> If the secret was imported with `--secret-suffix`, pass the same suffix again.
+> Without it, the command creates a second secret and leaves the old one in place.
+>
+> `--admin` limits the command to the admin secret. The secret is replaced under the
+> same name, and a running node does not restart.
 
 Re-importing identical material is idempotent. A secret of the same name whose
 content was edited by hand is refused unless `--overwrite` is passed.
