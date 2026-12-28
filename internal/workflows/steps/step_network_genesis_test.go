@@ -5,10 +5,13 @@ package steps
 import (
 	"context"
 	"fmt"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/automa-saga/automa"
+	"github.com/automa-saga/errx"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 )
@@ -258,4 +261,49 @@ func TestPropertyValue(t *testing.T) {
 			require.Equal(t, tc.want, got)
 		})
 	}
+}
+
+func listOf(objs ...*unstructured.Unstructured) *unstructured.UnstructuredList {
+	list := &unstructured.UnstructuredList{}
+	for _, o := range objs {
+		list.Items = append(list.Items, *o)
+	}
+	return list
+}
+
+// An unreconciled capsule is not ready, even with the Active phase of its old generation.
+func TestWaitConsensusNetworkReady_UnreconciledIsNotReady(t *testing.T) {
+	fake := &fakeCapsuleClient{listResult: listOf(genCapsule("orbit-consensus-0", 2, 1, "Active"))}
+	details := captureStepDetails(t)
+	rpt := runNetworkReady(t, fake, 20*time.Millisecond)
+	require.Equal(t, automa.StatusFailed, rpt.Status)
+	require.Contains(t, rpt.Error.Error(), "timed out")
+	require.NotEmpty(t, *details)
+	last := (*details)[len(*details)-1]
+	assert.Contains(t, last, "nodes ready 0/1")
+	assert.Contains(t, last, "orbit-consensus-0=not reconciled yet")
+	assert.NotContains(t, last, "Active")
+	assert.NotContains(t, last, "Pending")
+
+	hints, _ := errx.Hints(rpt.Error)
+	require.NotEmpty(t, hints)
+	assert.Contains(t, hints[0], "has not reconciled orbit-consensus-0")
+	assert.Contains(t, hints[0], "kubectl -n solo-operator logs deploy/solo-operator-controller-manager")
+}
+
+// A reconciled but slow node keeps the generic hints, with no operator-log hint.
+func TestWaitConsensusNetworkReady_PendingTimeoutHasNoOperatorHint(t *testing.T) {
+	fake := &fakeCapsuleClient{listResult: listOf(genCapsule("orbit-consensus-0", 1, 1, "Pending"))}
+	rpt := runNetworkReady(t, fake, 20*time.Millisecond)
+	require.Equal(t, automa.StatusFailed, rpt.Status)
+	hints, _ := errx.Hints(rpt.Error)
+	require.Len(t, hints, 4)
+	assert.Contains(t, hints[0], "Check node status")
+	assert.NotContains(t, strings.Join(hints, "\n"), "solo-operator logs")
+}
+
+func TestWaitConsensusNetworkReady_ReconciledGenerationCountsNormally(t *testing.T) {
+	fake := &fakeCapsuleClient{listResult: listOf(genCapsule("orbit-consensus-0", 2, 2, "Active"))}
+	rpt := runNetworkReady(t, fake, time.Second)
+	require.Equal(t, automa.StatusSuccess, rpt.Status, rpt.Error)
 }

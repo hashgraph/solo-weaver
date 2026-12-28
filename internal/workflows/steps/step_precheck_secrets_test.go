@@ -41,6 +41,10 @@ func (f *fakeSecretClient) ApplyTyped(context.Context, runtime.Object, ...kube.A
 	return nil
 }
 
+func (f *fakeSecretClient) GetResource(context.Context, string, string, string, string) (*unstructured.Unstructured, bool, error) {
+	return nil, false, nil
+}
+
 func (f *fakeSecretClient) List(context.Context, kube.ResourceKind, string, kube.WaitOptions) (*unstructured.UnstructuredList, error) {
 	return &unstructured.UnstructuredList{}, nil
 }

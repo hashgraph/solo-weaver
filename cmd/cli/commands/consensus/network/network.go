@@ -31,7 +31,7 @@ func init() {
 	_ = networkCmd.PersistentFlags().MarkHidden("orbit")
 	networkCmd.PersistentFlags().StringVar(&flagPkgDir, "deployment-package-dir", "", "Path to an extracted HIP-1494 deployment package; its genesis-network.json is applied as the pre-built genesis (omit to discover the roster from the cluster)")
 	networkCmd.PersistentFlags().StringVar(&flagGenesisFile, "genesis-file", "", "Path to a genesis-network.json to apply verbatim; overrides the deployment package's genesis-network.json when both are set")
-	networkCmd.PersistentFlags().DurationVar(&flagReadyTimeout, "ready-timeout", 5*time.Minute, "How long to wait for the operator to generate the genesis ConfigMap (0 disables the wait)")
+	networkCmd.PersistentFlags().DurationVar(&flagReadyTimeout, "ready-timeout", 5*time.Minute, "How long to wait for the operator to generate the genesis ConfigMap and for the nodes to become Active (0 disables the wait)")
 	networkCmd.AddCommand(genesisCmd)
 }
 

@@ -32,20 +32,6 @@ func uninstallInputs() models.UserInputs[models.ConsensusNodeInputs] {
 	}
 }
 
-// flattenStepIDs lists the leaf step IDs of a workflow, in order, descending into phases.
-func flattenStepIDs(t *testing.T, stp automa.Step) []string {
-	t.Helper()
-	wf, ok := stp.(automa.Workflow)
-	if !ok {
-		return []string{stp.Id()}
-	}
-	var ids []string
-	for _, s := range wf.Steps() {
-		ids = append(ids, flattenStepIDs(t, s)...)
-	}
-	return ids
-}
-
 func TestUninstall_PrepareEffectiveInputs_OrbitIsNamespace(t *testing.T) {
 	h := newMinimalUninstallHandler()
 
