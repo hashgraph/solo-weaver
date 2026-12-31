@@ -83,6 +83,29 @@ func ConsensusOrbitStateFromSpec(spec map[string]interface{}) ConsensusOrbitStat
 	return o
 }
 
+// LiveConsensusOrbit is a live Orbit's tracked fields and which of the bool and int ones it holds.
+type LiveConsensusOrbit struct {
+	ConsensusOrbitState
+	Set map[string]bool
+}
+
+// LiveConsensusOrbitFromSpec reads a live Orbit's spec. The CRD defaults every field of a
+// present section, so a present network or consensus section holds its false/0 values.
+func LiveConsensusOrbitFromSpec(spec map[string]interface{}) LiveConsensusOrbit {
+	_, hasNetwork := spec["network"].(map[string]interface{})
+	_, hasConsensus := spec["consensus"].(map[string]interface{})
+	_, hasDigest := spec["requireDigestOnDeploy"]
+	return LiveConsensusOrbit{
+		ConsensusOrbitState: ConsensusOrbitStateFromSpec(spec),
+		Set: map[string]bool{
+			"provisionerDaemonEnabled": hasConsensus,
+			"realmId":                  hasNetwork,
+			"shardId":                  hasNetwork,
+			"requireDigestOnDeploy":    hasDigest || hasConsensus,
+		},
+	}
+}
+
 func specInt(v interface{}) int { return int(specInt64(v)) }
 
 // specInt64 reads a JSON number that the dynamic client may decode as int64 or float64.
@@ -145,8 +168,8 @@ func (o ConsensusOrbitState) Diff(live ConsensusOrbitState) []OrbitFieldDiff {
 	return diffs
 }
 
-// Conflicts reports tracked fields where the live Orbit holds a different non-empty value; empty live fields are fillable.
-func (o ConsensusOrbitState) Conflicts(live ConsensusOrbitState) []OrbitFieldDiff {
+// Conflicts reports tracked fields where the live Orbit holds a different value; unset live fields are fillable.
+func (o ConsensusOrbitState) Conflicts(live LiveConsensusOrbit) []OrbitFieldDiff {
 	var diffs []OrbitFieldDiff
 	addStr := func(field, want, have string) {
 		if have != "" && have != want {
@@ -154,12 +177,12 @@ func (o ConsensusOrbitState) Conflicts(live ConsensusOrbitState) []OrbitFieldDif
 		}
 	}
 	addBool := func(field string, want, have bool) {
-		if have && want != have {
+		if live.Set[field] && want != have {
 			diffs = append(diffs, OrbitFieldDiff{Field: field, Want: strconv.FormatBool(want), Live: strconv.FormatBool(have)})
 		}
 	}
 	addInt := func(field string, want, have int) {
-		if have != 0 && want != have {
+		if live.Set[field] && want != have {
 			diffs = append(diffs, OrbitFieldDiff{Field: field, Want: strconv.Itoa(want), Live: strconv.Itoa(have)})
 		}
 	}

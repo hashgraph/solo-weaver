@@ -26,9 +26,9 @@ func TestDirectHelm_Install_GuardsAgainstOperatorManagedNode(t *testing.T) {
 	require.NoError(t, err)
 
 	assert.Equal(t, []string{
+		steps.PrecheckBlockNodeNotOperatorStepId,
 		"ensure-weaver-owner",
 		steps.CheckStorageMediaStepId,
-		steps.PrecheckBlockNodeNotOperatorStepId,
 		"block-node-network-setup",
 		steps.SetupBlockNodeStepId,
 	}, workflowStepIDs(t, wb), "no solo-operator prechecks and no capsule precheck")
