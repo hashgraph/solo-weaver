@@ -149,9 +149,8 @@ func (h *ReconfigureHandler) BuildWorkflow(
 		}
 	}
 
-	// Helm path: --no-scale-up must be the last word, as the branches it can reach all end in
-	// a helm upgrade, which re-asserts the chart's replica default. The operator path pins replicaCount in the values.
-	if !ins.OperatorManaged && ins.LeaveScaledDown {
+	// Last, as every branch above ends at 1 replica.
+	if ins.LeaveScaledDown {
 		stepList = append(stepList, steps.ScaleDownBlockNodeAfterUpgrade(ins))
 	}
 

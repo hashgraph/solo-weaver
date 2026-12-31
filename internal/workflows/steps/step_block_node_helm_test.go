@@ -54,6 +54,8 @@ func TestSetupBlockNode_OperatorManagedAppliesTheCapsule(t *testing.T) {
 		EnsureBlockNodeOrbitStepId,
 		CreateBlockNodeCapsuleStepId,
 		WaitForBlockNodeCapsuleReadyStepId,
+		ScaleUpBlockNodeStepId,
+		WaitForBlockNodeStepId,
 		VerifyBlockNodeReachableStepId,
 	}, ids)
 }

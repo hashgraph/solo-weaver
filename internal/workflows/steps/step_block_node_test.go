@@ -73,7 +73,7 @@ func TestSetupBlockNode_FreshInstall(t *testing.T) {
 	assert.Equal(t, SetupBlockNodeStepId, workflow.Id())
 
 	// Verify all substeps were executed successfully
-	require.Len(t, report.StepReports, 8, "Expected 8 substeps: ensure-hedera-owner, storage, namespace, PVs, ensure-orbit, create-capsule, wait-ready, verify-reachable")
+	require.Len(t, report.StepReports, 10, "Expected 10 substeps: ensure-hedera-owner, storage, namespace, PVs, ensure-orbit, create-capsule, wait-ready, scale-up, wait-for-pod, verify-reachable")
 
 	// Verify hedera owner step
 	hederaReport := report.StepReports[0]
@@ -114,9 +114,17 @@ func TestSetupBlockNode_FreshInstall(t *testing.T) {
 	require.Equal(t, WaitForBlockNodeCapsuleReadyStepId, waitReport.Id)
 	require.Equal(t, automa.StatusSuccess, waitReport.Status)
 
+	scaleUpReport := report.StepReports[7]
+	require.Equal(t, ScaleUpBlockNodeStepId, scaleUpReport.Id)
+	require.Equal(t, automa.StatusSuccess, scaleUpReport.Status)
+
+	podReport := report.StepReports[8]
+	require.Equal(t, WaitForBlockNodeStepId, podReport.Id)
+	require.Equal(t, automa.StatusSuccess, podReport.Status)
+
 	// Verify reachability probe step (no-ops when LoadBalancerEnabled is false,
 	// still reports success — see blocknode.Manager.VerifyExternalReachable).
-	verifyReport := report.StepReports[7]
+	verifyReport := report.StepReports[9]
 	require.Equal(t, VerifyBlockNodeReachableStepId, verifyReport.Id)
 	require.Equal(t, automa.StatusSuccess, verifyReport.Status)
 }
@@ -158,7 +166,7 @@ func TestSetupBlockNodeLocal_FreshInstall(t *testing.T) {
 	assert.Equal(t, SetupBlockNodeStepId, workflow.Id())
 
 	// Verify all substeps were executed successfully
-	require.Len(t, report.StepReports, 8, "Expected 8 substeps: ensure-hedera-owner, storage, namespace, PVs, ensure-orbit, create-capsule, wait-ready, verify-reachable")
+	require.Len(t, report.StepReports, 10, "Expected 10 substeps: ensure-hedera-owner, storage, namespace, PVs, ensure-orbit, create-capsule, wait-ready, scale-up, wait-for-pod, verify-reachable")
 
 	// Verify hedera owner step
 	hederaReport := report.StepReports[0]
@@ -199,9 +207,17 @@ func TestSetupBlockNodeLocal_FreshInstall(t *testing.T) {
 	require.Equal(t, WaitForBlockNodeCapsuleReadyStepId, waitReport.Id)
 	require.Equal(t, automa.StatusSuccess, waitReport.Status)
 
+	scaleUpReport := report.StepReports[7]
+	require.Equal(t, ScaleUpBlockNodeStepId, scaleUpReport.Id)
+	require.Equal(t, automa.StatusSuccess, scaleUpReport.Status)
+
+	podReport := report.StepReports[8]
+	require.Equal(t, WaitForBlockNodeStepId, podReport.Id)
+	require.Equal(t, automa.StatusSuccess, podReport.Status)
+
 	// Verify reachability probe step (no-ops when LoadBalancerEnabled is false,
 	// still reports success — see blocknode.Manager.VerifyExternalReachable).
-	verifyReport := report.StepReports[7]
+	verifyReport := report.StepReports[9]
 	require.Equal(t, VerifyBlockNodeReachableStepId, verifyReport.Id)
 	require.Equal(t, automa.StatusSuccess, verifyReport.Status)
 }
@@ -235,7 +251,7 @@ func TestSetupBlockNodeLocal_Idempotency(t *testing.T) {
 	assert.Equal(t, SetupBlockNodeStepId, workflow.Id())
 
 	// Verify all substeps still complete successfully
-	require.Len(t, report.StepReports, 8, "Expected 8 substeps: ensure-hedera-owner, storage, namespace, PVs, ensure-orbit, create-capsule, wait-ready, verify-reachable")
+	require.Len(t, report.StepReports, 10, "Expected 10 substeps: ensure-hedera-owner, storage, namespace, PVs, ensure-orbit, create-capsule, wait-ready, scale-up, wait-for-pod, verify-reachable")
 
 	// All steps should succeed (idempotent)
 	for _, stepReport := range report.StepReports {

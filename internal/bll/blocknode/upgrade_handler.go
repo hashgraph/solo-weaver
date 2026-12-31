@@ -150,9 +150,8 @@ func (h *UpgradeHandler) BuildWorkflow(
 
 	stepList = append(stepList, steps.UpgradeBlockNode(ins))
 
-	// Operator path: --no-scale-up pins replicaCount: 0 in the values, since an imperative scale-down would be reverted.
-	// Helm path: it must be the last word, as the helm upgrade above re-asserts the chart's replica default.
-	if !ins.OperatorManaged && ins.LeaveScaledDown {
+	// Last, as the upgrade above ends at 1 replica.
+	if ins.LeaveScaledDown {
 		stepList = append(stepList, steps.ScaleDownBlockNodeAfterUpgrade(ins))
 	}
 
