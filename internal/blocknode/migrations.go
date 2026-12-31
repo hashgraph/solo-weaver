@@ -28,6 +28,8 @@
 package blocknode
 
 import (
+	"context"
+
 	"github.com/automa-saga/automa"
 	"github.com/hashgraph/solo-weaver/internal/migration"
 	"github.com/joomcode/errorx"
@@ -38,13 +40,20 @@ import (
 // Returns nil when nothing applies (installed version empty or no applicable
 // migration). The caller runs this before patching the HelmCapsule to the target
 // version, so the new optional-storage volumes exist when the operator renders the
-// chart against them.
-func BuildStorageMigrationWorkflow(manager *Manager, profile, valuesFile string) (*automa.WorkflowBuilder, error) {
+// chart against them. cleanup deletes the PV/PVCs the workflow creates, for an upgrade that is rolled back.
+func BuildStorageMigrationWorkflow(manager *Manager, profile, valuesFile string) (wf *automa.WorkflowBuilder, cleanup func(context.Context), err error) {
 	plan, err := planStorageMigrations(manager, profile, valuesFile)
 	if err != nil || plan == nil {
-		return nil, err
+		return nil, nil, err
 	}
-	return plan.workflow, nil
+	cleanup = func(ctx context.Context) {
+		for _, m := range plan.migrations {
+			if sm, ok := m.(*StorageMigration); ok {
+				_ = sm.Rollback(ctx, plan.mctx)
+			}
+		}
+	}
+	return plan.workflow, cleanup, nil
 }
 
 // storageMigrationPlan is the applicable storage migrations and the workflow that runs them.
