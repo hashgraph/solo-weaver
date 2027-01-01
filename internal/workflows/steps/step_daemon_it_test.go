@@ -43,7 +43,7 @@ func cleanupDaemonService(t *testing.T, paths models.WeaverPaths) {
 	ctx := context.Background()
 	_ = osx.StopService(ctx, daemonServiceName)
 	_ = osx.DisableService(ctx, daemonServiceName)
-	removeDaemonServiceFiles(paths.DaemonServiceSandboxPath, paths.DaemonServiceSymlinkPath)
+	removeDaemonServiceFiles(paths.DaemonServiceSandboxPath, paths.DaemonServiceSymlinkPath, daemonUnitLink, daemonWantsLink)
 	_ = osx.DaemonReload(ctx)
 }
 
@@ -180,9 +180,15 @@ func Test_RemoveDaemonServiceStep_Integration(t *testing.T) {
 	assert.Equal(t, automa.StatusSuccess, report.Status)
 	assert.NoError(t, report.Error)
 
-	// Symlink gone
+	assert.Empty(t, report.Metadata[models.ReportMetaWarning])
+
+	// Symlink and the links enable created gone
 	_, errSymlink := os.Lstat(paths.DaemonServiceSymlinkPath)
 	assert.True(t, os.IsNotExist(errSymlink), "symlink should be removed")
+	for _, link := range []string{daemonUnitLink, daemonWantsLink} {
+		_, err := os.Lstat(link)
+		assert.True(t, os.IsNotExist(err), "%s should be removed", link)
+	}
 
 	// Sandbox file gone
 	_, errSandbox := os.Stat(paths.DaemonServiceSandboxPath)
@@ -192,4 +198,45 @@ func Test_RemoveDaemonServiceStep_Integration(t *testing.T) {
 	enabled, err := osx.IsServiceEnabled(ctx, daemonServiceName)
 	require.NoError(t, err)
 	assert.False(t, enabled, "service should be disabled after uninstall")
+}
+
+// Test_RemoveDaemonServiceStep_DanglingLinks_Integration verifies that the step
+// removes all three unit links on a host where the unit file is already gone,
+// as after a cluster uninstall that left the daemon enabled.
+func Test_RemoveDaemonServiceStep_DanglingLinks_Integration(t *testing.T) {
+	requireRoot(t)
+
+	paths := daemonTestPaths(t)
+	cleanupDaemonService(t, paths)
+	t.Cleanup(func() { cleanupDaemonService(t, paths) })
+
+	ctx := context.Background()
+	require.NoError(t, installDaemonServiceFiles(paths.DaemonServiceSandboxPath, paths.DaemonServiceSymlinkPath, nil))
+	require.NoError(t, osx.DaemonReload(ctx))
+	require.NoError(t, osx.EnableService(ctx, daemonServiceName))
+
+	// enable links both /etc paths to the sandbox unit
+	for _, link := range []string{daemonUnitLink, daemonWantsLink} {
+		dest, err := os.Readlink(link)
+		require.NoError(t, err, "%s should exist after enable", link)
+		assert.Equal(t, resolvePath(paths.DaemonServiceSandboxPath), resolvePath(dest), link)
+	}
+
+	// Dangle the links
+	require.NoError(t, os.Remove(paths.DaemonServiceSandboxPath))
+	require.NoError(t, osx.DaemonReload(ctx))
+
+	step, err := RemoveDaemonServiceStep(paths).Build()
+	require.NoError(t, err)
+	report := step.Execute(ctx)
+	require.NotNil(t, report)
+	assert.Equal(t, automa.StatusSuccess, report.Status)
+
+	for _, link := range []string{paths.DaemonServiceSymlinkPath, daemonUnitLink, daemonWantsLink} {
+		_, err := os.Lstat(link)
+		assert.True(t, os.IsNotExist(err), "%s should be removed", link)
+	}
+	enabled, err := osx.IsServiceEnabled(ctx, daemonServiceName)
+	require.NoError(t, err)
+	assert.False(t, enabled, "service should not be enabled")
 }

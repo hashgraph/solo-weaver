@@ -904,6 +904,9 @@ flowchart TD
 ```
 
 Uninstall runs 7→1 in reverse with the same rollback support, and removes `daemon.yaml`.
+Uninstall, self-uninstall and `kube cluster uninstall` all remove the three unit links, including
+the two `/etc` links `systemctl enable` created. `kube cluster uninstall` stops the daemon and removes
+its unit file before it deletes the sandbox, and keeps the binary.
 
 ### systemd hardening
 
@@ -924,6 +927,8 @@ which requires setuid escalation.
 | `/opt/solo/weaver/bin/solo-provisioner-daemon`                                    | Daemon binary (symlink target)            |
 | `$HOME/sandbox/usr/lib/systemd/system/solo-provisioner-daemon.service`            | Unit file (sandbox)                       |
 | `/usr/lib/systemd/system/solo-provisioner-daemon.service`                         | Symlink to the sandbox unit               |
+| `/etc/systemd/system/solo-provisioner-daemon.service`                             | Linked unit, from `systemctl enable`      |
+| `/etc/systemd/system/multi-user.target.wants/solo-provisioner-daemon.service`     | Boot link, from `systemctl enable`        |
 | `/opt/solo/weaver/logs/solo-provisioner-daemon.log`                               | Rotated operational log                   |
 | `/opt/solo/weaver/daemon/events/consensus/upgrade/consensus-upgrade-<ts>.jsonl`   | Per-operation upgrade audit log           |
 | `/opt/solo/weaver/daemon/events/consensus/migrate/consensus-migrate-events.jsonl` | Append-only soak audit log                |

@@ -20,7 +20,7 @@ import (
 var uninstallCmd = &cobra.Command{
 	Use:   "uninstall",
 	Short: "Uninstall a Kubernetes Cluster",
-	Long:  "Teardown the K8s cluster, stop services, remove bind mounts, and cleanup configuration files while preserving downloads cache",
+	Long:  "Teardown the K8s cluster, stop services including the solo-provisioner daemon, remove bind mounts, and cleanup configuration files while preserving downloads cache",
 	RunE: func(cmd *cobra.Command, args []string) error {
 		// Tearing down the cluster is destructive and irreversible — confirm first,
 		// unless --force (or a non-interactive/no-TTY session, via ShouldConfirm).
@@ -35,8 +35,9 @@ var uninstallCmd = &cobra.Command{
 		if ask {
 			ok, err := prompt.RunConfirm(
 				"Uninstall the Kubernetes cluster?",
-				"This tears down the cluster (kubeadm reset), stops services, removes bind mounts, and cleans up "+
-					"configuration — destroying all workloads and cluster state on this host. The downloads cache is preserved.",
+				"This tears down the cluster (kubeadm reset), stops services including the solo-provisioner daemon "+
+					"(ending any consensus migration soak it runs), removes bind mounts, and cleans up configuration — "+
+					"destroying all workloads and cluster state on this host. The downloads cache is preserved.",
 				false)
 			if err != nil {
 				return err

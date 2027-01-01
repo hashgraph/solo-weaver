@@ -64,6 +64,7 @@ func TestUninstallClusterWorkflow_TearsDownOnlyBehindTheReset(t *testing.T) {
 		ids = append(ids, s.Id())
 	}
 	require.Equal(t, []string{
+		"remove-daemon-service",
 		"teardown-systemd-service-crio",
 		"teardown-systemd-service-kubelet",
 		"teardown-bind-mounts",
